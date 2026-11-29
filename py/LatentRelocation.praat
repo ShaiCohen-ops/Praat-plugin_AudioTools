@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.4 (2026) - Relocation params made intuitive/monotonic
+# Version: 1.9 (2026) - Independent organic modal releases
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -24,6 +24,13 @@
 #   - Novelty bias:    how tightly novel events snap to structural slots
 #   - Preserve duration: maintain original length
 #   - Seed:            deterministic reproducibility
+#   - Clean waveform recomposition: original attack waveforms, event mixing,
+#     optional time-domain sustain without spectral reconstruction.
+#   - Experimental spectral layers: original v1.7 masked note separation,
+#     can produce audible phasey / watery artifacts.
+#   - Resonant onset-aware mode: attack-aware segmentation, pre-attack splices,
+#     complementary overlap-add, protected final resonance
+#   - Legacy intensity-slice mode: previous implementation for A/B comparison
 #
 # Changelog v1.4:
 #   - Rewrote the event-relocation engine so the three knobs behave the
@@ -68,6 +75,11 @@ endif
 
 sound = selected("Sound")
 soundName$ = selected$("Sound")
+
+# Praat 7+: file writes/deletes and subprocess execution require full trust.
+if praatVersion >= 7000
+    askForTrust()
+endif
 
 # ---- OS-Specific Python Discovery ----
 if macintosh
@@ -128,7 +140,7 @@ endproc
 @cleanUpTempFiles
 
 # ---- FORM ----
-form Online Latent-Event Relocation v1.4
+form Online Latent-Event Relocation v1.9
     comment === Preset ===
     optionmenu Preset: 1
         option Custom
@@ -138,14 +150,26 @@ form Online Latent-Event Relocation v1.4
         option Deep recomposition
         option Novelty pivots
     comment === Autoencoder ===
-    integer Learning_steps 100
+    integer Learning_steps 110
     integer Latent_size 8
     comment === Relocation Controls ===
-    real Relocation_intensity 0.5
-    real Stability_bias 0.3
-    real Novelty_bias 0.3
+    real Relocation_intensity 0.8
+    real Stability_bias 0.1
+    real Novelty_bias 0.45
+    comment === Musical Reconstruction ===
+    optionmenu Reconstruction_mode: 1
+        option Organic_modal_release
+        option Clean_waveform_recomposition
+        option Experimental_spectral_layers
+        option Resonant_onset_aware
+        option Legacy_intensity_slices
+    real Onset_sensitivity 0.5
+    real Event_spread 0.85
+    real Tail_overlap 0.0
+    real Organic_release_seconds 4.0
+    boolean Protect_final_release 1
     comment === Output ===
-    boolean Preserve_duration 1
+    boolean Preserve_duration 0
     integer Seed 42
     boolean Draw_visualization 1
     boolean Play_result 1
@@ -153,10 +177,8 @@ endform
 
 # ---- PRESETS ----
 if preset = 2
-    # Gentle lattice - mild but AUDIBLE reordering. relocation_intensity
-    # must clear the engine's reorder-by-sort threshold, and stability_bias
-    # must stay low enough not to anchor events back to their original
-    # order (high stability + low intensity = no audible change).
+    # Gentle lattice - subtle; with very few detected attacks it may not
+    # change the permutation. A warning is shown if nothing moves.
     learning_steps = 90
     latent_size = 6
     relocation_intensity = 0.45
@@ -164,7 +186,7 @@ if preset = 2
     novelty_bias = 0.2
     presetName$ = "GentleLattice"
 elsif preset = 3
-    # Balanced flow - clearly audible mid-strength reshuffling
+    # Balanced flow - mid-strength reshuffling
     learning_steps = 110
     latent_size = 8
     relocation_intensity = 0.6
@@ -212,7 +234,7 @@ endif
 
 # ---- INFO ----
 clearinfo
-writeInfoLine:  "=== Online Latent-Event Relocation v1.4 ==="
+writeInfoLine:  "=== Online Latent-Event Relocation v1.9 ==="
 appendInfoLine: "Input: ", soundName$
 appendInfoLine: "Preset: ", presetName$
 appendInfoLine: ""
@@ -223,11 +245,18 @@ appendInfoLine: "Stability bias: ", fixed$(stability_bias, 2)
 appendInfoLine: "Novelty bias:   ", fixed$(novelty_bias, 2)
 appendInfoLine: "Preserve dur:   ", preserve_duration
 appendInfoLine: "Seed:           ", seed
+appendInfoLine: "Reconstruction: ", reconstruction_mode
+appendInfoLine: "Onset sensitivity: ", fixed$(onset_sensitivity, 2)
+appendInfoLine: "Event spread: ", fixed$(event_spread, 2)
+appendInfoLine: "Tail overlap: ", fixed$(tail_overlap, 2)
+appendInfoLine: "Organic release: ", fixed$(organic_release_seconds, 2), " s"
+appendInfoLine: "Protect release: ", protect_final_release
 appendInfoLine: ""
 
 # ---- CAPTURE ORIGINAL STATS ----
 selectObject: sound
 dur = Get total duration
+soundXmin = Get start time
 sr  = Get sampling frequency
 nChannels = Get number of channels
 rms_orig = Get root-mean-square: 0, 0
@@ -252,210 +281,238 @@ deleteFile: probeMarker$
 appendInfoLine: "  Python found: ", pythonCmd$
 
 # ===========================================================================
-# Stage 2 — Event Segmentation (Praat-side)
+# Stage 2/3 — Event Features
 # ===========================================================================
-appendInfoLine: "[2/5] Segmenting events..."
-
-minEventDur = 0.200
-maxEventDur = 3.000
-
-selectObject: sound
-if nChannels > 1
-    Extract one channel: 1
-    analysisMono = selected("Sound")
-else
-    Copy: "analysisMono"
-    analysisMono = selected("Sound")
-endif
-
-selectObject: analysisMono
-pitchObj = To Pitch: 0.01, 75, 600
-
-selectObject: analysisMono
-harmObj = To Harmonicity (cc): 0.01, 75, 0.1, 1.0
-
-selectObject: analysisMono
-intObj = To Intensity: 100, 0.01, "yes"
-
-selectObject: intObj
-intMatrix = Down to Matrix
-intSound = To Sound (slice): 1
-selectObject: intSound
-ppObj = To PointProcess (extrema): 1, "yes", "no", "Sinc70"
-
-selectObject: ppObj
-nPeaks = Get number of points
-
-nBounds = nPeaks + 2
-bound_1 = 0
-bound_2 = dur
-iBound = 3
-for iPeak from 1 to nPeaks
-    selectObject: ppObj
-    peakT = Get time from index: iPeak
-    bound_'iBound' = peakT
-    iBound = iBound + 1
-endfor
-nBounds = iBound - 1
-
-for i from 1 to nBounds
-    for j from i + 1 to nBounds
-        if bound_'j' < bound_'i'
-            tmpVal = bound_'i'
-            bound_'i' = bound_'j'
-            bound_'j' = tmpVal
-        endif
-    endfor
-endfor
-
-nFinal = 0
-prevT = -1
-for i from 1 to nBounds
-    thisT = bound_'i'
-    if thisT - prevT >= minEventDur
-        nFinal = nFinal + 1
-        final_'nFinal' = thisT
-        prevT = thisT
-    endif
-endfor
-
-if nFinal > 0
-    lastFinal = final_'nFinal'
-    if dur - lastFinal > 0.050
-        nFinal = nFinal + 1
-        final_'nFinal' = dur
-    else
-        final_'nFinal' = dur
-    endif
-else
-    nFinal = 2
-    final_1 = 0
-    final_2 = dur
-endif
-
-nEvents = 0
-for i from 1 to nFinal - 1
-    evStart = final_'i'
-    iNext = i + 1
-    evEnd = final_'iNext'
-    evDur = evEnd - evStart
-
-    if evDur > maxEventDur
-        nChunks = ceiling(evDur / maxEventDur)
-        chunkDur = evDur / nChunks
-        for iChunk from 0 to nChunks - 1
-            nEvents = nEvents + 1
-            evS_'nEvents' = evStart + iChunk * chunkDur
-            if iChunk = nChunks - 1
-                evE_'nEvents' = evEnd
-            else
-                evE_'nEvents' = evStart + (iChunk + 1) * chunkDur
-            endif
-        endfor
-    elsif evDur >= minEventDur
-        nEvents = nEvents + 1
-        evS_'nEvents' = evStart
-        evE_'nEvents' = evEnd
-    endif
-endfor
-
-if nEvents < 2
+if reconstruction_mode <= 4
+    appendInfoLine: "[2/5] Musical onset segmentation (Python spectral flux)..."
+    appendInfoLine: "[3/5] AE features extracted at detected attacks (Python)..."
+    # Python performs onset-aware segmentation and computes spectral stability.
+    # Only a one-row compatibility CSV is required by the CLI.
+    selectObject: sound
+    Save as WAV file: tempInput$
+    Create Table with column names: "eventFeatures", 1, "start_time end_time pitch_median pitch_stability intensity_mean attack_slope hnr_mean"
+    eventTable = selected("Table")
+    Set numeric value: 1, "start_time", 0
+    Set numeric value: 1, "end_time", dur
+    Set numeric value: 1, "pitch_stability", 0.5
+    Save as comma-separated file: tempCSV$
+    removeObject: eventTable
     nEvents = 1
     evS_1 = 0
     evE_1 = dur
-endif
+else
+    # ===========================================================================
+    # Stage 2 — Event Segmentation (Praat-side)
+    # ===========================================================================
+    appendInfoLine: "[2/5] Segmenting events..."
 
-appendInfoLine: "  Found ", nEvents, " events"
+    minEventDur = 0.200
+    maxEventDur = 3.000
 
-# ===========================================================================
-# Stage 3 — Extract Per-Event Features
-# ===========================================================================
-appendInfoLine: "[3/5] Extracting per-event features..."
-
-Create Table with column names: "eventFeatures", nEvents, "start_time end_time pitch_median pitch_stability intensity_mean attack_slope hnr_mean"
-eventTable = selected("Table")
-
-for iEv from 1 to nEvents
-    t1 = evS_'iEv'
-    t2 = evE_'iEv'
-    tMid = (t1 + t2) / 2
-
-    selectObject: eventTable
-    Set numeric value: iEv, "start_time", t1
-    Set numeric value: iEv, "end_time", t2
-
-    selectObject: pitchObj
-    pMed = Get quantile: t1, t2, 0.5, "Hertz"
-    pMean = Get mean: t1, t2, "Hertz"
-    pStd = Get standard deviation: t1, t2, "Hertz"
-
-    if pMed = undefined
-        pMed = 0
-    endif
-    if pMean = undefined or pMean = 0
-        pitchStab = 0
+    selectObject: sound
+    if nChannels > 1
+        Extract one channel: 1
+        analysisMono = selected("Sound")
     else
-        if pStd = undefined
-            pStd = 0
-        endif
-        pitchCV = pStd / (pMean + 0.001)
-        pitchStab = 1 - min(1, pitchCV)
-        if pitchStab < 0
-            pitchStab = 0
-        endif
+        Copy: "analysisMono"
+        analysisMono = selected("Sound")
     endif
 
-    selectObject: eventTable
-    Set numeric value: iEv, "pitch_median", pMed
-    Set numeric value: iEv, "pitch_stability", pitchStab
+    # Saved WAV files start at sample time 0. Keep analysis/event times in the
+    # same coordinate system even when the selected Sound has a non-zero xmin.
+    selectObject: analysisMono
+    Shift times to: "start time", 0
+
+    selectObject: analysisMono
+    pitchObj = To Pitch: 0.01, 75, 600
+
+    selectObject: analysisMono
+    harmObj = To Harmonicity (cc): 0.01, 75, 0.1, 1.0
+
+    selectObject: analysisMono
+    intObj = To Intensity: 100, 0.01, "yes"
 
     selectObject: intObj
-    iMean = Get mean: t1, t2, "energy"
-    if iMean = undefined
-        iMean = 0
-    endif
-    iStart = Get value at time: t1, "Cubic"
-    if iStart = undefined
-        iStart = 0
-    endif
-    iPeak = Get maximum: t1, t2, "Parabolic"
-    if iPeak = undefined
-        iPeak = iStart
-    endif
-    tPeak = Get time of maximum: t1, t2, "Parabolic"
-    if tPeak = undefined
-        tPeak = tMid
-    endif
+    intMatrix = Down to Matrix
+    intSound = To Sound (slice): 1
+    selectObject: intSound
+    ppObj = To PointProcess (extrema): 1, "yes", "no", "Sinc70"
 
-    attackTime = tPeak - t1
-    if attackTime > 0.001
-        attackSlope = (iPeak - iStart) / attackTime
+    selectObject: ppObj
+    nPeaks = Get number of points
+
+    nBounds = nPeaks + 2
+    bound_1 = 0
+    bound_2 = dur
+    iBound = 3
+    for iPeak from 1 to nPeaks
+        selectObject: ppObj
+        peakT = Get time from index: iPeak
+        bound_'iBound' = peakT
+        iBound = iBound + 1
+    endfor
+    nBounds = iBound - 1
+
+    for i from 1 to nBounds
+        for j from i + 1 to nBounds
+            if bound_'j' < bound_'i'
+                tmpVal = bound_'i'
+                bound_'i' = bound_'j'
+                bound_'j' = tmpVal
+            endif
+        endfor
+    endfor
+
+    nFinal = 0
+    prevT = -1
+    for i from 1 to nBounds
+        thisT = bound_'i'
+        if thisT - prevT >= minEventDur
+            nFinal = nFinal + 1
+            final_'nFinal' = thisT
+            prevT = thisT
+        endif
+    endfor
+
+    if nFinal > 0
+        lastFinal = final_'nFinal'
+        if dur - lastFinal > 0.050
+            nFinal = nFinal + 1
+            final_'nFinal' = dur
+        else
+            final_'nFinal' = dur
+        endif
     else
-        attackSlope = 0
+        nFinal = 2
+        final_1 = 0
+        final_2 = dur
     endif
 
-    selectObject: eventTable
-    Set numeric value: iEv, "intensity_mean", iMean
-    Set numeric value: iEv, "attack_slope", attackSlope
+    nEvents = 0
+    for i from 1 to nFinal - 1
+        evStart = final_'i'
+        iNext = i + 1
+        evEnd = final_'iNext'
+        evDur = evEnd - evStart
 
-    selectObject: harmObj
-    hMean = Get mean: t1, t2
-    if hMean = undefined
-        hMean = 0
+        if evDur > maxEventDur
+            nChunks = ceiling(evDur / maxEventDur)
+            chunkDur = evDur / nChunks
+            for iChunk from 0 to nChunks - 1
+                nEvents = nEvents + 1
+                evS_'nEvents' = evStart + iChunk * chunkDur
+                if iChunk = nChunks - 1
+                    evE_'nEvents' = evEnd
+                else
+                    evE_'nEvents' = evStart + (iChunk + 1) * chunkDur
+                endif
+            endfor
+        elsif evDur >= minEventDur
+            nEvents = nEvents + 1
+            evS_'nEvents' = evStart
+            evE_'nEvents' = evEnd
+        endif
+    endfor
+
+    if nEvents < 2
+        nEvents = 1
+        evS_1 = 0
+        evE_1 = dur
     endif
 
+    appendInfoLine: "  Found ", nEvents, " events"
+
+    # ===========================================================================
+    # Stage 3 — Extract Per-Event Features
+    # ===========================================================================
+    appendInfoLine: "[3/5] Extracting per-event features..."
+
+    Create Table with column names: "eventFeatures", nEvents, "start_time end_time pitch_median pitch_stability intensity_mean attack_slope hnr_mean"
+    eventTable = selected("Table")
+
+    for iEv from 1 to nEvents
+        t1 = evS_'iEv'
+        t2 = evE_'iEv'
+        tMid = (t1 + t2) / 2
+
+        selectObject: eventTable
+        Set numeric value: iEv, "start_time", t1
+        Set numeric value: iEv, "end_time", t2
+
+        selectObject: pitchObj
+        pMed = Get quantile: t1, t2, 0.5, "Hertz"
+        pMean = Get mean: t1, t2, "Hertz"
+        pStd = Get standard deviation: t1, t2, "Hertz"
+
+        if pMed = undefined
+            pMed = 0
+        endif
+        if pMean = undefined or pMean = 0
+            pitchStab = 0
+        else
+            if pStd = undefined
+                pStd = 0
+            endif
+            pitchCV = pStd / (pMean + 0.001)
+            pitchStab = 1 - min(1, pitchCV)
+            if pitchStab < 0
+                pitchStab = 0
+            endif
+        endif
+
+        selectObject: eventTable
+        Set numeric value: iEv, "pitch_median", pMed
+        Set numeric value: iEv, "pitch_stability", pitchStab
+
+        selectObject: intObj
+        iMean = Get mean: t1, t2, "energy"
+        if iMean = undefined
+            iMean = 0
+        endif
+        iStart = Get value at time: t1, "Cubic"
+        if iStart = undefined
+            iStart = 0
+        endif
+        iPeak = Get maximum: t1, t2, "Parabolic"
+        if iPeak = undefined
+            iPeak = iStart
+        endif
+        tPeak = Get time of maximum: t1, t2, "Parabolic"
+        if tPeak = undefined
+            tPeak = tMid
+        endif
+
+        attackTime = tPeak - t1
+        if attackTime > 0.001
+            attackSlope = (iPeak - iStart) / attackTime
+        else
+            attackSlope = 0
+        endif
+
+        selectObject: eventTable
+        Set numeric value: iEv, "intensity_mean", iMean
+        Set numeric value: iEv, "attack_slope", attackSlope
+
+        selectObject: harmObj
+        hMean = Get mean: t1, t2
+        if hMean = undefined
+            hMean = 0
+        endif
+
+        selectObject: eventTable
+        Set numeric value: iEv, "hnr_mean", hMean
+    endfor
+
+    appendInfoLine: "  Exporting temp files..."
+    selectObject: sound
+    Save as WAV file: tempInput$
     selectObject: eventTable
-    Set numeric value: iEv, "hnr_mean", hMean
-endfor
+    Save as comma-separated file: tempCSV$
 
-appendInfoLine: "  Exporting temp files..."
-selectObject: sound
-Save as WAV file: tempInput$
-selectObject: eventTable
-Save as comma-separated file: tempCSV$
+    removeObject: analysisMono, pitchObj, harmObj, intObj
+    removeObject: intMatrix, intSound, ppObj, eventTable
 
-removeObject: analysisMono, pitchObj, harmObj, intObj
-removeObject: intMatrix, intSound, ppObj, eventTable
+endif
 
 # ===========================================================================
 # Stage 4 — Call Python Engine
@@ -483,7 +540,11 @@ nocheck runSubprocess: pythonCmd$, pythonScript$,
     ... tempInput$, tempCSV$, tempOutput$, tempStats$,
     ... string$(learning_steps), string$(latent_size),
     ... fixed$(relocation_intensity, 4), fixed$(stability_bias, 4),
-    ... fixed$(novelty_bias, 4), string$(preserve_duration), string$(seed)
+    ... fixed$(novelty_bias, 4), string$(preserve_duration), string$(seed),
+    ... string$(reconstruction_mode), fixed$(onset_sensitivity, 4),
+    ... string$(protect_final_release), fixed$(event_spread, 4),
+    ... fixed$(tail_overlap, 4),
+    ... fixed$(organic_release_seconds, 4)
 
 if not fileReadable(tempOutput$)
     @cleanUpTempFiles
@@ -564,36 +625,63 @@ if fileReadable(tempStats$)
     for iDP from 0 to nDispPts - 1
         @parseStatLine: statsText$, "dp_" + string$(iDP) + "="
         dpRaw$ = parseStatLine.result$
-        dp_'iDP'_ox = 0
-        dp_'iDP'_oy = 0
-        dp_'iDP'_rx = 0
-        dp_'iDP'_ry = 0
+        dp_'iDP'_x = 0
+        dp_'iDP'_y = 0
+        dp_'iDP'_dest = iDP
+        dp_'iDP'_temp = 0
         dp_'iDP'_reg = 0
         if dpRaw$ <> "?"
             remaining$ = dpRaw$
             comma = index(remaining$, ",")
             if comma > 0
-                dp_'iDP'_ox = number(left$(remaining$, comma - 1))
+                dp_'iDP'_x = number(left$(remaining$, comma - 1))
                 remaining$ = mid$(remaining$, comma + 1, length(remaining$) - comma)
             endif
             comma = index(remaining$, ",")
             if comma > 0
-                dp_'iDP'_oy = number(left$(remaining$, comma - 1))
+                dp_'iDP'_y = number(left$(remaining$, comma - 1))
                 remaining$ = mid$(remaining$, comma + 1, length(remaining$) - comma)
             endif
             comma = index(remaining$, ",")
             if comma > 0
-                dp_'iDP'_rx = number(left$(remaining$, comma - 1))
+                dp_'iDP'_dest = number(left$(remaining$, comma - 1))
                 remaining$ = mid$(remaining$, comma + 1, length(remaining$) - comma)
             endif
             comma = index(remaining$, ",")
             if comma > 0
-                dp_'iDP'_ry = number(left$(remaining$, comma - 1))
+                dp_'iDP'_temp = number(left$(remaining$, comma - 1))
                 remaining$ = mid$(remaining$, comma + 1, length(remaining$) - comma)
                 dp_'iDP'_reg = number(remaining$)
             endif
         endif
     endfor
+endif
+
+# In musical mode, use the actual detected onsets from Python for the original
+# waveform's vertical event marks. These replace the dummy CSV row.
+if reconstruction_mode <= 4 and fileReadable(tempStats$)
+    detectedN = number(nEvStat$)
+    if detectedN > 0
+        nEvents = detectedN
+        for iEv from 1 to nEvents
+            @parseStatLine: statsText$, "onset_" + string$(iEv - 1) + "="
+            onsetVal$ = parseStatLine.result$
+            if onsetVal$ <> "?"
+                evS_'iEv' = number(onsetVal$)
+            else
+                evS_'iEv' = 0
+            endif
+            evE_'iEv' = evS_'iEv'
+            evNew_'iEv' = evS_'iEv'
+            if reconstruction_mode <= 4
+                @parseStatLine: statsText$, "destination_onset_" + string$(iEv - 1) + "="
+                newOnsetValue$ = parseStatLine.result$
+                if newOnsetValue$ <> "?"
+                    evNew_'iEv' = number(newOnsetValue$)
+                endif
+            endif
+        endfor
+    endif
 endif
 
 ###############################################################################
@@ -611,10 +699,10 @@ if draw_visualization
     Axes: 0, 1, 0, 1
     Font size: 12
     Colour: "Black"
-    Text: 0.5, "centre", 0.6, "half", "##Latent-Event Relocation##"
+    Text: 0.5, "centre", 0.6, "half", "##Latent-Event Relocation v1.9##"
     Font size: 9
     Colour: "{0.4, 0.4, 0.5}"
-    Text: 0.5, "centre", -1.2, "half", soundName$ + " | " + presetName$ + " | Latent=" + string$(latent_size) + " | Seed=" + string$(seed)
+    Text: 0.5, "centre", -0.7, "half", soundName$ + " | " + presetName$ + " | Latent=" + string$(latent_size) + " | Seed=" + string$(seed)
 
     # === Input Waveform ===
     Select outer viewport: 0, 8, 0.6, 1.5
@@ -627,28 +715,42 @@ if draw_visualization
     Font size: 7
     Text left: "yes", "Original"
 
-    Colour: "{0.8, 0.3, 0.3}"
+    Colour: "{0.48, 0.56, 0.68}"
     Line width: 1
-    Axes: 0, dur, -1, 1
+    Axes: soundXmin, soundXmin + dur, -1, 1
     for iEv from 1 to nEvents
-        evBound = evS_'iEv'
-        if evBound > 0 and evBound < dur
+        evBound = soundXmin + evS_'iEv'
+        if evBound > soundXmin and evBound < soundXmin + dur
             Draw line: evBound, -0.9, evBound, 0.9
         endif
     endfor
-    Text top: "no", string$(nEvents) + " events | " + fixed$(dur, 2) + " s"
+    Text top: "no", string$(nEvents) + " events | " + fixed$(dur, 2) + " s | mode=" + string$(reconstruction_mode)
 
     # === Output Waveform ===
     Select outer viewport: 0, 8, 1.5, 2.4
     Select inner viewport: 0.6, 7.7, 1.55, 2.35
     selectObject: resultSound
-    Colour: "{0.3, 0.6, 0.5}"
+    Colour: "{0.20, 0.40, 0.75}"
     Draw: 0, 0, 0, 0, "no", "Curve"
     Colour: "Black"
     Draw inner box
     Font size: 7
     Text left: "yes", "Relocated"
     Text bottom: "yes", "Time (s)"
+    if reconstruction_mode <= 4
+        Colour: "{0.88, 0.45, 0.16}"
+        Line width: 1
+        Axes: 0, durOut, -1, 1
+        for iEv from 1 to nEvents
+            evBound = evNew_'iEv'
+            if evBound > 0 and evBound < durOut
+                Draw line: evBound, -0.9, evBound, 0.9
+            endif
+        endfor
+        Colour: "Black"
+        Font size: 6
+        Text top: "no", "Orange lines = relocated onsets (event tails can overlap)"
+    endif
 
     # === Original Spectrogram ===
     Select outer viewport: 0, 8, 2.5, 3.7
@@ -726,70 +828,58 @@ if draw_visualization
     barH_bot = 0.25
 
     if crystalW > 0.001
-        Paint rectangle: "{0.3, 0.5, 0.9}", x0, x0 + crystalW * 0.9, barH_bot, barH_top
+        Paint rectangle: "{0.20, 0.40, 0.75}", x0, x0 + crystalW * 0.9, barH_bot, barH_top
         x0 = x0 + crystalW * 0.9
     endif
     if fluidW > 0.001
-        Paint rectangle: "{0.3, 0.7, 0.4}", x0, x0 + fluidW * 0.9, barH_bot, barH_top
+        Paint rectangle: "{0.25, 0.60, 0.62}", x0, x0 + fluidW * 0.9, barH_bot, barH_top
         x0 = x0 + fluidW * 0.9
     endif
     if gasW > 0.001
-        Paint rectangle: "{0.9, 0.6, 0.2}", x0, x0 + gasW * 0.9, barH_bot, barH_top
+        Paint rectangle: "{0.52, 0.58, 0.68}", x0, x0 + gasW * 0.9, barH_bot, barH_top
         x0 = x0 + gasW * 0.9
     endif
     if plasmaW > 0.001
-        Paint rectangle: "{0.85, 0.25, 0.25}", x0, x0 + plasmaW * 0.9, barH_bot, barH_top
+        Paint rectangle: "{0.55, 0.38, 0.68}", x0, x0 + plasmaW * 0.9, barH_bot, barH_top
     endif
 
     Font size: 6
     Colour: "Black"
-    Text: 0.02, "left", 0.92, "half", "Regimes: Blue=Crystal | Green=Fluid | Orange=Gas | Red=Plasma"
+    Text: 0.02, "left", 0.92, "half", "Regimes: blue=Crystal | teal=Fluid | slate=Gas | violet=Plasma"
+    Font size: 5
+    Colour: "{0.34, 0.38, 0.48}"
+    Text: 0.98, "right", 0.92, "half", "log-mel -> AE -> Z + temperature/regime -> rank relocation -> timeline"
 
     Colour: "Black"
     Draw rectangle: 0, 1, 0, 1
 
-    # === Latent Displacement Map ===
+    # === Latent Field + Timeline Relocation ===
     Select outer viewport: 0, 8, 5.7, 7.0
-    Select inner viewport: 0.6, 7.7, 5.8, 6.9
 
     if nDispPts > 0
-        axMinX = 0
-        axMaxX = 1
-        axMinY = 0
-        axMaxY = 1
-        gotBounds = 0
+        # Left: measured latent event field. Events do NOT move in Z; colour
+        # shows the regime that drives the timeline relocation law.
+        Select inner viewport: 0.6, 4.0, 5.8, 6.9
+        axMinX = dp_0_x
+        axMaxX = dp_0_x
+        axMinY = dp_0_y
+        axMaxY = dp_0_y
         for iDP from 0 to nDispPts - 1
-            for iCoord from 1 to 2
-                if iCoord = 1
-                    bx = dp_'iDP'_ox
-                    by = dp_'iDP'_oy
-                else
-                    bx = dp_'iDP'_rx
-                    by = dp_'iDP'_ry
-                endif
-                if gotBounds = 0
-                    axMinX = bx
-                    axMaxX = bx
-                    axMinY = by
-                    axMaxY = by
-                    gotBounds = 1
-                else
-                    if bx < axMinX
-                        axMinX = bx
-                    endif
-                    if bx > axMaxX
-                        axMaxX = bx
-                    endif
-                    if by < axMinY
-                        axMinY = by
-                    endif
-                    if by > axMaxY
-                        axMaxY = by
-                    endif
-                endif
-            endfor
+            bx = dp_'iDP'_x
+            by = dp_'iDP'_y
+            if bx < axMinX
+                axMinX = bx
+            endif
+            if bx > axMaxX
+                axMaxX = bx
+            endif
+            if by < axMinY
+                axMinY = by
+            endif
+            if by > axMaxY
+                axMaxY = by
+            endif
         endfor
-
         rangeX = axMaxX - axMinX
         rangeY = axMaxY - axMinY
         if rangeX < 0.01
@@ -802,41 +892,65 @@ if draw_visualization
         axMaxX = axMaxX + rangeX * 0.12
         axMinY = axMinY - rangeY * 0.12
         axMaxY = axMaxY + rangeY * 0.12
-
         Axes: axMinX, axMaxX, axMinY, axMaxY
-        Paint rectangle: "{0.97, 0.97, 0.99}", axMinX, axMaxX, axMinY, axMaxY
-
-        Line width: 1
-        Colour: "{0.75, 0.75, 0.75}"
-        for iDP from 0 to nDispPts - 1
-            Draw arrow: dp_'iDP'_ox, dp_'iDP'_oy, dp_'iDP'_rx, dp_'iDP'_ry
-        endfor
-
+        Paint rectangle: "{0.97, 0.975, 0.985}", axMinX, axMaxX, axMinY, axMaxY
+        markerHalfX = (axMaxX - axMinX) * 0.012
+        markerHalfY = (axMaxY - axMinY) * 0.018
         for iDP from 0 to nDispPts - 1
             reg = dp_'iDP'_reg
             if reg = 0
-                Paint circle (mm): "{0.3, 0.5, 0.9}", dp_'iDP'_ox, dp_'iDP'_oy, 1.4
+                regCol$ = "{0.20, 0.40, 0.75}"
             elsif reg = 1
-                Paint circle (mm): "{0.3, 0.7, 0.4}", dp_'iDP'_ox, dp_'iDP'_oy, 1.4
+                regCol$ = "{0.25, 0.60, 0.62}"
             elsif reg = 2
-                Paint circle (mm): "{0.9, 0.6, 0.2}", dp_'iDP'_ox, dp_'iDP'_oy, 1.4
+                regCol$ = "{0.52, 0.58, 0.68}"
             else
-                Paint circle (mm): "{0.85, 0.25, 0.25}", dp_'iDP'_ox, dp_'iDP'_oy, 1.4
+                regCol$ = "{0.55, 0.38, 0.68}"
             endif
+            Paint rectangle: regCol$, dp_'iDP'_x - markerHalfX, dp_'iDP'_x + markerHalfX, dp_'iDP'_y - markerHalfY, dp_'iDP'_y + markerHalfY
         endfor
-
         Colour: "Black"
         Draw inner box
         Font size: 6
         Text left: "yes", "PC2"
         Text bottom: "yes", "PC1"
-        Text top: "no", "Latent Displacement Map (arrows: original -> relocated | colour: regime)"
+        Text top: "no", "Latent field (events fixed in Z; colour = regime)"
+
+        # Right: the actual operation -- original rank -> output rank.
+        Select inner viewport: 4.35, 7.7, 5.8, 6.9
+        rankMax = max(1, nDispPts - 1)
+        Axes: 0, 1, -0.5, rankMax + 0.5
+        Paint rectangle: "{0.97, 0.975, 0.985}", 0, 1, -0.5, rankMax + 0.5
+        Line width: 1
+        for iDP from 0 to nDispPts - 1
+            reg = dp_'iDP'_reg
+            if reg = 0
+                Colour: "{0.20, 0.40, 0.75}"
+            elsif reg = 1
+                Colour: "{0.25, 0.60, 0.62}"
+            elsif reg = 2
+                Colour: "{0.52, 0.58, 0.68}"
+            else
+                Colour: "{0.55, 0.38, 0.68}"
+            endif
+            Draw line: 0.08, iDP, 0.92, dp_'iDP'_dest
+        endfor
+        Colour: "Black"
+        Draw inner box
+        Font size: 6
+        Text bottom: "no", "Original rank                         Output rank"
+        if reconstruction_mode <= 4
+            Text top: "no", "Latent-guided attack ordering (tails overlap)"
+        else
+            Text top: "no", "Onset-aware relocation (actual permutation)"
+        endif
     else
+        Select inner viewport: 0.6, 7.7, 5.8, 6.9
         Axes: 0, 1, 0, 1
-        Paint rectangle: "{0.97, 0.97, 0.99}", 0, 1, 0, 1
+        Paint rectangle: "{0.97, 0.975, 0.985}", 0, 1, 0, 1
         Font size: 7
         Colour: "{0.5, 0.5, 0.5}"
-        Text: 0.5, "centre", 0.5, "half", "(displacement data not available)"
+        Text: 0.5, "centre", 0.5, "half", "(relocation data not available)"
         Colour: "Black"
         Draw rectangle: 0, 1, 0, 1
     endif
@@ -854,7 +968,7 @@ if draw_visualization
     Font size: 6
     Colour: "{0.3, 0.3, 0.3}"
     Text: 0.02, "left", 0.70, "half", "Events=" + nEvStat$ + " Moved=" + nMovedStat$ + " AvgDisp=" + avgDispStat$ + "ms MaxDisp=" + maxDispStat$ + "ms | AE: " + initialLoss$ + "->" + finalLoss$
-    Text: 0.02, "left", 0.46, "half", "Regimes: C=" + crystalPct$ + "% F=" + fluidPct$ + "% G=" + gasPct$ + "% P=" + plasmaPct$ + "% | T=" + meanTempStat$ + " | RMS: " + fixed$(rms_orig, 4) + "->" + fixed$(rms_out, 4)
+    Text: 0.02, "left", 0.46, "half", "Regimes: C=" + crystalPct$ + "\% F=" + fluidPct$ + "\% G=" + gasPct$ + "\% P=" + plasmaPct$ + "\% | T=" + meanTempStat$ + " | RMS: " + fixed$(rms_orig, 4) + "->" + fixed$(rms_out, 4)
     Colour: "{0.4, 0.4, 0.5}"
     Text: 0.02, "left", 0.22, "half", "Steps=" + string$(learning_steps) + " Lat=" + string$(latent_size) + " Int=" + fixed$(relocation_intensity, 2) + " Stab=" + fixed$(stability_bias, 2) + " Nov=" + fixed$(novelty_bias, 2) + " Seed=" + string$(seed)
 
@@ -899,7 +1013,11 @@ appendInfoLine: "  Steps: ", learning_steps, " | Latent: ", latent_size
 appendInfoLine: ""
 appendInfoLine: "RMS original:    ", fixed$(rms_orig, 6)
 appendInfoLine: "RMS relocated:   ", fixed$(rms_out, 6)
-appendInfoLine: "RMS ratio:       ", fixed$(rms_out / rms_orig, 3), "x"
+if rms_orig > 0
+    appendInfoLine: "RMS ratio:       ", fixed$(rms_out / rms_orig, 3), "x"
+else
+    appendInfoLine: "RMS ratio:       n/a (silent input)"
+endif
 
 if warningStat$ <> "?" and warningStat$ <> ""
     appendInfoLine: ""

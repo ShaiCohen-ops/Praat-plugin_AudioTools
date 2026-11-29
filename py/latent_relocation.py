@@ -1,5 +1,5 @@
 """
-latent_relocation.py — Online Latent-Event Relocation
+latent_relocation.py — Online Latent-Event Relocation v1.7
 (Deep Thermodynamic Recomposition)
 
 Part of Praat AudioTools plugin
@@ -9,6 +9,7 @@ Usage (called by Praat, not directly):
     python latent_relocation.py input.wav events.csv output.wav
         stats.txt learning_steps latent_size relocation_intensity
         stability_bias novelty_bias preserve_duration seed
+        [reconstruction_mode onset_sensitivity protect_release]
 
 Architecture:
     Stage 1 — Load audio + event table from Praat
@@ -16,7 +17,7 @@ Architecture:
     Stage 3 — Train lightweight autoencoder on-the-fly (numpy only)
     Stage 4 — Encode events → latent vectors → thermodynamic fields
     Stage 5 — Regime assignment + event relocation
-    Stage 6 — Time-domain reconstruction with click-free splicing
+    Stage 6 — Latent-guided spectral-event layers / musical overlap-add
     Stage 7 — Output + report
 
 No external model downloads. No internet. No PyTorch/TensorFlow.
@@ -125,7 +126,7 @@ def build_mel_filterbank(sr, n_fft, n_mels):
     return filterbank
 
 
-def extract_mel_patches(audio_mono, sr, events):
+def extract_mel_patches(audio_mono, sr, events, max_patch_seconds=None):
     """
     For each event, compute a log-mel spectrogram and resize to
     (N_MELS × MEL_FRAMES) via padding or truncation.
@@ -144,6 +145,8 @@ def extract_mel_patches(audio_mono, sr, events):
     for ev in events:
         s = int(ev["start_time"] * sr)
         e = int(ev["end_time"] * sr)
+        if max_patch_seconds is not None:
+            e = min(e, s + int(max_patch_seconds * sr))
         s = max(0, min(s, n_samples))
         e = max(s + 1, min(e, n_samples))
 
@@ -630,6 +633,732 @@ def relocate_events(events, Z_latent, temperature, affinity, regimes,
     return order
 
 
+# ---------------------------------------------------------------------------
+# v1.6: attack-aware segmentation and overlap-add at pre-attack boundaries.
+# An acoustic recording is not a collection of isolated stems. This mode
+# reduces audible slicing; it does NOT perform source separation.
+# ---------------------------------------------------------------------------
+
+def detect_musical_events(audio, sr, sensitivity=0.5):
+    """Detect musically significant attacks, not peaks in note sustain.
+
+    Use positive log-spectral flux and positive RMS growth. A prominence
+    threshold suppresses tiny beating peaks during the reverberant tail.
+    Events are onset-to-onset, with the final release kept as one event.
+    """
+    import numpy as np
+    from scipy.signal import stft, find_peaks
+    from scipy.ndimage import gaussian_filter1d
+
+    if audio.ndim > 1:
+        # Preserve onsets in anti-phase / wide stereo signals.
+        ch_energy = np.mean(audio.astype(np.float64) ** 2, axis=0)
+        mono = audio[:, int(np.argmax(ch_energy))]
+    else:
+        mono = audio
+    mono = mono.astype(np.float32, copy=False)
+    n_samples = len(mono)
+    duration = n_samples / sr
+    if duration <= 0.06:
+        return [{"start_time": 0.0, "end_time": duration,
+                 "pitch_stability": 0.5}], [0.0]
+
+    n_fft = 2048
+    hop = 512 if sr >= 22050 else 256
+    freqs, times, spec = stft(mono, fs=sr, nperseg=n_fft,
+                              noverlap=n_fft-hop, boundary="zeros")
+    magnitude = np.abs(spec)
+    band = (freqs > 100) & (freqs < min(6000, sr * 0.47))
+    if not np.any(band):
+        band = freqs > 20
+    logmag = np.log1p(magnitude[band] * 150.0)
+    positive = np.maximum(np.diff(logmag, axis=1, prepend=logmag[:, :1]), 0)
+    flux = gaussian_filter1d(positive.mean(axis=0), 1.3)
+    rms = gaussian_filter1d(np.sqrt(np.mean(magnitude ** 2, axis=0)), 1.3)
+    log_rms = np.log(rms + 1e-6)
+    rise = gaussian_filter1d(np.maximum(np.diff(log_rms, prepend=log_rms[:1]), 0), 1.3)
+    # This weighted detector is intentionally independent of the autoencoder.
+    flux_max = max(float(np.max(flux)), 1e-10)
+    rise_max = max(float(np.max(rise)), 1e-10)
+    score = .72 * flux / flux_max + .28 * rise / rise_max
+    max_score = max(float(np.max(score)), 1e-10)
+
+    sensitivity = float(np.clip(sensitivity, 0.0, 1.0))
+    prominence = (.34 - .26 * sensitivity) * max_score
+    min_gap = 0.22
+    peaks, props = find_peaks(score,
+                              distance=max(1, int(min_gap * sr / hop)),
+                              prominence=prominence)
+    rms_gate = max(float(np.max(rms)) * (.12 - .07 * sensitivity), 1e-8)
+    onset_times = [0.0]
+    for idx in peaks:
+        candidate = float(times[idx])
+        if candidate < .22 or candidate > duration - .12:
+            continue
+        if rms[idx] < rms_gate:
+            continue
+        # Shift from maximum spectral rise to the leading edge of attack.
+        candidate = max(.0, candidate - .015)
+        if candidate - onset_times[-1] >= min_gap:
+            onset_times.append(candidate)
+
+    events = []
+    for i, start in enumerate(onset_times):
+        end = onset_times[i+1] if i+1 < len(onset_times) else duration
+        analysis_end = min(end, start + .65)
+        # Stability here is a *spectral* surrogate for the old pitch-stability
+        # field (which was measured across arbitrary intensity-peak slices).
+        frame_idx = np.where((times > start + .05) & (times < analysis_end))[0]
+        if len(frame_idx) >= 3:
+            v = logmag[:, frame_idx].astype(np.float64)
+            v /= np.maximum(np.linalg.norm(v, axis=0, keepdims=True), 1e-9)
+            consistency = np.sum(v[:, 1:] * v[:, :-1], axis=0)
+            stability = float(np.clip(np.median(consistency), 0, 1))
+        else:
+            stability = 0.5
+        events.append({"start_time": start, "end_time": end,
+                       "pitch_stability": stability,
+                       "pitch_median": 0.0,
+                       "intensity_mean": 0.0,
+                       "attack_slope": 0.0, "hnr_mean": 0.0})
+    return events, onset_times
+
+
+def musical_core_boundaries(events, sr, original_length, preroll=.09):
+    """Put each splice in the release *before* the next detected attack."""
+    import numpy as np
+    pre = int(round(preroll * sr))
+    boundaries = [0]
+    for ev in events[1:]:
+        b = int(round(ev["start_time"] * sr)) - pre
+        boundaries.append(int(np.clip(b, boundaries[-1]+1, original_length-1)))
+    boundaries.append(original_length)
+    return boundaries
+
+
+def reconstruct_musical(audio, order, sr, core_bounds, preserve_duration=True):
+    """Overlap-add reordered event cores with complementary raised-cosine fades.
+
+    Each event includes context from BOTH sides of its core. Fades straddle
+    a point 90 ms BEFORE the attack, so the new attack itself is not faded.
+    Overlaps do not consume timeline duration: total samples are conserved.
+    When the permutation is identity, return a bit-exact copy of the input.
+    """
+    import numpy as np
+    n = len(order)
+    if n <= 1 or all(i == item for i, item in enumerate(order)):
+        return audio.copy()
+    original_length = len(audio)
+    widths = np.diff(np.asarray(core_bounds, dtype=int))
+    if np.min(widths) < 12:
+        return audio.copy()
+    fade = min(max(8, int(.065 * sr)), int(np.min(widths) // 3))
+    output = np.zeros_like(audio, dtype=np.float32)
+    cursor = 0
+    for position, event_idx in enumerate(order):
+        a = int(core_bounds[event_idx])
+        b = int(core_bounds[event_idx + 1])
+        length = b - a
+        src_begin = max(0, a - fade)
+        src_end = min(original_length, b + fade)
+        src_idx = np.arange(src_begin, src_end)
+        target_idx = cursor + (src_idx - a)
+        valid = (target_idx >= 0) & (target_idx < original_length)
+        src_idx = src_idx[valid]
+        target_idx = target_idx[valid]
+        if len(src_idx) == 0:
+            cursor += length
+            continue
+        gain = np.ones(len(src_idx), dtype=np.float32)
+        if position > 0:
+            left = src_idx < a + fade
+            phase = np.clip((src_idx[left] - (a-fade)) / (2.0*fade), 0, 1)
+            gain[left] *= (.5 - .5*np.cos(np.pi*phase)).astype(np.float32)
+        if position < n - 1:
+            right = src_idx >= b - fade
+            phase = np.clip((src_idx[right] - (b-fade)) / (2.0*fade), 0, 1)
+            gain[right] *= (.5 + .5*np.cos(np.pi*phase)).astype(np.float32)
+        if audio.ndim == 1:
+            output[target_idx] += audio[src_idx] * gain
+        else:
+            output[target_idx, :] += audio[src_idx, :] * gain[:, None]
+        cursor += length
+    # A newly relocated first event may begin inside another event's release.
+    # A very short fade-in protects against an abrupt t=0 jump (far before
+    # the attack at ~90 ms). The long final release is never truncated.
+    if order[0] != 0:
+        start_fade = min(int(.012*sr), len(output)//2)
+        if start_fade > 0:
+            w = np.linspace(0, 1, start_fade, dtype=np.float32)
+            if audio.ndim == 1:
+                output[:start_fade] *= w
+            else:
+                output[:start_fade, :] *= w[:, None]
+    peak = float(np.max(np.abs(output)))
+    if peak > .99:
+        output *= .99 / peak
+    return output
+
+
+# ---------------------------------------------------------------------------
+# v1.7: polyphonic spectral layers and latent-guided temporal composition.
+# The previous v1.6 musical mode classified five of six piano attacks as
+# Crystal and locked an 8.15-second release at the end. That can sound nearly
+# identical to the original despite high relocation intensity.
+# Here each attack is assigned a frequency-selective contribution to the whole
+# recording. Spectral masks partition the complex STFT rather than cutting the
+# audio into disjoint clips, allowing a moved note to ring over later attacks.
+# This is soft spectrotemporal unmixing, NOT blind source separation: overlapping
+# notes with shared partials can bleed into each other.
+# ---------------------------------------------------------------------------
+
+def latent_composition_times(events, Z_latent, recon_error, temperature,
+                             intensity, stability_bias, novelty_bias,
+                             spread, duration, seed):
+    """Non-local latent ordering with a controllable widening of onset times.
+
+    The four thermodynamic labels remain analysis metadata; they do NOT freeze
+    83% of events as Crystal. Zero intensity is sample-exact input identity.
+    """
+    import numpy as np
+    from scipy.spatial.distance import cdist
+    n = len(events)
+    src = np.array([ev['start_time'] for ev in events], dtype=float)
+    if n < 2 or intensity <= 1e-10:
+        return list(range(n)), src.copy(), list(range(n))
+
+    # Similarity-derived path: choose an unusual pivot and favor contrast
+    # between consecutive events rather than relying on Crystal immobility.
+    d = cdist(Z_latent, Z_latent)
+    scale = max(float(np.median(d)), 1e-9)
+    d = d / scale
+    error = _safe_normalize(recon_error)
+    hot = _safe_normalize(temperature)
+    balance = np.clip(novelty_bias, 0, 1)
+    starter = int(np.argmax((0.35 + .65*balance)*error +
+                            (0.65-.25*balance)*hot))
+    path = [starter]
+    unused = set(range(n)) - {starter}
+    while unused:
+        last = path[-1]
+        def score(i):
+            novelty = (.65*error[i] + .35*hot[i])
+            time_change = abs(i - last) / max(1, n-1)
+            return (0.7*d[last, i] + .35*balance*novelty +
+                    .25*time_change)
+        chosen = max(sorted(unused), key=score)
+        path.append(chosen)
+        unused.remove(chosen)
+    if path == list(range(n)):
+        path = path[1:] + path[:1]
+
+    original_span = max(src[-1] - src[0], .05)
+    # Make the instrument's active portion occupy more of the total duration.
+    # Reserve enough room for a final release when duration preservation is on.
+    target_span = original_span + max(0, min(duration*.78, duration-1.25) -
+                                      original_span) * np.clip(spread, 0, 1)
+    gaps = np.maximum(np.diff(src), .12)
+    # Original inter-onset intervals are recomposed as well as the note order.
+    remixed = np.array([gaps[(path[j]+j) % len(gaps)] for j in range(n-1)])
+    contrast = np.array([min(2.0,d[path[j],path[j+1]])
+                         for j in range(n-1)])
+    weights = remixed * (0.75 + .45*contrast + .25*balance)
+    weights = np.maximum(weights, .05)
+    slots = np.concatenate([[0.0], np.cumsum(weights)])
+    slots *= target_span / max(slots[-1], 1e-8)
+    target = np.zeros(n)
+    for slot, idx in enumerate(path):
+        target[idx] = float(slots[slot])
+
+    # At intensity=0, each onset stays precisely where it was. At 1, each
+    # onset reaches its new assigned slot. Anchoring continuously reduces
+    # both the permutation and the temporal displacement.
+    strength = np.clip(intensity, 0, 1) * (1 - .82*np.clip(stability_bias, 0, 1))
+    new_time = src + strength*(target-src)
+    # Anchor the first actual attack to t=0, avoiding a gratuitous silent lead-in.
+    new_time -= max(0., float(np.min(new_time)))
+    order = list(np.argsort(new_time, kind='stable'))
+    return order, new_time, path
+
+
+def separate_spectral_event_layers(audio, sr, events):
+    """Partition the input complex STFT into overlapping event-owned layers.
+
+    Uses onset spectral contrast and exponentially decaying temporal priors.
+    A common mask for all input channels preserves stereo phase relationships.
+    The masks add to one at each time/frequency bin. No event has a hard end.
+    """
+    import numpy as np
+    from scipy.signal import stft, istft
+    from scipy.ndimage import gaussian_filter1d
+
+    data = audio[:, None] if audio.ndim == 1 else audio
+    n_samples, n_ch = data.shape
+    fft = 2048 if sr >= 16000 else 1024
+    hop = fft // 4
+    freqs, times, spectrum = stft(data.T, fs=sr, window='hann',
+                                  nperseg=fft, noverlap=fft-hop,
+                                  boundary='zeros', padded=True, axis=-1)
+    mag = np.sqrt(np.mean(np.abs(spectrum)**2, axis=0)).astype(np.float32)
+    n_events = len(events)
+    n_bins, n_frames = mag.shape
+    onsets = np.array([ev['start_time'] for ev in events])
+    priors = np.zeros((n_events, n_frames), dtype=np.float32)
+    templates = np.zeros((n_events, n_bins), dtype=np.float32)
+    for i, t0 in enumerate(onsets):
+        post = np.where((times>=t0+.022)&(times<=t0+.18))[0]
+        if len(post)<2:
+            post = np.where((times>=t0)&(times<=t0+.22))[0]
+        if len(post)==0:
+            post=np.array([np.argmin(np.abs(times-t0))])
+        pre=np.where((times>=max(0,t0-.16))&(times<t0-.025))[0]
+        before=(np.mean(mag[:,pre],axis=1) if len(pre)>=2
+                else np.zeros(n_bins,dtype=np.float32))
+        after=np.mean(mag[:,post],axis=1)
+        novelty=np.maximum(after - .68*before, 0)
+        if np.max(novelty)<=1e-9:
+            novelty=after
+        novelty=gaussian_filter1d(novelty,sigma=.95)
+        novelty /= max(float(np.max(novelty)),1e-10)
+        templates[i] = np.maximum(novelty, .0001)**1.55
+
+        # Permit long ringing across attacks. The template, not a hard gate,
+        # differentiates simultaneous partials. A 20 ms preroll saves attacks.
+        age=times-t0
+        next_gap = (onsets[i+1]-t0) if i+1<n_events else 1.8
+        tau = max(1.1,min(5.5, 1.2+1.5*next_gap))
+        active=age>=-.024
+        age_pos=np.maximum(age,0)
+        prior=np.exp(-age_pos/tau).astype(np.float32)
+        prior *= np.clip((age+.024)/.045,0,1).astype(np.float32)
+        prior[~active]=0
+        prior *= (1 + .7*np.exp(-age_pos/.17)).astype(np.float32)
+        priors[i]=prior
+
+    # Re-normalize with positive support. The first event owns any very early
+    # bins, so even pre-attack room tone is not silently discarded.
+    masks=np.zeros((n_events,n_bins,n_frames),dtype=np.float32)
+    for i in range(n_events):
+        masks[i]=templates[i,:,None]*priors[i,None,:]
+    denom=np.sum(masks,axis=0)
+    small=denom < 1e-12
+    denom=np.maximum(denom, 1e-12)
+    masks /= denom[None,:,:]
+    if np.any(small):
+        masks[:,small]=0
+        masks[0,small]=1
+
+    layers=[]
+    for i in range(n_events):
+        _, layer = istft(spectrum*masks[i][None,:,:], fs=sr,
+                         window='hann', nperseg=fft, noverlap=fft-hop,
+                         input_onesided=True, boundary=True)
+        layer=np.asarray(layer.T[:n_samples,:],dtype=np.float32)
+        if len(layer)<n_samples:
+            layer=np.pad(layer,((0,n_samples-len(layer)),(0,0)))
+        layers.append(layer)
+    return layers
+
+
+def reconstruct_layered(audio, sr, events, new_onsets, tail_overlap=.85,
+                        preserve_duration=True, protect_release=True):
+    """Relocate independent spectral layers, retaining polyphonic resonance."""
+    import numpy as np
+    if len(events)<2 or np.max(np.abs(new_onsets-
+           np.array([e['start_time'] for e in events])))<1e-7:
+        return audio.copy()
+    layers=separate_spectral_event_layers(audio,sr,events)
+    n_src=len(audio)
+    overlap=float(np.clip(tail_overlap,0,1))
+    tail_max=.7 + 8.8*overlap
+    n_ch=1 if audio.ndim==1 else audio.shape[1]
+    if preserve_duration:
+        output_length=n_src
+    else:
+        output_length=n_src
+        for i,(ev,t_new) in enumerate(zip(events,new_onsets)):
+            tail = max(tail_max,n_src/sr-ev['start_time']) if (protect_release and i==len(events)-1) else tail_max
+            remaining=min(tail,n_src/sr-ev['start_time'])
+            output_length=max(output_length,int(np.ceil((t_new+remaining)*sr)))
+    output=np.zeros((output_length,n_ch),dtype=np.float32)
+    for i,(ev,layer,t_new) in enumerate(zip(events,layers,new_onsets)):
+        t_old=float(ev['start_time'])
+        src_start=max(0,int(round((t_old-.025)*sr)))
+        tail = max(tail_max,n_src/sr-t_old) if (protect_release and i==len(events)-1) else tail_max
+        src_stop=min(n_src,int(round((t_old+tail)*sr)))
+        if src_stop<=src_start: continue
+        target_start=int(round(t_new*sr)) - int(round(t_old*sr)) + src_start
+        signal=layer[src_start:src_stop,:].copy()
+        n=len(signal)
+        # Preserve attack leading edge. Never fade at subsequent attacks;
+        # tails cross other events and fade only at their own natural end.
+        leading=min(n//3,int(.014*sr))
+        if leading>1:
+            signal[:leading,:]*=np.linspace(0,1,leading,dtype=np.float32)[:,None]
+        trailing=min(n//2,int((.16+.30*overlap)*sr))
+        if trailing>1:
+            signal[-trailing:,:]*=np.linspace(1,0,trailing,dtype=np.float32)[:,None]
+        dest_a=max(0,target_start)
+        dest_b=min(output_length,target_start+n)
+        if dest_b>dest_a:
+            output[dest_a:dest_b,:]+=signal[dest_a-target_start:dest_b-target_start,:]
+    if preserve_duration:
+        # In the fixed-length case the last note can still be sounding at
+        # the horizon. Apply a gentle global release instead of a hard cut.
+        fade=min(output_length//3,int(.43*sr))
+        if fade>1:
+            output[-fade:,:]*=np.linspace(1,0,fade,dtype=np.float32)[:,None]
+    # Match broad integrated loudness so that the new composition does not
+    # sound weaker merely because its attacks are more widely spaced.
+    ref_rms=float(np.sqrt(np.mean(audio.astype(np.float64)**2)))
+    out_rms=float(np.sqrt(np.mean(output.astype(np.float64)**2)))
+    if out_rms>1e-9:
+        output *= min(1.6, ref_rms/out_rms)
+    peak=float(np.max(np.abs(output))) if output.size else 0
+    if peak>.98: output*=.98/peak
+    return output[:,0] if audio.ndim==1 else output
+
+
+
+# ---------------------------------------------------------------------------
+# v1.8: CLEAN FULL-BAND EVENT RELOCATION (NO SPECTRAL MASKS)
+# ---------------------------------------------------------------------------
+# The v1.7 spectral partition introduces phasey / watery sidebands because
+# overlapping piano harmonics cannot be uniquely assigned with time-varying
+# STFT masks. Instead move *unaltered original waveform* between attacks.
+# Short events can continue with correlation-matched, time-domain, crossfaded
+# decay loops; no resampling, masking, FFT resynthesis or phase vocoder.
+# This is not source separation: earlier notes sounding under later attacks
+# remain part of the later event. Correlation-matched decay loops can sound
+# repetitive on very long tails; users should compare both renderers.
+
+def _estimate_loop_period(core, sr):
+    """Find ~60-180 ms lag with similar 25 ms stereo waveform before splice.
+
+    Repeated segment starts Q samples *before* selected lag, permitting a
+    phase-consistent Q-sample complementary overlap at every cycle.
+    """
+    import numpy as np
+    from scipy.signal import correlate
+    length = len(core)
+    q = max(24, int(.018*sr))
+    pmin = max(q*2, int(.065*sr))
+    pmax = min(int(.17*sr), length - q - 16)
+    if pmax < pmin:
+        return None, q
+    # Evaluate mono composite: strongest channel if very asymmetric.
+    power = np.mean(core.astype(np.float64)**2,axis=0)
+    mono = core[:,int(np.argmax(power))].astype(np.float64)
+    target = mono[-q:]
+    past = mono[max(0,length-pmax-q):length-pmin]
+    # Correlation of target with all candidate windows in past.
+    if len(past)<q: return None, q
+    dot = correlate(past, target,mode='valid',method='fft')
+    cumulative = np.concatenate(([0.],np.cumsum(past**2)))
+    energy = cumulative[q:]-cumulative[:-q]
+    ref_energy = np.sum(target*target)
+    corr=dot/np.maximum(np.sqrt(energy*ref_energy),1e-15)
+    # Candidate starts correspond to length - period - q.
+    offset = max(0,length-pmax-q)
+    idx = np.arange(len(dot))
+    period = length-q-(offset+idx)
+    acceptable=(period>=pmin)&(period<=pmax)
+    # Favor long loops very slightly to avoid flutter.
+    scores = corr + .015*period/max(pmax,1)
+    scores[~acceptable]=-np.inf
+    best=int(np.argmax(scores))
+    # Poorly correlated signals (noise/complex transients) should not loop.
+    if not np.isfinite(scores[best]) or corr[best] < .55:
+        return None, q
+    return int(period[best]),q
+
+
+def _time_domain_sustain(core, sr, extension_sec, release_strength):
+    """Continue event sustain by sample-coherent looping and damp it.
+
+    The first `len(core)` samples stay original (except the end-Q overlap).
+    Repetitions use stereo-identical edit points and complementary crossfades.
+    """
+    import numpy as np
+    if extension_sec <= 0.01 or len(core)<int(.14*sr):
+        return core
+    p,q = _estimate_loop_period(core,sr)
+    if p is None:
+        # No believable periodic continuation -> a clean time-domain release.
+        fade=min(len(core)//3,int((.07+.13*release_strength)*sr))
+        out=core.copy()
+        if fade>1:
+            out[-fade:]*=(.5+.5*np.cos(np.linspace(0,np.pi,fade)))[:,None]
+        return out
+    extra=int(round(extension_sec*sr))
+    segment=core[-p-q:].copy()
+    # Fill from a single periodic, phase-matched source without transposing.
+    result=np.zeros((len(core)+extra+q,core.shape[1]),dtype=np.float32)
+    result[:len(core)] = core
+    old_end=len(core)
+    fade=(.5-.5*np.cos(np.linspace(0,np.pi,q,dtype=np.float32)))[:,None]
+    while old_end < len(core)+extra:
+        start=old_end-q
+        used=min(len(segment),len(result)-start)
+        if used<=q: break
+        result[start:start+q] = (1-fade)*result[start:start+q] + fade*segment[:q]
+        result[old_end:start+used] = segment[q:used]
+        old_end = start+used
+    result=result[:min(len(result),old_end)]
+    # Exponential piano-like release with a gentle floorless terminal taper.
+    # At t=0 continuation equals the source, decaying progressively thereafter.
+    n=len(result)-len(core)
+    if n>0:
+        t=np.arange(n,dtype=np.float32)/sr
+        tau=.45 + 1.35*release_strength
+        envelope=np.exp(-t/tau)
+        end_fade=min(n,int(.11*sr))
+        if end_fade>1:
+            envelope[-end_fade:]*=(.5+.5*np.cos(np.linspace(0,np.pi,end_fade)))
+        result[len(core):]*=envelope[:,None]
+    return result
+
+
+def reconstruct_clean(audio, sr, events, new_onsets, tail_overlap=.85,
+                      preserve_duration=True, protect_release=True):
+    """Clean relocation of exact attack waveforms + sample-domain ringing.
+
+    No STFT filtering. When tail_overlap=0, all audio comes from untouched
+    source slices; only short fade envelopes, layering and global gain change.
+    When tail_overlap>0, sample-domain loops are an explicitly optional effect.
+    """
+    import numpy as np
+    src_onsets = np.array([e['start_time'] for e in events])
+    if len(events)<2 or np.max(abs(new_onsets-src_onsets))<1e-7:
+        return audio.copy()
+    data = audio[:,None] if audio.ndim==1 else audio
+    n_src,n_ch=data.shape
+    duration=n_src/sr
+    overlap=float(np.clip(tail_overlap,0,1))
+    # CRITICAL: 0 means strictly original samples (plus edge fades), with
+    # *no* FFT, no resampling, no looped material. This is the clean baseline.
+    # Higher settings OPTIONAL: add phase-matched periodic audio repeats to
+    # lengthen short releases, at some risk of audible periodicity.
+    sustain_time=(.12 + 1.10*overlap**1.4) if overlap>0.02 else 0.0
+    dest_end=n_src
+    if not preserve_duration:
+        for i,e in enumerate(events):
+            t0=float(e['start_time']); t1=float(e['end_time'])
+            extra=0 if i==len(events)-1 else sustain_time
+            dest_end=max(dest_end,int(np.ceil((new_onsets[i]+(t1-t0)+extra)*sr)))
+    output=np.zeros((dest_end,n_ch),dtype=np.float32)
+    for i,(ev,t_new) in enumerate(zip(events,new_onsets)):
+        a=max(0,min(n_src,int(round(ev['start_time']*sr))))
+        b=max(a,min(n_src,int(round(ev['end_time']*sr))))
+        if b-a<=4: continue
+        core=np.array(data[a:b],dtype=np.float32,copy=True)
+        # Non-final clips are exact source waveform slices in strict mode;
+        # fade their final ~60 ms gently to eliminate abrupt boundaries.
+        # Resonant mode can additionally extend each clip with OPTIONAL
+        # correlation-matched full-band waveform looping.
+        if i<len(events)-1:
+            if sustain_time>0:
+                core=_time_domain_sustain(core,sr,sustain_time,overlap)
+            else:
+                release=min(len(core)//4,int(.06*sr))
+                if release>1:
+                    core[-release:]*=(.5+.5*np.cos(np.linspace(
+                        0,np.pi,release,dtype=np.float32)))[:,None]
+        elif not protect_release:
+            # Opting out of protection permits a shorter last release,
+            # without *ever* synthesizing or spectrally altering its sound.
+            cutoff=min(len(core),int(max(2.,sustain_time*2.5)*sr))
+            if cutoff<len(core):
+                core=core[:cutoff].copy()
+                release=min(len(core)//4,int(.22*sr))
+                core[-release:]*=(.5+.5*np.cos(np.linspace(
+                    0,np.pi,release,dtype=np.float32)))[:,None]
+        # Pre-onset silence in the source detector usually hides this ramp.
+        lead=min(len(core)//4,int(.003*sr))
+        if lead>1 and i>0:
+            core[:lead]*=np.linspace(0,1,lead,dtype=np.float32)[:,None]
+        start=int(round(t_new*sr))
+        src_offset=max(0,-start)
+        end=min(dest_end,start+len(core))
+        if end>max(0,start):
+            output[max(0,start):end]+=core[src_offset:src_offset+end-max(0,start)]
+    if preserve_duration:
+        # Click-free file ending if a relocated long tail reaches the boundary.
+        release=min(int(.10*sr),len(output)//4)
+        if release>1:
+            output[-release:]*=(.5+.5*np.cos(np.linspace(0,np.pi,release,dtype=np.float32)))[:,None]
+    ref_rms=float(np.sqrt(np.mean(data.astype(np.float64)**2)))
+    out_rms=float(np.sqrt(np.mean(output.astype(np.float64)**2)))
+    if out_rms>1e-9:
+        output*=min(1.22,ref_rms/out_rms)
+    peak=float(np.max(np.abs(output))) if output.size else 0
+    if peak>.98:output*=.98/peak
+    return output[:,0] if audio.ndim==1 else output
+
+
+
+# ---------------------------------------------------------------------------
+# v1.9: ORGANIC MODAL RELEASE (CLEAN WAVEFORM + CONTINUOUS RING-DOWN)
+# ---------------------------------------------------------------------------
+# Preserve original full-band attacks, but give each truncated event its own
+# estimated, freely-decaying harmonic tail. The tail is fit from the final
+# stationary 160 ms of the event using inharmonic sinusoidal modes. The dry
+# recording is preserved through most of the event; a short seamless time-
+# domain crossfade takes over with the predicted oscillations BEFORE the cut.
+# No repeating audio grains, time stretching, pitch shifts or STFT masks.
+# This is NOT a true separation of co-occurring notes; the model extrapolates
+# all tonal components audible at an event boundary (including older notes).
+
+def _organic_modal_release(core, sr, release_seconds):
+    """Return original event with a harmonic ring-down after its source cut.
+
+    Fit the last ~160 ms of original waveform to a sparse set of stationary
+    inharmonic sinusoids, then predict future samples with frequency-dependent
+    exponential damping. A cosine blend *before* the original cut avoids
+    silence or a hard phase reset at the event boundary.
+    """
+    import numpy as np
+    from scipy.signal import find_peaks
+    from scipy.linalg import lstsq
+
+    if len(core) < int(.17*sr) or release_seconds<=.0:
+        return core
+    n, nc = core.shape
+    analysis_n = min(n, int(.25*sr))
+    fit_n = min(n, int(.16*sr))
+    x = core.astype(np.float64)
+    mono = np.mean(x[-analysis_n:], axis=1)
+    window = np.hanning(analysis_n)
+    nfft = 1 << int(np.ceil(np.log2(analysis_n*6)))
+    spectrum = np.fft.rfft(mono*window, n=nfft)
+    amps = np.abs(spectrum)
+    freqs = np.fft.rfftfreq(nfft, 1.0/sr)
+    min_distance = max(2, int(nfft*9.0/sr))
+    peaks, _ = find_peaks(amps, distance=min_distance,
+                          prominence=amps.max()*.004)
+    peaks = peaks[(freqs[peaks]>=35) & (freqs[peaks]<=min(7100,sr*.46))]
+    if len(peaks)==0:
+        return _organic_fallback_release(core,sr,release_seconds)
+    max_modes=90
+    peaks=peaks[np.argsort(amps[peaks])[-max_modes:]]
+    # Log-parabolic refinement to avoid a 1-bin pitch drift in long tails.
+    ll=np.log(np.maximum(amps[peaks-1],1e-16))
+    mm=np.log(np.maximum(amps[peaks],1e-16))
+    rr=np.log(np.maximum(amps[peaks+1],1e-16))
+    offset=np.clip(.5*(ll-rr)/(ll-2*mm+rr+1e-12),-.5,.5)
+    f=(peaks+offset)*sr/nfft
+
+    t_fit=(np.arange(fit_n,dtype=np.float64)-fit_n)/sr
+    phase=2*np.pi*t_fit[:,None]*f[None,:]
+    basis=np.concatenate([np.cos(phase),np.sin(phase)],axis=1)
+    # Prefer the samples closest to the splice, for better amplitude/phase
+    # continuity. Robust least squares resolves overlapping inharmonic modes.
+    weights=np.linspace(.60,1.0,fit_n)[:,None]
+    try:
+        coef, _, _, _=lstsq(basis*weights, x[-fit_n:]*weights,
+                           lapack_driver='gelsy',check_finite=False)
+    except Exception:
+        return _organic_fallback_release(core,sr,release_seconds)
+    m=len(f)
+    cosine=coef[:m,:]
+    sine=coef[m:,:]
+
+    # Ensure that a full release becomes inaudible before the final fade.
+    release_seconds=float(np.clip(release_seconds,.35,14))
+    tail_n=int(round(release_seconds*sr))
+    cross_n=min(int(.12*sr),fit_n//2,n//4)
+    # Calculate continuation in moderate-sized blocks so a long tail doesn't
+    # allocate (duration x number_of_modes) temporary arrays.
+    synth=np.empty((tail_n+cross_n,nc),dtype=np.float32)
+    chunk=8192
+    for left in range(0,len(synth),chunk):
+        right=min(left+chunk,len(synth))
+        t=(np.arange(left,right,dtype=np.float64)-cross_n)/sr
+        theta=2*np.pi*t[:,None]*f[None,:]
+        # High piano harmonics damp somewhat faster than fundamentals.
+        tau=release_seconds/4.8 / (1.0 + .60*(f/4000.0)**1.15)
+        decay=np.exp(-np.maximum(t,0)[:,None]/tau[None,:])
+        values=(np.cos(theta)*decay)@cosine+(np.sin(theta)*decay)@sine
+        synth[left:right,:]=values.astype(np.float32)
+    # Damped modes are below -40 dB at the end. Short final taper to -infinity.
+    taper=min(tail_n//4,int(.38*sr))
+    if taper>1:
+        env=.5+.5*np.cos(np.linspace(0,np.pi,taper,dtype=np.float32))
+        synth[-taper:]*=env[:,None]
+    output=np.empty((n+tail_n,nc),dtype=np.float32)
+    output[:n]=core
+    angle=np.linspace(0,np.pi/2,cross_n,dtype=np.float32)
+    fade=(np.sin(angle)**2)[:,None]
+    output[n-cross_n:n]=core[-cross_n:]*(1-fade)+synth[:cross_n]*fade
+    output[n:]=synth[cross_n:]
+    return output
+
+
+def _organic_fallback_release(core, sr, seconds):
+    """For noise/ill-conditioned events, avoid unstable prediction or loops.
+
+    Keep the source with a short gentle taper, which is more honest than
+    synthesizing indefinite spurious resonances without reliable modes.
+    """
+    import numpy as np
+    out=core.copy()
+    n=min(len(out)//3,int(.22*sr))
+    if n>1:
+        out[-n:]*=(.5+.5*np.cos(np.linspace(0,np.pi,n,dtype=np.float32)))[:,None]
+    return out
+
+
+def reconstruct_organic(audio, sr, events, new_onsets, release_seconds=4.0,
+                        preserve_duration=False, protect_release=True):
+    """Move full-band waveform events with modal tails continuing in overlap.
+
+    Not a source separator. Original long final recorded release is retained
+    unaltered. Preserve_duration=True keeps the requested file duration, using
+    a gentle final taper only if the last sustained note reaches its edge.
+    """
+    import numpy as np
+    data = audio[:,None] if audio.ndim==1 else audio
+    if len(events)<2 or np.max(np.abs(np.asarray(new_onsets)-
+          np.array([ev['start_time'] for ev in events])))<1e-7:
+        return audio.copy()
+    nsrc,nc=data.shape
+    releases=[]
+    # With preservation OFF, the file ends at the last completed acoustic
+    # release, rather than padding up to the old input duration with silence.
+    last=0
+    for i,(ev,tnew) in enumerate(zip(events,new_onsets)):
+        a=max(0,min(nsrc,int(round(ev['start_time']*sr))))
+        b=max(a,min(nsrc,int(round(ev['end_time']*sr))))
+        core=np.array(data[a:b],dtype=np.float32,copy=True)
+        if not len(core):continue
+        if i<len(events)-1:
+            wave=_organic_modal_release(core,sr,release_seconds)
+        elif protect_release:
+            wave=core
+        else:
+            # Protect original audible material even if the optional special
+            # release flag is off; no artificial hard cutoff of the last note.
+            wave=core
+        start=max(0,int(round(float(tnew)*sr)))
+        last=max(last,start+len(wave))
+        releases.append((start,wave))
+    nout=nsrc if preserve_duration else last
+    output=np.zeros((nout,nc),dtype=np.float32)
+    for start,wave in releases:
+        end=min(nout,start+len(wave))
+        if end>start:
+            output[start:end]+=wave[:end-start]
+    # If users force exact duration and a tail meets the file edge, apply a
+    # long fade to avoid a discontinuity. Recommend duration OFF for organics.
+    if preserve_duration:
+        fade=min(int(.45*sr),nout//5)
+        if fade>1:
+            output[-fade:]*=(.5+.5*np.cos(np.linspace(0,np.pi,fade,dtype=np.float32)))[:,None]
+    peak=float(np.max(np.abs(output))) if output.size else 0.0
+    if peak>.985:
+        output*=.985/peak
+    return output[:,0] if audio.ndim==1 else output
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Stage 6 — Reconstruction
 # ═══════════════════════════════════════════════════════════════════════════
@@ -768,76 +1497,113 @@ def _smooth_clicks(seg, radius):
 # Stage 7 — Output
 # ═══════════════════════════════════════════════════════════════════════════
 
-def compute_displacement_stats(events, order, sr):
-    """Compute displacement statistics."""
+def compute_displacement_stats(events, order, sr, core_bounds=None):
+    """Compute event-centre displacement using the actual splice geometry."""
     import numpy as np
 
     n = len(events)
-    displacements = []
+    if n == 0:
+        return []
 
+    if core_bounds is not None:
+        source_centers = [(core_bounds[i] + core_bounds[i+1])/(2.0*sr)
+                          for i in range(n)]
+        cursor = 0
+        output_centers = np.zeros(n, dtype=float)
+        for idx in order:
+            length = core_bounds[idx+1] - core_bounds[idx]
+            output_centers[idx] = (cursor + .5*length)/sr
+            cursor += length
+        return [abs(output_centers[i]-source_centers[i])*1000.0
+                for i in range(n)]
+
+    xfade = max(4, int(XFADE_SEC * sr))
+    lengths = []
+    source_centers = []
+    for ev in events:
+        s = max(0, int(float(ev["start_time"]) * sr))
+        e = max(s, int(float(ev["end_time"]) * sr))
+        lengths.append(e - s)
+        source_centers.append((s + e) / (2.0 * sr))
+
+    # Mirror reconstruct(): order[new_position] = original event index.
+    output_centers = np.zeros(n, dtype=float)
+    wp = 0
     for new_pos, orig_idx in enumerate(order):
-        # Displacement in events
-        d_events = abs(new_pos - orig_idx)
-        # Displacement in milliseconds
-        if orig_idx < n and new_pos < n:
-            orig_center = (events[orig_idx]["start_time"]
-                           + events[orig_idx]["end_time"]) / 2
-            # Estimate new center from relocated position
-            total_dur = sum(e["end_time"] - e["start_time"] for e in events)
-            new_center = (total_dur * new_pos / max(1, n))
-            d_ms = abs(new_center - orig_center) * 1000
-            displacements.append(d_ms)
+        if orig_idx < 0 or orig_idx >= n:
+            continue
+        cl = lengths[orig_idx]
+        output_centers[orig_idx] = (wp + 0.5 * cl) / sr
+        end = wp + cl
+        if cl < xfade * 3:
+            wp = end
+        else:
+            wp = end - xfade if new_pos < len(order) - 1 else end
 
-    return displacements
+    return [abs(output_centers[i] - source_centers[i]) * 1000.0
+            for i in range(n)]
 
 
 def write_stats_file(path, events, order, regimes, temperature,
-                     losses, sr, warnings, Z_latent=None):
+                     losses, sr, warnings, Z_latent=None,
+                     core_bounds=None, render_mode="legacy", new_onsets=None):
     """Write text report for Praat."""
     import numpy as np
 
     n = len(events)
     n_moved = sum(1 for i, o in enumerate(order[:n]) if o != i)
-    displacements = compute_displacement_stats(events, order, sr)
+    if new_onsets is not None:
+        displacements = [abs(new_onsets[i] - events[i]['start_time'])*1000
+                         for i in range(len(events))]
+    else:
+        displacements = compute_displacement_stats(events, order, sr, core_bounds)
 
     regime_counts = [int(np.sum(regimes == r)) for r in range(4)]
     regime_pcts = [100.0 * c / max(1, n) for c in regime_counts]
 
-    # ── PCA projection for displacement visualization ─────────────────
+    # ── PCA projection + true timeline relocation for visualization ───
     ev_x = []
     ev_y = []
     ev_regime = []
-    reloc_x = []
-    reloc_y = []
+    ev_temperature = []
+    destination_rank = []
 
     if Z_latent is not None and len(Z_latent) > 0:
         mean_pt = np.mean(Z_latent, axis=0)
         centered = Z_latent - mean_pt
-        if centered.shape[1] >= 2:
+        if centered.shape[0] >= 2 and centered.shape[1] >= 2:
             U, S, Vt = np.linalg.svd(centered, full_matrices=False)
             proj = centered.dot(Vt[:2].T)
         else:
+            # One event (or one latent dimension) has no 2-D PCA plane.
+            # Keep a truthful degenerate projection instead of indexing a
+            # non-existent second singular vector.
             proj = np.column_stack(
                 [centered[:, 0], np.zeros(len(centered))])
 
         ev_x = proj[:, 0].tolist()
         ev_y = proj[:, 1].tolist()
         ev_regime = regimes.tolist()
+        ev_temperature = temperature.tolist()
 
-        # Relocated positions: event at original index i moves to
-        # position order[i] in the output. Map relocated ordering to
-        # latent coordinates by looking up Z of the event at each slot.
-        for new_pos in range(min(len(order), n)):
-            orig_idx = order[new_pos]
-            if orig_idx < n:
-                reloc_x.append(proj[orig_idx, 0])
-                reloc_y.append(proj[orig_idx, 1])
-            else:
-                reloc_x.append(0.0)
-                reloc_y.append(0.0)
+        # order[new_position] = original event index. Invert it so each
+        # original event is paired with its REAL destination rank. The
+        # latent vector itself never moves; only the event's timeline rank does.
+        dest = np.arange(n, dtype=int)
+        for new_pos, orig_idx in enumerate(order[:n]):
+            if 0 <= orig_idx < n:
+                dest[orig_idx] = new_pos
+        destination_rank = dest.tolist()
 
     with open(path, "w") as f:
         f.write("n_events=%d\n" % n)
+        f.write("render_mode=%s\n" % render_mode)
+        if core_bounds is not None or new_onsets is not None:
+            for i, ev in enumerate(events):
+                f.write("onset_%d=%.6f\n" % (i, ev["start_time"]))
+        if new_onsets is not None:
+            for i, t_new in enumerate(new_onsets):
+                f.write('destination_onset_%d=%.6f\n' % (i,t_new))
         f.write("n_moved=%d\n" % n_moved)
         f.write("avg_displacement_ms=%.1f\n" %
                 (np.mean(displacements) if displacements else 0))
@@ -856,16 +1622,17 @@ def write_stats_file(path, events, order, regimes, temperature,
         f.write("min_event_dur=%.3f\n" % np.min(durations))
         f.write("max_event_dur=%.3f\n" % np.max(durations))
 
-        # ── Latent displacement map data ──────────────────────────────
+        # ── Latent field + timeline relocation data ───────────────────
         n_pts = min(len(ev_x), 100)
         f.write("n_disp_pts=%d\n" % n_pts)
         for i in range(n_pts):
-            rx = reloc_x[i] if i < len(reloc_x) else ev_x[i]
-            ry = reloc_y[i] if i < len(reloc_y) else ev_y[i]
+            dest = destination_rank[i] if i < len(destination_rank) else i
+            temp = ev_temperature[i] if i < len(ev_temperature) else 0.0
             reg = int(ev_regime[i]) if i < len(ev_regime) else 0
-            # Format: orig_x,orig_y,reloc_x,reloc_y,regime
-            f.write("dp_%d=%.4f,%.4f,%.4f,%.4f,%d\n" % (
-                i, ev_x[i], ev_y[i], rx, ry, reg))
+            # Format: latent_x,latent_y,destination_rank,temperature,regime.
+            # Z is not relocated; destination_rank is the actual timeline move.
+            f.write("dp_%d=%.4f,%.4f,%d,%.4f,%d\n" % (
+                i, ev_x[i], ev_y[i], dest, temp, reg))
 
         if warnings:
             f.write("warning=%s\n" % "; ".join(warnings))
@@ -876,7 +1643,7 @@ def write_stats_file(path, events, order, regimes, temperature,
 # ═══════════════════════════════════════════════════════════════════════════
 
 def main():
-    if len(sys.argv) != 12:
+    if len(sys.argv) not in (12, 15, 17, 18):
         print("Usage: python latent_relocation.py "
               "input.wav events.csv output.wav stats.txt "
               "learning_steps latent_size relocation_intensity "
@@ -900,6 +1667,22 @@ def main():
     nov_bias     = float(sys.argv[9])
     preserve_dur = int(float(sys.argv[10]))
     seed         = int(sys.argv[11])
+    if len(sys.argv)==12:
+        render_mode='legacy'
+    elif len(sys.argv)==15:
+        # Backward compatibility with the v1.6 Praat UI.
+        render_mode='musical' if int(sys.argv[12])==1 else 'legacy'
+    elif len(sys.argv)==17:
+        # The v1.8 Praat menu used 1=clean,2=layered,3=musical,4=legacy.
+        render_mode={1:'clean', 2:'layered', 3:'musical', 4:'legacy'}.get(int(sys.argv[12]), 'clean')
+    else:
+        render_mode={1:'organic', 2:'clean', 3:'layered', 4:'musical', 5:'legacy'}.get(int(sys.argv[12]), 'organic')
+    onset_sensitivity = float(sys.argv[13]) if len(sys.argv)>=15 else 0.5
+    protect_release = bool(int(float(sys.argv[14]))) if len(sys.argv)>=15 else True
+    event_spread = float(sys.argv[15]) if len(sys.argv)>=17 else 0.8
+    tail_overlap = float(sys.argv[16]) if len(sys.argv)>=17 else .85
+    organic_release = float(sys.argv[17]) if len(sys.argv)==18 else 4.0
+    organic_release = max(.35,min(14.0,organic_release))
 
     n_steps     = max(10, min(500, n_steps))
     latent_size = max(2, min(32, latent_size))
@@ -923,11 +1706,22 @@ def main():
     audio, sr = sf.read(in_wav, always_2d=False)
     audio = np.asarray(audio, dtype=np.float32)
     events = load_event_table(events_csv)
+    if render_mode in ("musical", "layered", "clean", "organic"):
+        events, onsets = detect_musical_events(audio, sr, onset_sensitivity)
+    else:
+        onsets = []
     n_samples = len(audio) if audio.ndim == 1 else audio.shape[0]
 
     print("    Audio: %.2fs  SR=%d  Shape=%s" % (
         n_samples / sr, sr, audio.shape))
-    print("    Events: %d" % len(events))
+    print("    Events: %d | Reconstruction: %s" % (len(events), render_mode))
+    if render_mode in ("musical", "layered", "clean", "organic"):
+        print("    Attack positions (s): %s" %
+              ", ".join("%.3f" % t for t in onsets))
+
+    if len(events) == 0:
+        print("ERROR: event table is empty", file=sys.stderr)
+        sys.exit(1)
 
     if len(events) < 3:
         warnings.append("Too few events (%d) for meaningful learning" %
@@ -968,25 +1762,71 @@ def main():
 
     # ---- Relocation ----
     print("  [Py 5/6] Relocating events...")
-    clips = extract_event_audio(audio, events, sr)
-    order = relocate_events(events, Z_latent, temperature, affinity,
-                            regimes, recon_err, reloc_int, stab_bias,
-                            nov_bias)
+    new_onsets = None
+    if render_mode in ('layered', 'clean', 'organic'):
+        order, new_onsets, target_path = latent_composition_times(
+            events, Z_latent, recon_err, temperature, reloc_int,
+            stab_bias, nov_bias, event_spread, n_samples/sr, seed)
+        print('    Target latent path: %s' % target_path)
+        print('    New attack times by original event: %s' %
+              ', '.join('%.2f' % t for t in new_onsets))
+    else:
+        order = relocate_events(events, Z_latent, temperature, affinity,
+                                regimes, recon_err, reloc_int, stab_bias,
+                                nov_bias)
+
+    core_bounds = None
+    if render_mode == "musical":
+        core_bounds = musical_core_boundaries(events, sr, n_samples)
+        if protect_release and len(events) > 1:
+            # Preserve the final natural long resonance and cadence.
+            release_idx = len(events)-1
+            order = [idx for idx in order if idx != release_idx] + [release_idx]
 
     n_moved = sum(1 for i, o in enumerate(order[:len(events)]) if o != i)
-    print("    Moved: %d/%d events" % (n_moved, len(events)))
+    print("    Moved: %d/%d events | order=%s" %
+          (n_moved, len(events), str([int(k) for k in order])))
+    if n_moved == 0 and (new_onsets is None or np.max(np.abs(new_onsets -
+            np.array([e['start_time'] for e in events])))<.025):
+        warnings.append("No audible reordering with these parameters; increase relocation intensity or reduce stability bias")
 
     # ---- Reconstruct ----
     print("  [Py 6/6] Reconstructing...")
-    output = reconstruct(clips, order, sr, n_samples, bool(preserve_dur))
+    if render_mode == 'organic':
+        print('    Organic modal release: %.2f s per event' % organic_release)
+        output = reconstruct_organic(audio, sr, events, new_onsets,
+                                     organic_release, bool(preserve_dur),
+                                     protect_release)
+    elif render_mode == 'clean':
+        print("    Clean waveform: %s" % (
+            "strict/no loops" if tail_overlap<=0.02 else "optional time-domain sustain"))
+        output = reconstruct_clean(audio, sr, events, new_onsets,
+                                   tail_overlap, bool(preserve_dur),
+                                   protect_release)
+    elif render_mode == 'layered':
+        output = reconstruct_layered(audio, sr, events, new_onsets,
+                                     tail_overlap, bool(preserve_dur),
+                                     protect_release)
+    elif render_mode == "musical":
+        output = reconstruct_musical(audio, order, sr, core_bounds,
+                                     bool(preserve_dur))
+    else:
+        clips = extract_event_audio(audio, events, sr)
+        output = reconstruct(clips, order, sr, n_samples, bool(preserve_dur))
 
-    sf.write(out_wav, output, sr)
+    # Keep the incoming WAV sample encoding instead of silently reducing
+    # float/24-bit material to the soundfile default PCM_16.
+    input_subtype = sf.info(in_wav).subtype
+    sf.write(out_wav, output, sr, subtype=input_subtype)
     write_stats_file(stats_file, events, order, regimes, temperature,
-                     losses, sr, warnings, Z_latent=Z_latent)
+                     losses, sr, warnings, Z_latent=Z_latent,
+                     core_bounds=core_bounds, render_mode=render_mode,
+                     new_onsets=new_onsets)
 
     # Summary
     out_dur = len(output) / sr if output.ndim == 1 else output.shape[0] / sr
-    disps = compute_displacement_stats(events, order, sr)
+    disps = ([abs(new_onsets[i]-events[i]['start_time'])*1000 for i in range(len(events))]
+             if new_onsets is not None else compute_displacement_stats(events, order, sr, core_bounds))
     avg_disp = np.mean(disps) if disps else 0
     print("    Output: %.2fs  |  Avg displacement: %.0f ms" %
           (out_dur, avg_disp))
