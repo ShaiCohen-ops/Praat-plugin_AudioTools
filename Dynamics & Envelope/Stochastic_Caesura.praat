@@ -5,21 +5,35 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.0 (2026)
+# Version: 1.4 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 # Category: Time & Granular
 #
 # WHAT THIS DOES
-#   Changes the temporal relationships between the phrases of one
-#   selected Sound by INSERTING digital silence at acoustically safe
-#   boundaries - existing quiet gaps between phrases - chosen at random.
+#   Adds digital silence to a Sound in two modes:
+#   (A) Sound only: automatically detect quiet phrase boundaries.
+#   (B) Sound + TextGrid: use only explicitly annotated targets.
+#   The eligible locations are selected stochastically (all when density = 100).
 #   Nothing is removed, muted, cut, faded, stretched, filtered,
 #   resampled or normalized: every original sample keeps its value and
 #   its order; only new zero-valued samples are added. The phrases stay
 #   as they are; only the space between them grows.
 #
-# PIPELINE
+# TEXTGRID MODE (select one Sound and one TextGrid)
+#   - IntervalTier: each INNER interval boundary is an insertion point.
+#     No labels are required: empty labels work. The outermost edges
+#     (start and end) are not insertion points.
+#   - PointTier: each point is an insertion point, regardless of label.
+#   - Insert EXACTLY at marked times; no acoustic search and no rejection
+#     of louder locations. No other locations can receive added silence.
+#   - Pause_density_percent = 100 inserts at every marked boundary;
+#     lower values randomly select a subset.
+#   - Markers refer to the ORIGINAL Sound; the TextGrid is not changed.
+#   - Hard cuts may click if a marked position is inside an audible sound;
+#     samples are preserved exactly rather than applying crossfades.
+#
+# PIPELINE (steps 1-4 apply to Sound-only acoustic mode)
 #   1. Level analysis. RMS in 25 ms rectangular windows every 5 ms, per
 #      channel, on a copy with each channel's mean (DC offset) removed;
 #      in dBFS (20 log10 RMS, full scale = 1). Each frame takes the
@@ -51,27 +65,39 @@
 #                   such pair exists the boundary is rejected; no fade
 #                   is ever applied. (A recording with a DC offset in
 #                   its pauses therefore offers no click-safe boundary.)
-#   5. Stochastic choice. Each eligible boundary, in time order, is
-#      selected with probability Pause_density_percent / 100, and only
-#      if it lies at least Minimum_pause_separation_s after the
-#      previously selected one. Each selected boundary receives a pause
-#      length drawn UNIFORMLY between the minimum and maximum, rounded
-#      to whole samples (the reported length is the inserted length).
+#   5. Boundary choice and duration contour. Each eligible boundary, in
+#      time order, is selected with probability Pause_density_percent / 100,
+#      subject to Minimum_pause_separation_s. In Random mode, each selected
+#      pause gets an independent uniform duration; other duration patterns
+#      order the SELECTED pauses (not unselected potential boundaries) in
+#      a geometric rise/fall, alternation, arch, or bounded random walk.
+#      All durations are rounded to samples within the same min-max range.
 #   6. Reconstruction. One output Sound is created at its final length
 #      (original samples + inserted samples) and the original segments
 #      are copied into it by sample index; the inserted spans stay
 #      exact digital zero. The output is then checked sample by sample
 #      against the original (see GUARANTEES).
 #
-# PAUSE MODES (duration range of each inserted pause)
-#   Natural     120 - 450 ms     breathing, reflection, hesitation
-#   Fragmented  400 - 1800 ms    irregular, pronounced interruptions
-#   Suspended   1.5 - 5 s        extended, suspended silences
-#   Custom      Minimum_added_pause_ms - Maximum_added_pause_ms
-#   In every mode the user keeps Pause_density_percent,
-#   Minimum_natural_gap_ms, Minimum_pause_separation_s and Random_seed;
-#   the three named modes only replace the minimum / maximum pause. All
-#   modes use the same conservative detector.
+# PAUSE RANGE SOURCE (independent of the duration contour)
+#   Custom      editable Minimum_added_pause_ms / Maximum_added_pause_ms
+#               [DEFAULT; these input fields are ACTIVE in this mode]
+#   Natural     fixed 120 - 450 ms
+#   Fragmented  fixed 400 - 1800 ms
+#   Suspended   fixed 1500 - 5000 ms
+#   IMPORTANT: The three preset ranges IGNORE the editable min/max fields.
+#   Range_source controls the duration RANGE; Duration_pattern controls its order.
+#   Duration_pattern controls the ORDER of durations across selected pauses:
+#     Random              independent uniform durations (original behavior)
+#     Proportional_growth  constant multiplicative increase from min to max
+#     Proportional_decay   constant multiplicative decrease from max to min
+#     Long_short           alternating max, min, max, min...
+#     Short_long           alternating min, max, min, max...
+#     Arch                 short to long to short (triangular trajectory)
+#     Inverted_arch        long to short to long (triangular trajectory)
+#     Random_walk          continuous, bounded stochastic changes
+#   Pattern_variation_percent introduces optional jitter around structured
+#   contours (0 = no extra jitter; Random_walk still wanders stochastically).
+#   All modes preserve the original samples and insert only exact zeroes.
 #
 # GUARANTEES (verified at run time and reported PASS/FAIL)
 #   - Output samples = original samples + inserted samples; same
@@ -94,26 +120,67 @@
 # ============================================================
 
 # ---------------- Input validation ----------------
-if numberOfSelected ("Sound") <> 1 or numberOfSelected () <> 1
-    exitScript: "Please select exactly one Sound (and nothing else)."
+# Sound alone = automatic acoustic mode; Sound + TextGrid = annotated mode.
+nChosen = numberOfSelected ()
+nSounds = numberOfSelected ("Sound")
+nGrids = numberOfSelected ("TextGrid")
+if nSounds <> 1 or (nChosen <> 1 and (nChosen <> 2 or nGrids <> 1))
+    exitScript: "Select one Sound, optionally together with exactly one TextGrid (and no other objects)."
 endif
 snd = selected ("Sound")
 sndName$ = selected$ ("Sound")
+useGrid = nGrids = 1
+gridName$ = ""
+if useGrid
+    gridObj = selected ("TextGrid")
+    gridName$ = selected$ ("TextGrid")
+endif
 
+# Changelog v1.4 (2026):
+#   - Fix the misleading UI: editable min/max is now the DEFAULT range.
+#   - Rename Pause_mode to Range_source; label presets as fixed.
+#   - Report explicitly when the manual range fields are ignored.
+# Changelog v1.3 (2026):
+#   - Duration patterns separate from duration RANGE: proportional growth,
+#     proportional decay, alternating long-short / short-long, arch,
+#     inverted arch, and bounded random walk.
+#   - Optional stochastic variation around the structured patterns.
+#   - Duration contours index the pauses actually selected, not the skipped
+#     TextGrid markers; legacy Random mode preserves the original RNG path.
+# Changelog v1.2 (2026):
+#   - Corrected TextGrid mode: empty IntervalTier labels allowed,
+#     inner interval boundaries used directly, never interval centres.
+#   - Removed label filtering, acoustic click-safety search and
+#     insertion policy from the TextGrid interface.
+# Changelog v1.1 (2026):
+#   - Added annotated TextGrid point/interval targets and click policy.
 # Changelog v1.0 (2026):
 #   - Initial release.
 #
-form Stochastic Caesura v1.0
-    comment Phrase-aware silence insertion: silence is added, audio is never removed
-    optionmenu Pause_mode: 1
+form Stochastic Caesura v1.4
+    comment Sound alone: acoustic detection. Sound + TextGrid: boundaries / points.
+    comment Range source: Custom uses the min/max fields; presets are FIXED ranges.
+    optionmenu Range_source: 1
+        option Custom
         option Natural
         option Fragmented
         option Suspended
-        option Custom
-    real Pause_density_percent 40
-    comment Custom only: inserted pause range (ms)
+    optionmenu Duration_pattern: 1
+        option Random
+        option Proportional_growth
+        option Proportional_decay
+        option Long_short
+        option Short_long
+        option Arch
+        option Inverted_arch
+        option Random_walk
+    comment Extra jitter (%): 0 = exact contour (Random and Random_walk still random)
+    real Pattern_variation_percent 0
+    real Pause_density_percent 100
+    comment Range in ms: these two fields apply ONLY when Range_source = Custom
     real Minimum_added_pause_ms 250
     real Maximum_added_pause_ms 1200
+    comment Sound-only: minimum detected natural gap (ms)
     real Minimum_natural_gap_ms 180
     real Minimum_pause_separation_s 0.5
     integer Random_seed 0
@@ -122,6 +189,9 @@ form Stochastic Caesura v1.0
 endform
 
 # ---------------- Parameter checks ----------------
+if pattern_variation_percent < 0 or pattern_variation_percent > 100
+    exitScript: "Pattern_variation_percent must lie between 0 and 100."
+endif
 if pause_density_percent < 0 or pause_density_percent > 100
     exitScript: "Pause_density_percent must lie between 0 and 100 (got " + fixed$ (pause_density_percent, 2) + ")."
 endif
@@ -134,19 +204,7 @@ endif
 if random_seed < 0
     exitScript: "Random_seed must be 0 (new realization) or a positive integer."
 endif
-if pause_mode = 1
-    modeName$ = "Natural"
-    pMinMs = 120
-    pMaxMs = 450
-elsif pause_mode = 2
-    modeName$ = "Fragmented"
-    pMinMs = 400
-    pMaxMs = 1800
-elsif pause_mode = 3
-    modeName$ = "Suspended"
-    pMinMs = 1500
-    pMaxMs = 5000
-else
+if range_source = 1
     modeName$ = "Custom"
     pMinMs = minimum_added_pause_ms
     pMaxMs = maximum_added_pause_ms
@@ -160,6 +218,35 @@ else
     if pMaxMs = 0
         exitScript: "Maximum_added_pause_ms is 0: no silence could be inserted."
     endif
+elsif range_source = 2
+    modeName$ = "Natural preset"
+    pMinMs = 120
+    pMaxMs = 450
+elsif range_source = 3
+    modeName$ = "Fragmented preset"
+    pMinMs = 400
+    pMaxMs = 1800
+else
+    modeName$ = "Suspended preset"
+    pMinMs = 1500
+    pMaxMs = 5000
+endif
+if duration_pattern = 1
+    patternName$ = "Random"
+elsif duration_pattern = 2
+    patternName$ = "Proportional growth"
+elsif duration_pattern = 3
+    patternName$ = "Proportional decay"
+elsif duration_pattern = 4
+    patternName$ = "Long-short"
+elsif duration_pattern = 5
+    patternName$ = "Short-long"
+elsif duration_pattern = 6
+    patternName$ = "Arch"
+elsif duration_pattern = 7
+    patternName$ = "Inverted arch"
+else
+    patternName$ = "Random walk"
 endif
 if random_seed = 0
     random_initializeSafelyAndUnpredictably ()
@@ -187,10 +274,10 @@ endfor
 srcRms = Get root-mean-square: 0, 0
 
 clearinfo
-appendInfoLine: "Stochastic Caesura v1.0 - analysing ", sndName$, "..."
+appendInfoLine: "Stochastic Caesura v1.4 - analysing ", sndName$, "..."
 
 # ============================================================
-# 1-3. LEVEL ANALYSIS, THRESHOLD, QUIET REGIONS
+# 1-3. INPUT BOUNDARIES: TextGrid targets or acoustic analysis
 # ============================================================
 winS = 0.025
 stepS = 0.005
@@ -205,210 +292,282 @@ nEdge = 0
 nElig = 0
 nRejClick = 0
 nRejContrast = 0
+nTargets = 0
+nRejOutside = 0
+nRejDuplicate = 0
+isInterval = 0
 status$ = ""
 thr = undefined
 actDb = undefined
 flDb = undefined
 clickTol = min (0.001, peak * 10 ^ (-50 / 20))
 
-if peak = 0
-    status$ = "The Sound is digital silence: there are no phrases and no boundaries."
-elsif nF < 3
-    status$ = "The Sound is shorter than the analysis needs (" + fixed$ (dur * 1000, 1) + " ms)."
-else
-    selectObject: snd
-    ana = Copy: "sc_analysis"
-    Subtract mean
-    for k from 1 to nF
-        lev[k] = floorDb
-    endfor
-    for ch from 1 to nCh
-        selectObject: ana
-        if nCh > 1
-            chS = Extract one channel: ch
-        else
-            chS = ana
-        endif
-        for k from 1 to nF
-            tc = xmin + hw + (k - 1) * stepS
-            r = Get root-mean-square: tc - hw, tc + hw
-            if r <> undefined and r > 0
-                v = max (floorDb, 20 * log10 (r))
-                if v > lev[k]
-                    lev[k] = v
-                endif
-            endif
-        endfor
-        if chS <> ana
-            removeObject: chS
-        endif
-    endfor
-    removeObject: ana
-
-    # percentiles from a 0.5 dB histogram (no sorting needed)
-    nBin = 340
-    for b from 1 to nBin
-        hist[b] = 0
-    endfor
-    nAct = 0
-    for k from 1 to nF
-        if lev[k] > floorDb + 1
-            b = max (1, min (nBin, floor ((lev[k] - floorDb) / 0.5) + 1))
-            hist[b] = hist[b] + 1
-            nAct = nAct + 1
-        endif
-    endfor
-    if nAct = 0
-        status$ = "Only digital silence remains after removing the DC offset: no phrases to separate."
+if useGrid
+    # The selected grid's FIRST tier is used. For an IntervalTier, every
+    # internal dividing line marks a pause, even when all labels are empty.
+    # For a PointTier, every point marks a pause. No snap, no safety veto.
+    textGrid_tier = 1
+    selectObject: gridObj
+    nTiers = Get number of tiers
+    if nTiers < 1
+        exitScript: "The selected TextGrid contains no tiers."
+    endif
+    tierName$ = Get tier name: textGrid_tier
+    isInterval = Is interval tier: textGrid_tier
+    gridStart = Get start time
+    gridEnd = Get end time
+    if gridEnd <= xmin or gridStart >= xmax
+        exitScript: "The TextGrid and Sound have no overlapping time domain."
+    endif
+    if isInterval
+        nAnnotations = Get number of intervals: textGrid_tier
+        firstMarker = 2
     else
-        # the 10th percentile counts the digitally silent frames too
-        nAll = nF
-        cum = nF - nAct
-        flDb = floorDb
-        actDb = floorDb
-        got10 = cum >= 0.10 * nAll
-        if got10
-            flDb = floorDb
+        nAnnotations = Get number of points: textGrid_tier
+        firstMarker = 1
+    endif
+    for m from firstMarker to nAnnotations
+        selectObject: gridObj
+        if isInterval
+            # Begin time of interval m = boundary after interval m-1.
+            t0 = Get start time of interval: textGrid_tier, m
+        else
+            t0 = Get time of point: textGrid_tier, m
         endif
-        cumA = 0
-        got95 = 0
-        for b from 1 to nBin
-            cum = cum + hist[b]
-            cumA = cumA + hist[b]
-            if not got10 and cum >= 0.10 * nAll
-                flDb = floorDb + (b - 0.5) * 0.5
-                got10 = 1
+        nTargets = nTargets + 1
+        gCentre[nTargets] = t0
+        gState$[nTargets] = ""
+        if t0 <= xmin or t0 >= xmax
+            gState$[nTargets] = "outside"
+            nRejOutside = nRejOutside + 1
+        else
+            # Insert after original sample bestI. For half-sample ties
+            # this is the nearest audio-sample boundary to the marker.
+            bestI = round ((t0 - xmin) / dx)
+            bestI = max (1, min (nSamp - 1, bestI))
+            if nElig = 0
+                canAdd = 1
+            else
+                canAdd = bestI > eI[nElig]
             endif
-            if not got95 and cumA >= 0.95 * nAct
-                actDb = floorDb + (b - 0.5) * 0.5
-                got95 = 1
+            if canAdd
+                nElig = nElig + 1
+                eI[nElig] = bestI
+                eT[nElig] = xmin + bestI * dx
+                eQ[nElig] = nTargets
+                gState$[nTargets] = "eligible"
+            else
+                gState$[nTargets] = "duplicate"
+                nRejDuplicate = nRejDuplicate + 1
+            endif
+        endif
+    endfor
+    if nTargets = 0
+        status$ = "No internal interval boundaries or points exist in TextGrid tier 1."
+    elsif nElig = 0
+        status$ = "All marked locations are outside the Sound or are duplicates."
+    endif
+else
+    if peak = 0
+        status$ = "The Sound is digital silence: there are no phrases and no boundaries."
+    elsif nF < 3
+        status$ = "The Sound is shorter than the analysis needs (" + fixed$ (dur * 1000, 1) + " ms)."
+    else
+        selectObject: snd
+        ana = Copy: "sc_analysis"
+        Subtract mean
+        for k from 1 to nF
+            lev[k] = floorDb
+        endfor
+        for ch from 1 to nCh
+            selectObject: ana
+            if nCh > 1
+                chS = Extract one channel: ch
+            else
+                chS = ana
+            endif
+            for k from 1 to nF
+                tc = xmin + hw + (k - 1) * stepS
+                r = Get root-mean-square: tc - hw, tc + hw
+                if r <> undefined and r > 0
+                    v = max (floorDb, 20 * log10 (r))
+                    if v > lev[k]
+                        lev[k] = v
+                    endif
+                endif
+            endfor
+            if chS <> ana
+                removeObject: chS
             endif
         endfor
-        thr = max (actDb - 45, flDb + 8)
-        if thr > actDb - 24
-            status$ = "The level never falls far enough below the active level (active " + fixed$ (actDb, 1)
-                ... + " dBFS, floor " + fixed$ (flDb, 1) + " dBFS): no reliable quiet gaps."
+        removeObject: ana
+
+        # percentiles from a 0.5 dB histogram (no sorting needed)
+        nBin = 340
+        for b from 1 to nBin
+            hist[b] = 0
+        endfor
+        nAct = 0
+        for k from 1 to nF
+            if lev[k] > floorDb + 1
+                b = max (1, min (nBin, floor ((lev[k] - floorDb) / 0.5) + 1))
+                hist[b] = hist[b] + 1
+                nAct = nAct + 1
+            endif
+        endfor
+        if nAct = 0
+            status$ = "Only digital silence remains after removing the DC offset: no phrases to separate."
+        else
+            # the 10th percentile counts the digitally silent frames too
+            nAll = nF
+            cum = nF - nAct
+            flDb = floorDb
+            actDb = floorDb
+            got10 = cum >= 0.10 * nAll
+            if got10
+                flDb = floorDb
+            endif
+            cumA = 0
+            got95 = 0
+            for b from 1 to nBin
+                cum = cum + hist[b]
+                cumA = cumA + hist[b]
+                if not got10 and cum >= 0.10 * nAll
+                    flDb = floorDb + (b - 0.5) * 0.5
+                    got10 = 1
+                endif
+                if not got95 and cumA >= 0.95 * nAct
+                    actDb = floorDb + (b - 0.5) * 0.5
+                    got95 = 1
+                endif
+            endfor
+            thr = max (actDb - 45, flDb + 8)
+            if thr > actDb - 24
+                status$ = "The level never falls far enough below the active level (active " + fixed$ (actDb, 1)
+                    ... + " dBFS, floor " + fixed$ (flDb, 1) + " dBFS): no reliable quiet gaps."
+            endif
         endif
     endif
-endif
 
-if status$ = ""
-    # quiet runs
-    minGapF = ceiling ((minimum_natural_gap_ms / 1000) / stepS)
-    k = 1
-    while k <= nF
-        if lev[k] < thr
-            ka = k
-            while k <= nF and lev[k] < thr
-                k = k + 1
-            endwhile
-            kb = k - 1
-            if kb - ka + 1 >= minGapF
-                nQuiet = nQuiet + 1
-                qa[nQuiet] = ka
-                qb[nQuiet] = kb
-                qT1[nQuiet] = xmin + hw + (ka - 1) * stepS - stepS / 2
-                qT2[nQuiet] = xmin + hw + (kb - 1) * stepS + stepS / 2
-                qState$[nQuiet] = ""
-            endif
-        else
-            k = k + 1
-        endif
-    endwhile
-
-    # one safety-checked boundary per region
-    lookF = round (0.600 / stepS)
-    for q from 1 to nQuiet
-        if qa[q] = 1 or qb[q] = nF
-            qState$[q] = "edge"
-            nEdge = nEdge + 1
-        else
-            # contrast on both sides
-            mb = floorDb
-            for k from max (1, qa[q] - lookF) to qa[q] - 1
-                mb = max (mb, lev[k])
-            endfor
-            ma = floorDb
-            for k from qb[q] + 1 to min (nF, qb[q] + lookF)
-                ma = max (ma, lev[k])
-            endfor
-            qBefore[q] = mb
-            qAfter[q] = ma
-            mLev = 0
-            qMin[q] = lev[qa[q]]
-            for k from qa[q] to qb[q]
-                mLev = mLev + lev[k]
-                qMin[q] = min (qMin[q], lev[k])
-            endfor
-            qMean[q] = mLev / (qb[q] - qa[q] + 1)
-            if mb < thr + 12 or ma < thr + 12
-                qState$[q] = "contrast"
-                nRejContrast = nRejContrast + 1
+    if status$ = ""
+        # quiet runs
+        minGapF = ceiling ((minimum_natural_gap_ms / 1000) / stepS)
+        k = 1
+        while k <= nF
+            if lev[k] < thr
+                ka = k
+                while k <= nF and lev[k] < thr
+                    k = k + 1
+                endwhile
+                kb = k - 1
+                if kb - ka + 1 >= minGapF
+                    nQuiet = nQuiet + 1
+                    qa[nQuiet] = ka
+                    qb[nQuiet] = kb
+                    qT1[nQuiet] = xmin + hw + (ka - 1) * stepS - stepS / 2
+                    qT2[nQuiet] = xmin + hw + (kb - 1) * stepS + stepS / 2
+                    qState$[nQuiet] = ""
+                endif
             else
-                # click-safe sample pair: central half first, then the safe interior
-                qd = qT2[q] - qT1[q]
-                marg = max (0.030, 0.15 * qd)
-                bestI = 0
-                for pass from 1 to 2
-                    if bestI = 0
-                        if pass = 1
-                            sa = qT1[q] + 0.25 * qd
-                            sb = qT2[q] - 0.25 * qd
-                        else
-                            sa = qT1[q] + marg
-                            sb = qT2[q] - marg
-                        endif
-                        if sb - sa > 4 * dx
-                            selectObject: snd
-                            part = Extract part: sa, sb, "rectangular", 1, "yes"
-                            pn = Get number of samples
-                            pe = Copy: "sc_pairmax"
-                            pexpr$ = ""
-                            for ch from 1 to nCh
-                                term$ = "max (abs (object[" + string$ (part) + ", " + string$ (ch) + ", col]), abs (object["
-                                    ... + string$ (part) + ", " + string$ (ch) + ", min (col + 1, " + string$ (pn) + ")]))"
-                                if ch = 1
-                                    pexpr$ = term$
-                                else
-                                    pexpr$ = "max (" + pexpr$ + ", " + term$ + ")"
+                k = k + 1
+            endif
+        endwhile
+
+        # one safety-checked boundary per region
+        lookF = round (0.600 / stepS)
+        for q from 1 to nQuiet
+            if qa[q] = 1 or qb[q] = nF
+                qState$[q] = "edge"
+                nEdge = nEdge + 1
+            else
+                # contrast on both sides
+                mb = floorDb
+                for k from max (1, qa[q] - lookF) to qa[q] - 1
+                    mb = max (mb, lev[k])
+                endfor
+                ma = floorDb
+                for k from qb[q] + 1 to min (nF, qb[q] + lookF)
+                    ma = max (ma, lev[k])
+                endfor
+                qBefore[q] = mb
+                qAfter[q] = ma
+                mLev = 0
+                qMin[q] = lev[qa[q]]
+                for k from qa[q] to qb[q]
+                    mLev = mLev + lev[k]
+                    qMin[q] = min (qMin[q], lev[k])
+                endfor
+                qMean[q] = mLev / (qb[q] - qa[q] + 1)
+                if mb < thr + 12 or ma < thr + 12
+                    qState$[q] = "contrast"
+                    nRejContrast = nRejContrast + 1
+                else
+                    # click-safe sample pair: central half first, then the safe interior
+                    qd = qT2[q] - qT1[q]
+                    marg = max (0.030, 0.15 * qd)
+                    bestI = 0
+                    for pass from 1 to 2
+                        if bestI = 0
+                            if pass = 1
+                                sa = qT1[q] + 0.25 * qd
+                                sb = qT2[q] - 0.25 * qd
+                            else
+                                sa = qT1[q] + marg
+                                sb = qT2[q] - marg
+                            endif
+                            if sb - sa > 4 * dx
+                                selectObject: snd
+                                part = Extract part: sa, sb, "rectangular", 1, "yes"
+                                pn = Get number of samples
+                                pe = Copy: "sc_pairmax"
+                                pexpr$ = ""
+                                for ch from 1 to nCh
+                                    term$ = "max (abs (object[" + string$ (part) + ", " + string$ (ch) + ", col]), abs (object["
+                                        ... + string$ (part) + ", " + string$ (ch) + ", min (col + 1, " + string$ (pn) + ")]))"
+                                    if ch = 1
+                                        pexpr$ = term$
+                                    else
+                                        pexpr$ = "max (" + pexpr$ + ", " + term$ + ")"
+                                    endif
+                                endfor
+                                Formula: pexpr$
+                                # the last column pairs with a sample outside the part: never chosen
+                                for ch from 1 to nCh
+                                    Set value at sample number: ch, pn, 1
+                                endfor
+                                pmin = Get minimum: 0, 0, "None"
+                                tmin = Get time of minimum: 0, 0, "None"
+                                plast = Get time from sample number: pn
+                                removeObject: part, pe
+                                if pmin <> undefined and pmin <= clickTol and tmin < plast
+                                    bestI = round ((tmin - x1) / dx) + 1
+                                    qJump[q] = pmin
                                 endif
-                            endfor
-                            Formula: pexpr$
-                            # the last column pairs with a sample outside the part: never chosen
-                            for ch from 1 to nCh
-                                Set value at sample number: ch, pn, 1
-                            endfor
-                            pmin = Get minimum: 0, 0, "None"
-                            tmin = Get time of minimum: 0, 0, "None"
-                            plast = Get time from sample number: pn
-                            removeObject: part, pe
-                            if pmin <> undefined and pmin <= clickTol and tmin < plast
-                                bestI = round ((tmin - x1) / dx) + 1
-                                qJump[q] = pmin
                             endif
                         endif
+                    endfor
+                    if bestI > 0 and bestI < nSamp
+                        qState$[q] = "eligible"
+                        nElig = nElig + 1
+                        eQ[nElig] = q
+                        eI[nElig] = bestI
+                        eT[nElig] = xmin + bestI * dx
+                    else
+                        qState$[q] = "click"
+                        nRejClick = nRejClick + 1
                     endif
-                endfor
-                if bestI > 0 and bestI < nSamp
-                    qState$[q] = "eligible"
-                    nElig = nElig + 1
-                    eQ[nElig] = q
-                    eI[nElig] = bestI
-                    eT[nElig] = xmin + bestI * dx
-                else
-                    qState$[q] = "click"
-                    nRejClick = nRejClick + 1
                 endif
             endif
+        endfor
+        if nElig = 0
+            status$ = "No sufficiently safe phrase boundaries were detected."
         endif
-    endfor
-    if nElig = 0
-        status$ = "No sufficiently safe phrase boundaries were detected."
     endif
+
 endif
 
 # ============================================================
-# 5. STOCHASTIC CHOICE (in time order)
+# 5. CHOICE OF LOCATIONS + INDEPENDENT DURATION CONTOUR
 # ============================================================
 random_initializeWithSeedUnsafelyButPredictably (usedSeed)
 nSel = 0
@@ -423,14 +582,68 @@ for ei from 1 to nElig
             eSel[ei] = 1
             sI[nSel] = eI[ei]
             sT[nSel] = eT[ei]
-            dMs = randomUniform (pMinMs, pMaxMs)
-            sN[nSel] = max (1, round (dMs / 1000 * fs))
+            if duration_pattern = 1
+                # Preserve the exact stochastic draw sequence in v1.2.
+                dMs = randomUniform (pMinMs, pMaxMs)
+                sN[nSel] = max (1, round (dMs / 1000 * fs))
+            endif
             lastSelT = eT[ei]
         else
             nSkipSep = nSkipSep + 1
         endif
     endif
 endfor
+
+# Shape durations by their rank among ACTUALLY SELECTED insertions.
+# minPositiveMs avoids a zero base in a geometric progression when the
+# user explicitly specifies 0 ms; the minimum physical pause is one sample.
+minPositiveMs = max (pMinMs, 1000 / fs)
+if duration_pattern <> 1 and nSel > 0
+    walkMs = (pMinMs + pMaxMs) / 2
+    for j from 1 to nSel
+        # With only one pause, choose the initial end of the contour.
+        f = if nSel > 1 then (j - 1) / (nSel - 1) else 0 fi
+        if duration_pattern = 2
+            dMs = minPositiveMs * (pMaxMs / minPositiveMs) ^ f
+        elsif duration_pattern = 3
+            dMs = pMaxMs * (minPositiveMs / pMaxMs) ^ f
+        elsif duration_pattern = 4
+            dMs = if j mod 2 = 1 then pMaxMs else pMinMs fi
+        elsif duration_pattern = 5
+            dMs = if j mod 2 = 1 then pMinMs else pMaxMs fi
+        elsif duration_pattern = 6 or duration_pattern = 7
+            # In an even-sized series, both middle pauses reach the apex.
+            # For one or two pauses there is no interior arch.
+            archF = 0
+            if nSel > 2
+                midL = floor ((nSel + 1) / 2)
+                midR = ceiling ((nSel + 1) / 2)
+                if j <= midL
+                    archF = (j - 1) / (midL - 1)
+                else
+                    archF = (nSel - j) / (nSel - midR)
+                endif
+            endif
+            if duration_pattern = 6
+                dMs = pMinMs + (pMaxMs - pMinMs) * archF
+            else
+                dMs = pMaxMs - (pMaxMs - pMinMs) * archF
+            endif
+        else
+            # Brownian-like local changes, constrained to the chosen range.
+            if j > 1
+                walkMs = max (pMinMs, min (pMaxMs, walkMs
+                    ... + randomUniform (-0.35, 0.35) * (pMaxMs - pMinMs)))
+            endif
+            dMs = walkMs
+        endif
+        if pattern_variation_percent > 0
+            dMs = dMs * (1 + randomUniform (-pattern_variation_percent, pattern_variation_percent) / 100)
+        endif
+        dMs = max (pMinMs, min (pMaxMs, dMs))
+        sN[j] = max (1, round (dMs / 1000 * fs))
+    endfor
+endif
 random_initializeSafelyAndUnpredictably ()
 if status$ = "" and nSel = 0
     status$ = "No boundary was selected (density " + fixed$ (pause_density_percent, 1) + "%): nothing to insert."
@@ -599,12 +812,13 @@ if show_visualization
     Axes: 0, 1, 0, 1
     Font size: 12
     Colour: "Black"
-    Text: 0.5, "centre", 0.68, "half", "##Stochastic Caesura v1.0##"
+    Text: 0.5, "centre", 0.68, "half", "##Stochastic Caesura v1.4##"
     Font size: 7
     Colour: "{0.35, 0.35, 0.50}"
     nameShow$ = replace$ (sndName$, "_", "\_ ", 0)
-    Text: 0.5, "centre", 0.22, "half", nameShow$ + " | " + modeName$ + " " + fixed$ (pMinMs, 0) + "-" + fixed$ (pMaxMs, 0)
-        ... + " ms | density " + fixed$ (pause_density_percent, 0) + "\% | " + string$ (nElig) + " eligible, "
+    scopeShow$ = if useGrid then "TextGrid tier 1" else "Acoustic" fi
+    Text: 0.5, "centre", 0.22, "half", nameShow$ + " | " + scopeShow$ + " | " + modeName$ + " " + fixed$ (pMinMs, 0) + "-" + fixed$ (pMaxMs, 0)
+        ... + " ms | " + patternName$ + " | density " + fixed$ (pause_density_percent, 0) + "\% | " + string$ (nElig) + " eligible, "
         ... + string$ (nSel) + " selected"
 
     # display copies (channel mean, display only)
@@ -623,11 +837,15 @@ if show_visualization
     Select inner viewport: 0.18, 7.82, 0.62, 0.88
     Axes: 0, 1, 0, 1
     Colour: "Black"
-    Text: 0.01, "left", 0.72, "half", "A  ORIGINAL SOUND AND DETECTED BOUNDARIES"
+    Text: 0.01, "left", 0.72, "half", if useGrid then "A  ORIGINAL SOUND AND TEXTGRID TARGETS" else "A  ORIGINAL SOUND AND DETECTED BOUNDARIES" fi
     Font size: 6
     Colour: "{0.34,0.38,0.48}"
-    Text: 0.01, "left", 0.18, "half", "grey = quiet regions | blue ticks = eligible boundaries | orange = selected insertions"
-        ... + " | dotted = rejected (contrast or click risk) | strip: frame level (dBFS, loudest channel) and threshold"
+    if useGrid
+        Text: 0.01, "left", 0.18, "half", "blue = TextGrid boundaries | orange = selected pauses | dotted = outside/duplicate marker"
+    else
+        Text: 0.01, "left", 0.18, "half", "grey = quiet regions | blue ticks = eligible boundaries | orange = selected insertions"
+            ... + " | dotted = rejected (contrast or click risk) | strip: frame level (dBFS, loudest channel) and threshold"
+    endif
     Select outer viewport: 0.18, 7.82, 0.89, 2.45
     Select inner viewport: 0.60, 7.70, 1.00, 1.90
     Axes: xmin, xmax, -yr, yr
@@ -647,6 +865,16 @@ if show_visualization
             Solid line
         endif
     endfor
+    if useGrid
+        for g from 1 to nTargets
+            if gState$[g] <> "eligible"
+                Colour: "{0.55,0.55,0.60}"
+                Dotted line
+                Draw line: gCentre[g], -yr, gCentre[g], yr
+                Solid line
+            endif
+        endfor
+    endif
     mw = if nElig > 80 then 1 else 2 fi
     for ei from 1 to nElig
         Colour: colBlue$
@@ -705,7 +933,7 @@ if show_visualization
         Colour: "Black"
         Draw inner box
         Font size: 6
-        Text: 0.5, "centre", 0.5, "half", "no level analysis (silent or too short)"
+        Text: 0.5, "centre", 0.5, "half", if useGrid then "TextGrid mode: annotated targets replace acoustic gap detection" else "no level analysis (silent or too short)" fi
     endif
 
     # ========================================================
@@ -716,11 +944,11 @@ if show_visualization
     Select inner viewport: 0.18, 7.82, 2.56, 2.82
     Axes: 0, 1, 0, 1
     Colour: "Black"
-    Text: 0.01, "left", 0.72, "half", "B  STOCHASTIC PAUSE MAP - added silence per selected boundary (original time axis)"
+    Text: 0.01, "left", 0.72, "half", "B  PAUSE DURATION CONTOUR - added silence per selected boundary (original time axis)"
     Font size: 6
     Colour: "{0.34,0.38,0.48}"
     Text: 0.01, "left", 0.18, "half", "bar height = inserted pause (s) | blue dots = eligible but not chosen | "
-        ... + string$ (nSel) + " pause(s), " + modeName$
+        ... + string$ (nSel) + " pause(s), " + modeName$ + " / " + patternName$
     Select outer viewport: 0.18, 7.82, 2.83, 3.80
     Select inner viewport: 0.60, 7.70, 2.90, 3.62
     bTop = max (pMaxMs / 1000, pMax) * 1.15
@@ -730,6 +958,14 @@ if show_visualization
     for j from 1 to nSel
         Paint rectangle: colOr$, sT[j] - bw, sT[j] + bw, 0, sN[j] / fs
     endfor
+    # Connect the chosen durations to make the temporal profile legible.
+    if nSel > 1
+        Colour: "{0.18,0.32,0.65}"
+        Line width: 1
+        for j from 2 to nSel
+            Draw line: sT[j - 1], sN[j - 1] / fs, sT[j], sN[j] / fs
+        endfor
+    endif
     for ei from 1 to nElig
         if not eSel[ei]
             Paint circle (mm): colBlue$, eT[ei], bTop * 0.04, 0.6
@@ -743,7 +979,7 @@ if show_visualization
     if nSel = 0
         Colour: "{0.45,0.45,0.55}"
         Font size: 8
-        Text: (xmin + xmax) / 2, "centre", bTop / 2, "half", if nElig = 0 then "no safe boundary - nothing inserted" else "no boundary selected - nothing inserted" fi
+        Text: (xmin + xmax) / 2, "centre", bTop / 2, "half", if nElig = 0 then "no usable boundary - nothing inserted" else "no boundary selected - nothing inserted" fi
     endif
     Colour: "Black"
     Draw inner box
@@ -825,10 +1061,11 @@ if show_visualization
     Font size: 7
     Text: 0.02, "left", 0.67, "half", "ORIGINAL " + fixed$ (dur, 3) + " s   ->   FINAL " + fixed$ (finalDur, 3) + " s   |   added "
         ... + fixed$ (addS, 3) + " s in " + string$ (nSel) + " pause(s)   |   " + string$ (nElig) + " eligible boundaries of "
-        ... + string$ (nQuiet) + " quiet regions"
+        ... + string$ (if useGrid then nTargets else nQuiet fi) + (if useGrid then " TextGrid targets" else " quiet regions" fi)
     Colour: "{0.34,0.38,0.48}"
-    Text: 0.02, "left", 0.24, "half", modeName$ + " | density " + fixed$ (pause_density_percent, 0) + "\%  | min gap "
-        ... + fixed$ (minimum_natural_gap_ms, 0) + " ms | separation " + fixed$ (minimum_pause_separation_s, 2) + " s | seed "
+    Text: 0.02, "left", 0.24, "half", modeName$ + " | density " + fixed$ (pause_density_percent, 0) + "\%  | "
+        ... + (if useGrid then "TextGrid " + gridName$ else "min gap " + fixed$ (minimum_natural_gap_ms, 0) + " ms" fi)
+        ... + " | " + patternName$ + " | separation " + fixed$ (minimum_pause_separation_s, 2) + " s | seed "
         ... + string$ (usedSeed) + (if thr <> undefined then " | threshold " + fixed$ (thr, 1) + " dBFS" else "" fi)
     Select outer viewport: 0, 8, 0, 6.47
     Font size: 10
@@ -841,7 +1078,7 @@ endif
 # REPORT
 # ============================================================
 appendInfoLine: ""
-appendInfoLine: "=== STOCHASTIC CAESURA — PHRASE-AWARE SILENCE INSERTION ==="
+appendInfoLine: "=== STOCHASTIC CAESURA — CONTROLLED STOCHASTIC SILENCE INSERTION ==="
 appendInfoLine: ""
 appendInfoLine: "SOURCE"
 appendInfoLine: "  Sound ", sndName$, " | ", fixed$ (dur, 4), " s | ", nSamp, " samples | ", fs, " Hz | ", nCh,
@@ -855,24 +1092,49 @@ if dcMax > 0.001
         ... " contain no near-zero samples, so a jump to digital zero there would click)"
 endif
 appendInfoLine: ""
-appendInfoLine: "BOUNDARY ANALYSIS"
-appendInfoLine: "  RMS frames: 25 ms window, 5 ms step, per channel (loudest channel counts), DC removed, in dBFS"
-if thr <> undefined
-    appendInfoLine: "  Active level (95th pct) ", fixed$ (actDb, 1), " dBFS | floor (10th pct) ", fixed$ (flDb, 1),
-        ... " dBFS | threshold ", fixed$ (thr, 1), " dBFS"
+if useGrid
+    appendInfoLine: "TEXTGRID BOUNDARIES (exact positions; no automatic detection)"
+    appendInfoLine: "  TextGrid ", gridName$, " | tier 1 (", tierName$, ", ",
+        ... if isInterval then "interval boundaries" else "points" fi, ")"
+    appendInfoLine: "  Marked boundaries: ", nTargets, " | eligible: ", nElig,
+        ... " | outside Sound: ", nRejOutside, " | duplicate: ", nRejDuplicate
+    appendInfoLine: "  All interval labels may be empty. No click-safety rejection or time shifting."
+    appendInfoLine: "  WARNING: if the marker is inside an audible signal, an abrupt silence may click."
+    appendInfoLine: "  The original TextGrid is not modified or retimed."
+else
+    appendInfoLine: "BOUNDARY ANALYSIS"
+    appendInfoLine: "  RMS frames: 25 ms window, 5 ms step, per channel (loudest channel counts), DC removed, in dBFS"
+    if thr <> undefined
+        appendInfoLine: "  Active level (95th pct) ", fixed$ (actDb, 1), " dBFS | floor (10th pct) ", fixed$ (flDb, 1),
+            ... " dBFS | threshold ", fixed$ (thr, 1), " dBFS"
+    endif
+    appendInfoLine: "  Minimum natural gap ", fixed$ (minimum_natural_gap_ms, 0), " ms | click tolerance ",
+        ... if clickTol > 0 then fixed$ (20 * log10 (clickTol), 1) + " dBFS" else "n/a" fi, " (both neighbours of the insertion point, every channel)"
+    appendInfoLine: "  Quiet regions: ", nQuiet, " (", nEdge, " at the start/end, ignored) | eligible boundaries: ", nElig,
+        ... " | rejected: ", nRejContrast + nRejClick, " (", nRejContrast, " weak contrast, ", nRejClick, " no click-safe sample)"
+    appendInfoLine: "  Detection is acoustic: it approximates phrase boundaries and does not understand language or musical syntax."
 endif
-appendInfoLine: "  Minimum natural gap ", fixed$ (minimum_natural_gap_ms, 0), " ms | click tolerance ",
-    ... if clickTol > 0 then fixed$ (20 * log10 (clickTol), 1) + " dBFS" else "n/a" fi, " (both neighbours of the insertion point, every channel)"
-appendInfoLine: "  Quiet regions: ", nQuiet, " (", nEdge, " at the start/end, ignored) | eligible boundaries: ", nElig,
-    ... " | rejected: ", nRejContrast + nRejClick, " (", nRejContrast, " weak contrast, ", nRejClick, " no click-safe sample)"
 if status$ <> ""
     appendInfoLine: "  ", status$
 endif
-appendInfoLine: "  Detection is acoustic: it approximates phrase boundaries and does not understand language or musical syntax."
 appendInfoLine: ""
 appendInfoLine: "STOCHASTIC PROCESS"
-appendInfoLine: "  Mode ", modeName$, " (", fixed$ (pMinMs, 0), "-", fixed$ (pMaxMs, 0), " ms, uniform) | density ",
-    ... fixed$ (pause_density_percent, 1), "% | separation ", fixed$ (minimum_pause_separation_s, 3), " s | seed ", seedNote$
+if range_source <> 1
+    appendInfoLine: "  NOTE: manual min/max fields are ignored for the selected fixed preset; choose Range_source = Custom to use them."
+endif
+appendInfoLine: "  Duration range ", modeName$, " (", fixed$ (pMinMs, 0), "-", fixed$ (pMaxMs, 0), " ms) | duration pattern ",
+    ... patternName$, " | density ", fixed$ (pause_density_percent, 1), "% | separation ",
+    ... fixed$ (minimum_pause_separation_s, 3), " s | seed ", seedNote$
+if duration_pattern <> 1
+    appendInfoLine: "  Extra duration jitter: ", fixed$ (pattern_variation_percent, 1), "% (0 = none)"
+endif
+if (duration_pattern = 2 or duration_pattern = 3) and nSel > 1
+    ratioStep = (pMaxMs / minPositiveMs) ^ (1 / (nSel - 1))
+    if duration_pattern = 3
+        ratioStep = 1 / ratioStep
+    endif
+    appendInfoLine: "  Geometric ratio per selected pause: x", fixed$ (ratioStep, 5)
+endif
 appendInfoLine: "  Pauses inserted: ", nSel, " of ", nElig, " eligible", if nSkipSep > 0 then " (" + string$ (nSkipSep) + " drawn but too close to the previous pause)" else "" fi
 if nSel > 0
     appendInfoLine: "  Pause length: min ", fixed$ (pMin * 1000, 1), " ms | max ", fixed$ (pMax * 1000, 1), " ms | mean ",
