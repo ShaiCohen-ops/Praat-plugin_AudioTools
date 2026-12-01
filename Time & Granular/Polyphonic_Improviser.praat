@@ -3,13 +3,15 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 2.6 (2026)
+# Version: 2.7 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
 # Description:
 #   Polyphonic Improviser v2 - Chunk-shuffle canon engine.
-#   All material derived from the input. No synthesis, no PSOLA.
+#   All material derived from the input. No synthesis. Tape mode uses
+#   resampling only; Lengthen mode uses Praat's Lengthen (overlap-add),
+#   which is pitch-synchronous overlap-add (PSOLA family).
 #
 #   APPROACH:
 #   1. Source divided into N equal audible chunks.
@@ -28,6 +30,41 @@
 #     V4 Fourth : ratio 1.50           pan +0.75  enters at 3x delay
 #
 # Category: Composition
+#
+# Changelog v2.7 (stabilization + assembly accuracy; musical design unchanged):
+#   - CRASH FIX: Preset = Custom with Quantize entries ON aborted with
+#     "Unknown variable" (noteBeats was read before the Custom note-value
+#     mapping defined it). The early timing block now runs for presets only.
+#   - CRASH FIX / VALIDATION: Lengthen mode now checks, before any
+#     processing, that chunks are long enough for its pitch analysis
+#     (3 periods at the 75 Hz floor) and that no voice asks for a Lengthen
+#     factor above 3 (Praat documents factors > 3 as not working). Either
+#     case stops with a clear message; nothing is silently changed or
+#     switched to Tape mode.
+#   - AUDIO ACCURACY: chunks are now placed on the output's sample grid and
+#     read BY SAMPLE INDEX. v2.6 read each chunk through a time-based
+#     formula reference, which interpolates linearly; onsets and chunk grids
+#     were generally off-grid (hop = 0.6 x chunk length, BPM entry delays,
+#     Extract/Lengthen chunks sit 0.06 sample off the output grid), giving a
+#     per-chunk varying high-frequency loss (up to ~5 dB at 12-16 kHz for a
+#     half-sample offset). Each onset is computed exactly and rounded once
+#     (no accumulation along the voice). Measured: every onset lies within
+#     0.56 sample of its v2.6 position (0.5 rounding + up to 0.06 from the
+#     chunk's own grid after Extract part), up to 200 chunks.
+#   - PERFORMANCE: each chunk is added with Formula (part) over its own
+#     window only, instead of a whole-buffer Formula per chunk.
+#   - All voice buffers are created at one exact common sample count
+#     (v2.6 padded/trimmed to within +/-5 ms).
+#   - NEW: Random_seed (last form field). 0 = a new seed each run; the seed
+#     actually used is always reported (Info + figure), so any result can be
+#     reproduced exactly (same source, parameters and Praat version; the
+#     seed fixes the chunk orders). The global RNG is re-randomized after
+#     shuffling.
+#   - Unchanged on purpose: 40% equal-power legato overlap, Crossfade_ms
+#     (still inert), final fade, peak-scaling position, presets, panning,
+#     trim, visualization layout, output name *_poly_improv_v2.
+#   - Form: one field added at the END (Random_seed); positional runScript
+#     callers written for v2.6 need one extra argument ("0").
 #
 # Changelog v2.6:
 #   - API COMPATIBILITY: all public form parameters keep the same names,
@@ -125,7 +162,7 @@ endif
 # FORM
 # ============================================================
 
-form Polyphonic Improviser v2.6
+form Polyphonic Improviser v2.7
     comment === Preset ===
     optionmenu Preset: 1
         option Custom
@@ -162,6 +199,7 @@ form Polyphonic Improviser v2.6
     comment === Output ===
     boolean Draw_visualization 1
     boolean Play_output 1
+    integer Random_seed 0
 endform
 
 # ---- Advanced settings (V3/V4 speeds, amplitudes, pans) ----
@@ -369,13 +407,16 @@ elsif preset = 7
     entry_delay_s = 1.5
 endif
 
-if use_quantize = 1
+# v2.7: presets only. Custom defines noteBeats in the BPM / ENTRY TIMING
+# block below; reading it here crashed Custom + Quantize in v2.6.
+if preset <> 1
     beatDur  = 60.0 / bpm
-    entry_delay_s = beatDur * noteBeats
-    entryMode$ = "BPM"
-else
-    beatDur  = 60.0 / bpm
-    entryMode$ = "Manual"
+    if use_quantize = 1
+        entry_delay_s = beatDur * noteBeats
+        entryMode$ = "BPM"
+    else
+        entryMode$ = "Manual"
+    endif
 endif
 
 # ============================================================
@@ -423,6 +464,36 @@ if numV_input <> numV
     voiceClampNote$ = "  [user requested " + string$(numV_input) + ", clamped to " + string$(numV) + "]"
 else
     voiceClampNote$ = ""
+endif
+
+# ============================================================
+# LENGTHEN VALIDATION  (v2.7 — checked before any object is created)
+# ============================================================
+# Lengthen (overlap-add) runs a pitch analysis with a 75 Hz floor, which
+# needs at least 3 periods (0.04 s) per chunk; shorter chunks abort inside
+# Praat. Factors above 3 are documented by Praat as not working. Both are
+# reported, never silently altered.
+if tMode = 2
+    lenPitchFloor = 75
+    minLenChunk = 3 / lenPitchFloor + 2 / srcSr
+    if srcDur / nChunks < minLenChunk
+        maxOkChunks = floor(srcDur / minLenChunk)
+        exitScript: "Lengthen mode: chunks of " + fixed$(1000 * srcDur / nChunks, 1)
+            ... + " ms are too short for Lengthen's pitch analysis (minimum "
+            ... + fixed$(1000 * minLenChunk, 1) + " ms)." + newline$
+            ... + "Use at most " + string$(maxOkChunks) + " chunks for this "
+            ... + fixed$(srcDur, 2) + " s source, or choose Tape speed mode."
+    endif
+    for v from 1 to numV
+        lenCheck = 1.0 / vSpeed_'v'
+        if lenCheck > 3.0
+            exitScript: "Lengthen mode: V" + string$(v) + " speed ratio "
+                ... + fixed$(vSpeed_'v', 4) + " needs a Lengthen factor of "
+                ... + fixed$(lenCheck, 2) + "." + newline$
+                ... + "Praat's Lengthen (overlap-add) does not work above 3, so the"
+                ... + " lowest usable ratio is 0.334. Raise the ratio or use Tape speed mode."
+        endif
+    endfor
 endif
 
 # ============================================================
@@ -497,7 +568,7 @@ endif
 
 clearinfo
 writeInfoLine:  "=================================================="
-appendInfoLine: "  Polyphonic Improviser v2.6  | Chunk Shuffle Canon"
+appendInfoLine: "  Polyphonic Improviser v2.7  | Chunk Shuffle Canon"
 appendInfoLine: "=================================================="
 appendInfoLine: ""
 appendInfoLine: "Preset   : ", presetName$
@@ -585,8 +656,12 @@ appendInfoLine: "[3/5] Shuffling and assembling voices..."
 # Legato assembly uses the equal-power 40% overlap defined in SETUP (xfFrac).
 
 # Measure every transformed voice before allocating the common output buffer.
-# Chunks are uniform within a voice, so the OLA body is exact from one chunk.
-maxVoiceEnd = 0
+# v2.7: all placement is in SAMPLES on the output grid. Every onset
+# (voice entry + chunk position) is computed exactly and rounded ONCE to
+# the nearest sample (within ~0.56 sample of v2.6, measured), and the
+# body length uses the LONGEST chunk of the voice, since chunk lengths can
+# differ by a sample after extraction / transformation.
+maxVoiceEndS = 0
 for v from 1 to numV
     selectObject: vChunk_'v'_1
     dCvMeasure = Get total duration
@@ -595,15 +670,40 @@ for v from 1 to numV
         xvMeasure = dCvMeasure * 0.5
     endif
     hopMeasure = dCvMeasure - xvMeasure
-    vBodyDur_'v' = dCvMeasure + (nChunks - 1) * hopMeasure
-    vEndMeasure = entry_delay_s * (v - 1) + vBodyDur_'v'
-    if vEndMeasure > maxVoiceEnd
-        maxVoiceEnd = vEndMeasure
+    # Exact (fractional) hop in samples. Each onset is rounded ONCE from
+    # its exact position, so rounding never accumulates along the voice.
+    vHopExactS_'v' = hopMeasure * srcSr
+    vMaxN_'v' = 0
+    for c from 1 to nChunks
+        selectObject: vChunk_'v'_'c'
+        nCm = Get number of samples
+        if nCm > vMaxN_'v'
+            vMaxN_'v' = nCm
+        endif
+    endfor
+    vEntryS_'v' = round(entry_delay_s * (v - 1) * srcSr)
+    vBodyS = round((nChunks - 1) * vHopExactS_'v') + vMaxN_'v'
+    vBodyDur_'v' = vBodyS / srcSr
+    vEndS = vEntryS_'v' + vBodyS
+    if vEndS > maxVoiceEndS
+        maxVoiceEndS = vEndS
     endif
 endfor
 
 # Keep the historical 0.5-s safety pad; the later silence trim removes it.
-outDur = maxVoiceEnd + 0.5
+# Every voice buffer gets exactly outN samples, so the voice sum is exact.
+outN = maxVoiceEndS + round(0.5 * srcSr)
+outDur = outN / srcSr
+
+# v2.7: reproducible shuffles. Seed 0 draws a fresh seed, which is then
+# reported, so every run can be repeated exactly.
+if random_seed > 0
+    seedUsed = random_seed
+else
+    seedUsed = randomInteger(1, 999999999)
+endif
+random_initializeWithSeedUnsafelyButPredictably (seedUsed)
+appendInfoLine: "  Random seed: ", seedUsed, if random_seed > 0 then "  (from form)" else "  (drawn; enter it in Random_seed to repeat this result)" fi
 
 for v from 1 to numV
     vEntryTime = entry_delay_s * (v - 1)
@@ -640,59 +740,44 @@ for v from 1 to numV
     if xv > dCv * 0.5
         xv = dCv * 0.5
     endif
-    hopV = dCv - xv
-    bodyLenV = vBodyDur_'v'
-    masterLenV = vEntryTime + bodyLenV
+    hopExactS = vHopExactS_'v'
+    entryS = vEntryS_'v'
 
-    Create Sound from formula: "v_master", 1, 0, masterLenV, srcSr, "0"
+    # Exactly outN samples (first sample centre at 0.5/srcSr).
+    Create Sound from formula: "v_master", 1, 0, outDur, srcSr, "0"
     vAssembled = selected("Sound")
 
     xvStr$ = fixed$(xv, 8)
     for ci from 1 to nChunks
         c = shuffleIdx_'ci'
-        onsetCi = vEntryTime + (ci - 1) * hopV
-        onStr$ = fixed$(onsetCi, 8)
+        chunkId = vChunk_'v'_'c'
 
         # Window this chunk (equal-power fade in over first xv, out over last xv)
-        selectObject: vChunk_'v'_'c'
-        Rename: "ola_chunk"
+        selectObject: chunkId
+        nC = Get number of samples
         Formula: "if (x - xmin) < " + xvStr$ + " then self * sin((x - xmin) / " + xvStr$ + " * pi / 2) else self fi"
         Formula: "if (xmax - x) < " + xvStr$ + " then self * sin((xmax - x) / " + xvStr$ + " * pi / 2) else self fi"
 
-        # Overlap-add into the master buffer at this chunk's onset.
-        # Out-of-domain reads return 0, so only [onset, onset+dCv] is touched.
+        # Overlap-add by SAMPLE INDEX: output column off+k receives chunk
+        # sample k (k = 1..nC). No time-based read, so no interpolation,
+        # whatever the chunk's own time grid. The window bounds off/sr and
+        # (off+nC)/sr fall midway between output sample centres, so
+        # Formula (part) touches exactly columns off+1 .. off+nC.
+        off = entryS + round((ci - 1) * hopExactS)
+        offStr$ = string$(off)
         selectObject: vAssembled
-        Formula: "self + Sound_ola_chunk(x - " + onStr$ + ")"
-
-        # Rename away so the next iteration's "ola_chunk" is unambiguous
-        # (cleanup later removes by stored object id, not by name).
-        selectObject: vChunk_'v'_'c'
-        Rename: "ola_spent"
+        Formula (part): off / srcSr, (off + nC) / srcSr, 1, 1,
+            ... "if col - " + offStr$ + " >= 1 and col - " + offStr$ + " <= " + string$(nC)
+            ... + " then self + object[" + string$(chunkId) + ", 1, col - " + offStr$ + "] else self fi"
     endfor
-
-    selectObject: vAssembled
-    aDur = Get total duration
-    if aDur < outDur - 0.005
-        padN = outDur - aDur
-        Create Sound from formula: "v_endpad", 1, 0, padN, srcSr, "0"
-        padSnd = selected("Sound")
-        selectObject: vAssembled
-        plusObject: padSnd
-        padded = Concatenate
-        removeObject: vAssembled, padSnd
-        vAssembled = padded
-    elsif aDur > outDur + 0.005
-        selectObject: vAssembled
-        Extract part: 0, outDur, "rectangular", 1, "no"
-        trimmed = selected("Sound")
-        removeObject: vAssembled
-        vAssembled = trimmed
-    endif
 
     selectObject: vAssembled
     Formula: "self * " + string$(vAmp_'v')
     vMono_'v' = vAssembled
 endfor
+
+# Shuffles are done: hand Praat's global RNG back to an unpredictable state.
+random_initializeSafelyAndUnpredictably ()
 
 # Cleanup chunks
 for v from 1 to numV
@@ -1176,7 +1261,7 @@ if draw_visualization = 1
     Text: 0.02, "left", 0.20, "half",
         ... timingStr$
         ... + "  |  Output: " + srcName$ + "_poly_improv_v2"
-        ... + " (" + fixed$(finalDur, 2) + " s, peak normalized 0.95)"
+        ... + " (" + fixed$(finalDur, 2) + " s, peak normalized 0.95)  |  Seed " + string$(seedUsed)
 
     Colour: "Black"
     Draw rectangle: 0, 1, 0, 1
@@ -1203,6 +1288,7 @@ appendInfoLine: "Output   : ", srcName$, "_poly_improv_v2"
 appendInfoLine: "Duration : ", fixed$(finalDur, 2), " s"
 appendInfoLine: "Chunks   : ", nChunks, " x ", fixed$(chunkDur, 3), " s"
 appendInfoLine: "Mode     : ", tModeName$
+appendInfoLine: "Seed     : ", seedUsed, "  (exact repeat needs the same source, parameters and Praat version)"
 appendInfoLine: ""
 appendInfoLine: "Voice speeds:"
 for v from 1 to numV
