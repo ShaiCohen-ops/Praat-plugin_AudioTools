@@ -5,12 +5,12 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.2 (2026)
+# Version: 1.3 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
 # WHAT THIS DOES
-#   Builds a two-voice stereo composition from two folders of
+#   Builds a two-voice stereo composition from two corpora of
 #   recordings. Every sounding gesture of both corpora is described by
 #   ONE feature only - the shape of its amplitude envelope - and each
 #   chosen gesture of Corpus A is paired with the Corpus B gesture
@@ -27,7 +27,9 @@
 #   gain. They are only selected, extracted whole and repositioned.
 #
 # PIPELINE
-#   1. Scan. Both folders are listed (top level only, sorted by name).
+#   1. Scan. Each corpus is one or more folders (Corpus_A_folders /
+#      Corpus_B_folders, separated by ;). Every folder is listed (top
+#      level only); corpus order = folders as typed, then file name.
 #      Accepted: .wav .wave .aif .aiff .aifc .flac (any letter case).
 #      Hidden files (names starting with ".") are skipped. Each file is
 #      read, analysed and released before the next one is read.
@@ -51,8 +53,8 @@
 #      Shape Only uses w = 0. Both terms live on 0..1, so w is the share
 #      of the cost given to duration (default 0.20).
 #   5. Pairing. Number_of_pairs gestures of Corpus A are taken evenly
-#      spread over the whole corpus, in corpus order (file name, then
-#      time). For each, all Corpus B gestures are ranked and the best
+#      spread over the whole corpus, in corpus order (folder, file
+#      name, then time). For each, all Corpus B gestures are ranked and the best
 #      Candidates_per_gesture are kept:
 #        Best Match - the lowest cost; among candidates within 10% (at
 #          least 0.01) of it, a less-used gesture is preferred, so
@@ -146,6 +148,14 @@
 #
 # ============================================================
 
+# Changelog v1.3 (2026):
+#   - Corpus_A_folders / Corpus_B_folders: one or more folders per corpus,
+#     separated by ; (empty = one folder dialog after OK). Corpus order =
+#     folders in the order typed, then file name. Duplicate folders are
+#     used once; missing folders stop the run before any analysis. With
+#     several folders, file names in the report carry their folder name;
+#     the report lists every folder with its files and gestures.
+#     Matching, pairing, form, scheduling and mix unchanged.
 # Changelog v1.2 (2026):
 #   - Formal_order: Original (default, = v1.1) | Arch | Ascending |
 #     Descending - permutation of the complete pairs by a per-corpus
@@ -160,10 +170,11 @@
 # Changelog v1.0 (2026):
 #   - Initial release.
 #
-form Gestural Correspondence v1.2
+form Gestural Correspondence v1.3
     comment Two corpora paired by the shape of their amplitude envelopes
-    folder Corpus_A_folder
-    folder Corpus_B_folder
+    comment Folders per corpus, separated by ; (empty = choose one folder after OK)
+    sentence Corpus_A_folders
+    sentence Corpus_B_folders
     optionmenu Matching_mode: 2
         option Shape Only
         option Shape + Duration
@@ -251,20 +262,74 @@ endif
 if maximum_offset_ms < 0
     maximum_offset_ms = abs(maximum_offset_ms)
 endif
-corpusA$ = corpus_A_folder$
-corpusB$ = corpus_B_folder$
-if corpusA$ = "" or corpusB$ = ""
-    exitScript: "Please choose both Corpus_A_folder and Corpus_B_folder."
+# ---------------- Corpus folders: typed list (F1;F2;...) or one dialog per corpus ----------------
+# spaces, surrounding quotes and trailing slashes removed (as in Gestural Interplay)
+procedure gcTrim: .s$
+    .s$ = replace_regex$(.s$, "^[ \t]+", "", 1)
+    .s$ = replace_regex$(.s$, "[ \t]+$", "", 1)
+    .s$ = replace_regex$(.s$, "^""", "", 1)
+    .s$ = replace_regex$(.s$, """$", "", 1)
+    .s$ = replace_regex$(.s$, "[/\\]+$", "", 1)
+    .out$ = .s$
+endproc
+corpusName$[1] = "A"
+corpusName$[2] = "B"
+errs$ = ""
+for c from 1 to 2
+    nDir[c] = 0
+    raw$ = if c = 1 then corpus_A_folders$ else corpus_B_folders$ fi
+    @gcTrim: raw$
+    if gcTrim.out$ = "" and errs$ = ""
+        # nothing typed: one folder dialog for this corpus
+        f$ = chooseFolder$: "Gestural Correspondence: choose the folder of Corpus " + corpusName$[c]
+        @gcTrim: f$
+        if gcTrim.out$ = ""
+            exitScript: "Cancelled at the Corpus " + corpusName$[c] + " folder - nothing was done."
+                ... + " (Or type one or more folders in Corpus_" + corpusName$[c] + "_folders, separated by ;)"
+        endif
+        raw$ = gcTrim.out$
+    endif
+    rest$ = raw$ + ";"
+    while index(rest$, ";") > 0
+        p = index(rest$, ";")
+        @gcTrim: left$(rest$, p - 1)
+        rest$ = mid$(rest$, p + 1, length(rest$) - p)
+        if gcTrim.out$ <> ""
+            dup = 0
+            for d from 1 to nDir[c]
+                if corpDir$[c, d] = gcTrim.out$
+                    dup = 1
+                endif
+            endfor
+            if dup
+                warnLines$ = warnLines$ + "  ! Corpus " + corpusName$[c] + ": folder listed twice, used once - " + gcTrim.out$ + newline$
+            elsif not folderExists(gcTrim.out$)
+                errs$ = errs$ + newline$ + "  - Corpus " + corpusName$[c] + " folder not found: " + gcTrim.out$
+            else
+                nDir[c] = nDir[c] + 1
+                corpDir$[c, nDir[c]] = gcTrim.out$
+            endif
+        endif
+    endwhile
+    if nDir[c] = 0 and errs$ = ""
+        errs$ = errs$ + newline$ + "  - Corpus " + corpusName$[c] + ": no folder given."
+    endif
+endfor
+if errs$ <> ""
+    exitScript: "Gestural Correspondence - please correct:" + errs$
 endif
-if right$(corpusA$, 1) = "/" or right$(corpusA$, 1) = "\"
-    corpusA$ = left$(corpusA$, length(corpusA$) - 1)
-endif
-if right$(corpusB$, 1) = "/" or right$(corpusB$, 1) = "\"
-    corpusB$ = left$(corpusB$, length(corpusB$) - 1)
-endif
-if corpusA$ = corpusB$
-    warnLines$ = warnLines$ + "  ! Both corpora are the same folder: gestures may be paired with themselves." + newline$
-endif
+# a folder in both corpora: its gestures may be paired with themselves
+for d from 1 to nDir[1]
+    for d2 from 1 to nDir[2]
+        if corpDir$[1, d] = corpDir$[2, d2]
+            warnLines$ = warnLines$ + "  ! Folder in both corpora: gestures may be paired with themselves - " + corpDir$[1, d] + newline$
+        endif
+    endfor
+endfor
+# short labels for the report: one folder = its path, several = "path (+n more)"
+for c from 1 to 2
+    corpusLabel$[c] = corpDir$[c, 1] + (if nDir[c] > 1 then " (+" + string$(nDir[c] - 1) + " more folder" + (if nDir[c] > 2 then "s" else "" fi) + ")" else "" fi)
+endfor
 modeName$ = if matching_mode = 1 then "Shape Only" else "Shape + Duration" fi
 stratName$ = if selection_strategy = 1 then "Best Match" else "Random Among Top Matches" fi
 if temporal_mode = 1
@@ -276,7 +341,7 @@ else
 endif
 
 clearinfo
-appendInfoLine: "Gestural Counterpoint v1.0 - scanning corpora..."
+appendInfoLine: "Gestural Correspondence v1.3 - scanning corpora (", nDir[1], " + ", nDir[2], " folder(s))..."
 
 # ============================================================
 # 1. SCAN: list the supported files of both folders
@@ -290,42 +355,58 @@ procedure gcLower: .s$
     endfor
 endproc
 
+# corpus order = the folders in the order typed, then file name inside each folder
 nFile = 0
 for c from 1 to 2
-    dir$ = if c = 1 then corpusA$ else corpusB$ fi
     nListed[c] = 0
     nOther[c] = 0
-    lst = Create Strings as file list: "gc_list", dir$ + "/*"
-    Sort
-    nStr = Get number of strings
-    for i from 1 to nStr
-        selectObject: lst
-        name$ = Get string: i
-        if left$(name$, 1) <> "."
-            dot = rindex(name$, ".")
-            ext$ = ""
-            if dot > 0
-                @gcLower: mid$(name$, dot + 1, length(name$) - dot)
-                ext$ = gcLower.out$
+    for d from 1 to nDir[c]
+        dir$ = corpDir$[c, d]
+        dirFiles[c, d] = 0
+        # with several folders, file names in the report carry their folder name
+        dirTag$ = ""
+        if nDir[c] > 1
+            sl = max(rindex(dir$, "/"), rindex(dir$, "\"))
+            dirTag$ = mid$(dir$, sl + 1, length(dir$) - sl) + "/"
+        endif
+        lst = Create Strings as file list: "gc_list", dir$ + "/*"
+        Sort
+        nStr = Get number of strings
+        for i from 1 to nStr
+            selectObject: lst
+            name$ = Get string: i
+            if left$(name$, 1) <> "."
+                dot = rindex(name$, ".")
+                ext$ = ""
+                if dot > 0
+                    @gcLower: mid$(name$, dot + 1, length(name$) - dot)
+                    ext$ = gcLower.out$
+                endif
+                if index("|wav|wave|aif|aiff|aifc|flac|", "|" + ext$ + "|") > 0 and ext$ <> ""
+                    nFile = nFile + 1
+                    nListed[c] = nListed[c] + 1
+                    dirFiles[c, d] = dirFiles[c, d] + 1
+                    fName$[nFile] = dirTag$ + name$
+                    fPath$[nFile] = dir$ + "/" + name$
+                    fCorpus[nFile] = c
+                    fDir[nFile] = d
+                    fStatus$[nFile] = ""
+                    fNg[nFile] = 0
+                else
+                    nOther[c] = nOther[c] + 1
+                endif
             endif
-            if index("|wav|wave|aif|aiff|aifc|flac|", "|" + ext$ + "|") > 0 and ext$ <> ""
-                nFile = nFile + 1
-                nListed[c] = nListed[c] + 1
-                fName$[nFile] = name$
-                fPath$[nFile] = dir$ + "/" + name$
-                fCorpus[nFile] = c
-                fStatus$[nFile] = ""
-                fNg[nFile] = 0
-            else
-                nOther[c] = nOther[c] + 1
-            endif
+        endfor
+        removeObject: lst
+        if dirFiles[c, d] = 0
+            warnLines$ = warnLines$ + "  ! Corpus " + corpusName$[c] + ": no supported audio file in " + dir$ + newline$
         endif
     endfor
-    removeObject: lst
 endfor
 if nListed[1] = 0 or nListed[2] = 0
-    exitScript: "No supported audio files (.wav .aif .aiff .aifc .flac) in "
-        ... + (if nListed[1] = 0 then "Corpus A (" + corpusA$ + ")" else "Corpus B (" + corpusB$ + ")" fi) + "."
+    c = if nListed[1] = 0 then 1 else 2 fi
+    exitScript: "No supported audio files (.wav .aif .aiff .aifc .flac) in Corpus " + corpusName$[c]
+        ... + " (" + string$(nDir[c]) + " folder(s): " + corpusLabel$[c] + ")."
 endif
 
 # ============================================================
@@ -475,7 +556,7 @@ if nA = 0 or nB = 0
     exitScript: "Corpus " + (if c = 1 then "A" else "B" fi) + " has no usable gesture: " + string$(nListed[c])
         ... + " audio file(s), " + string$(nSilentFile[c]) + " silent, " + string$(nBadFile[c]) + " unreadable, "
         ... + string$(nShort[c]) + " sounding region(s) shorter than " + fixed$(minimum_gesture_duration_s, 3)
-        ... + " s. Lower Minimum_gesture_duration_s or Silence_threshold_dB (Advanced settings), or choose another folder."
+        ... + " s. Lower Minimum_gesture_duration_s or Silence_threshold_dB (Advanced settings), or add or choose other folders."
 endif
 
 # envelope matrices (rows = gestures, 64 columns)
@@ -1133,7 +1214,7 @@ if draw_visualization
     Axes: 0, 1, 0, 1
     Font size: 12
     Colour: "Black"
-    Text: 0.5, "centre", 0.68, "half", "##Gestural Counterpoint v1.2##"
+    Text: 0.5, "centre", 0.68, "half", "##Gestural Correspondence v1.3##"
     Font size: 7
     Colour: "{0.35, 0.35, 0.50}"
     Text: 0.5, "centre", 0.22, "half", string$(nA) + " gestures in A | " + string$(nB) + " gestures in B | "
@@ -1371,9 +1452,18 @@ endif
 # REPORT
 # ============================================================
 appendInfoLine: ""
-appendInfoLine: "=== Gestural Counterpoint: COMPLETE ==="
+appendInfoLine: "=== Gestural Correspondence v1.3: COMPLETE ==="
 for c from 1 to 2
-    appendInfoLine: "Corpus ", if c = 1 then "A" else "B" fi, ": ", if c = 1 then corpusA$ else corpusB$ fi
+    appendInfoLine: "Corpus ", corpusName$[c], ": ", nDir[c], " folder(s)"
+    for d from 1 to nDir[c]
+        dg = 0
+        for f from 1 to nFile
+            if fCorpus[f] = c and fDir[f] = d
+                dg = dg + fNg[f]
+            endif
+        endfor
+        appendInfoLine: "  ", d, ". ", corpDir$[c, d], " - ", dirFiles[c, d], " audio file(s), ", dg, " gesture(s)"
+    endfor
     appendInfoLine: "  files scanned: ", nListed[c], " audio (", nOther[c], " other file(s) ignored) | silent ", nSilentFile[c],
         ... " | unreadable ", nBadFile[c], " | gestures ", nG[c], " | rejected (shorter than ",
         ... fixed$(minimum_gesture_duration_s, 3), " s) ", nShort[c]
