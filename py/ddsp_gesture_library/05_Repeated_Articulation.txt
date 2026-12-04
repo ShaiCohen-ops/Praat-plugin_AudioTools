@@ -1,0 +1,56 @@
+# DDSP Neural Drawing Synthesizer - gesture preset (relative units)
+# time = fraction of the duration; pitch = offset from the centre in
+# units of half the span (-1..1); loudness = 0 at the silence threshold,
+# 1 at the loudness maximum, below 0 = silent. Third column: 1 = pen
+# lifted before this point (silence in loudness, leap in pitch).
+format ddsp_drawing_gesture 2
+units relative
+name Repeated Articulation
+category Instrumental
+description Eight detached repetitions of one pitch, each with its own envelope.
+recommended_model
+recommended_conditioning
+recommended_restore_dynamics
+recommended_note_release_ms
+recommended_edge_taper_ms
+recommended_pitch_smoothing
+recommended_loudness_smoothing
+default_duration 5
+default_center_hz 440
+default_span_st 12
+[PITCH]
+0.00000 0.0000 0
+1.00000 0.0000 0
+[LOUDNESS]
+0.04000 -0.2500 0
+0.04840 0.8000 0
+0.08200 0.5500 0
+0.11000 -0.2500 0
+0.15500 -0.2500 1
+0.16340 0.8000 0
+0.19700 0.5500 0
+0.22500 -0.2500 0
+0.27000 -0.2500 1
+0.27840 0.8000 0
+0.31200 0.5500 0
+0.34000 -0.2500 0
+0.38500 -0.2500 1
+0.39340 0.8000 0
+0.42700 0.5500 0
+0.45500 -0.2500 0
+0.50000 -0.2500 1
+0.50840 0.8000 0
+0.54200 0.5500 0
+0.57000 -0.2500 0
+0.61500 -0.2500 1
+0.62340 0.8000 0
+0.65700 0.5500 0
+0.68500 -0.2500 0
+0.73000 -0.2500 1
+0.73840 0.8000 0
+0.77200 0.5500 0
+0.80000 -0.2500 0
+0.84500 -0.2500 1
+0.85340 0.8000 0
+0.88700 0.5500 0
+0.91500 -0.2500 0

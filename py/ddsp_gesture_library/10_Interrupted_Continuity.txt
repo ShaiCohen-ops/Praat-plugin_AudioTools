@@ -1,0 +1,71 @@
+# DDSP Neural Drawing Synthesizer - gesture preset (relative units)
+# time = fraction of the duration; pitch = offset from the centre in
+# units of half the span (-1..1); loudness = 0 at the silence threshold,
+# 1 at the loudness maximum, below 0 = silent. Third column: 1 = pen
+# lifted before this point (silence in loudness, leap in pitch).
+format ddsp_drawing_gesture 2
+units relative
+name Interrupted Continuity
+category Compositional
+description One continuous pitch line, heard only where the loudness lets it through.
+recommended_model
+recommended_conditioning
+recommended_restore_dynamics
+recommended_note_release_ms
+recommended_edge_taper_ms
+recommended_pitch_smoothing
+recommended_loudness_smoothing
+default_duration 6
+default_center_hz 440
+default_span_st 12
+[PITCH]
+0.00000 -0.8000 0
+0.04167 -0.5912 0
+0.08333 -0.3859 0
+0.12500 -0.1877 0
+0.16667 -0.0000 0
+0.20833 0.1740 0
+0.25000 0.3314 0
+0.29167 0.4694 0
+0.33333 0.5856 0
+0.37500 0.6782 0
+0.41667 0.7455 0
+0.45833 0.7863 0
+0.50000 0.8000 0
+0.54167 0.7863 0
+0.58333 0.7455 0
+0.62500 0.6782 0
+0.66667 0.5856 0
+0.70833 0.4694 0
+0.75000 0.3314 0
+0.79167 0.1740 0
+0.83333 -0.0000 0
+0.87500 -0.1877 0
+0.91667 -0.3859 0
+0.95833 -0.5912 0
+1.00000 -0.8000 0
+[LOUDNESS]
+0.03000 -0.1500 0
+0.04120 0.7500 0
+0.15600 0.7000 0
+0.17000 -0.1500 0
+0.24000 -0.1500 1
+0.24560 0.7500 0
+0.30300 0.7000 0
+0.31000 -0.1500 0
+0.36000 -0.1500 1
+0.37520 0.7500 0
+0.53100 0.7000 0
+0.55000 -0.1500 0
+0.60000 -0.1500 1
+0.60320 0.7500 0
+0.63600 0.7000 0
+0.64000 -0.1500 0
+0.70000 -0.1500 1
+0.71120 0.7500 0
+0.82600 0.7000 0
+0.84000 -0.1500 0
+0.89000 -0.1500 1
+0.89640 0.7500 0
+0.96200 0.7000 0
+0.97000 -0.1500 0

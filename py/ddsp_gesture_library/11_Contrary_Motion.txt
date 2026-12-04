@@ -1,0 +1,30 @@
+# DDSP Neural Drawing Synthesizer - gesture preset (relative units)
+# time = fraction of the duration; pitch = offset from the centre in
+# units of half the span (-1..1); loudness = 0 at the silence threshold,
+# 1 at the loudness maximum, below 0 = silent. Third column: 1 = pen
+# lifted before this point (silence in loudness, leap in pitch).
+format ddsp_drawing_gesture 2
+units relative
+name Contrary Motion
+category Compositional
+description Pitch rises while loudness falls: two independent, opposed trends.
+recommended_model
+recommended_conditioning
+recommended_restore_dynamics
+recommended_note_release_ms
+recommended_edge_taper_ms
+recommended_pitch_smoothing
+recommended_loudness_smoothing
+default_duration 6
+default_center_hz 440
+default_span_st 14
+[PITCH]
+0.00000 -1.0000 0
+0.05000 -1.0000 0
+0.95000 1.0000 0
+1.00000 1.0000 0
+[LOUDNESS]
+0.02000 -0.1000 0
+0.07000 0.9500 0
+0.93000 0.0800 0
+0.98000 -0.2000 0

@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 0.2 (2026)
+# Version: 0.3.1 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -48,8 +48,59 @@
 #   - The models were trained on real solo recordings; curves drawn far
 #     outside an instrument's range still render, with degraded timbre.
 #   - The model synthesizes at 16 kHz; higher output rates add nothing
-#     above ~8 kHz. The output is the canvas plus Tail_ms (default 1 s) so
-#     the model's reverb can ring out; Tail_ms 0 = exact canvas length.
+#     above ~8 kHz. The output is the canvas plus Final_tail_ms (default
+#     1 s) so the model's reverb can ring out; 0 = exact canvas length.
+#
+# Changelog v0.3.1 (engine 0.3.1):
+#   - Loading a gesture WITH a loudness curve while in Single-gesture mode
+#     switches to Pitch + Loudness (that mode ignores the drawn loudness, so
+#     rhythmic gestures collapsed into one continuous tone). Status says so.
+#   - Library: "Reload last: <name>" (same duration/centre/span) as the first
+#     entry; "Synthesize after loading" (audition) in the load dialog.
+#   - Presets may carry optional recommended SYNTHESIS settings (model,
+#     conditioning, restore dynamics, note release, edge taper, pitch and
+#     loudness smoothing). They are shown on loading and applied only when
+#     "Apply recommended synthesis settings" is ticked. They never touch
+#     playback, output level, sample rate or the display.
+#   - Save as user preset can store the current synthesis settings as the
+#     preset's recommendation (for curating the library after listening).
+#   - Changing the model clears the dashed "model receives" curve, which
+#     belonged to the previous model.
+#   - Factory presets carry empty recommended_* lines as a template;
+#     Threshold Oscillation's description says it is quiet by design.
+#
+# Changelog v0.3.0 (engine 0.3.0) - Gesture Library:
+#   - Load (or L) opens the Gesture Library: 12 factory gestures (6
+#     instrumental, 6 compositional) plus the user's own presets, and
+#     "Open a gesture file...". R loads a random library gesture.
+#   - Library gestures are stored in RELATIVE units, so one preset fits any
+#     duration and register: time as a fraction of the duration, pitch as an
+#     offset from a centre in half-spans, loudness with 0 = silence threshold
+#     and 1 = loudness maximum (a gesture around the threshold stays around
+#     the threshold whatever the threshold is). On loading you set duration,
+#     pitch centre and span; the result is an ordinary, fully editable
+#     drawing (Z undoes the load).
+#   - Save offers "User preset (relative)": any drawing becomes a library
+#     entry (stored in preferences/ddsp_cache/user_gestures/, outside the
+#     plugin folder so updates do not erase it). "Gesture file" saves as
+#     before (absolute units).
+#   - Start from: "Gesture library..." added.
+#   - A preset may name a recommended model; it is shown, never applied.
+#   - Factory files: plugin_AudioTools/py/ddsp_gesture_library/ (or a
+#     ddsp_gesture_library folder next to this script).
+#
+# Changelog v0.2.1 (engine 0.2.1):
+#   - All-silent gesture: Synthesize no longer fails; it returns exact
+#     silence without running the model.
+#   - Note release and final tail separated: Note_release_ms (was
+#     Tail_release_ms) gates the gaps between notes; Final_tail_ms (was
+#     Tail_ms) keeps the gate open after the last note and fades out over
+#     its second half instead of a 10 ms cut.
+#   - Restore_dynamics switch in the advanced settings (for A/B listening).
+#   - After Synthesize the loudness panel also shows, dashed, the curve the
+#     model actually receives (instrument conditioning).
+#   - Silence threshold must lie at least 6 dB below the loudness maximum.
+#   - Info window reports output_duration_s and peak_limited_db.
 #
 # Changelog v0.2 (engine 0.2.0):
 #   - Model conditioning (advanced, default "Instrument range"): the drawn
@@ -63,7 +114,7 @@
 #     an octave glissando.
 #   - Pitch smoothing stays inside each stroke: pen-lift leaps are leaps.
 #   - Edge taper in linear amplitude; default 15 -> 30 ms.
-#   - Tail_release_ms 0 now closes the gate right after each note (it used
+#   - Note_release_ms 0 now closes the gate right after each note (it used
 #     to disable the gate); a negative value disables it.
 #   - Preview sketch level follows the drawn loudness.
 #   - Click snap zone capped at 20 ms, so long canvases keep fine detail.
@@ -79,6 +130,7 @@ form DDSP Neural Drawing Synthesizer
         option Last gesture
         option Gesture file...
         option Example gesture
+        option Gesture library...
     positive Duration_s 5.0
     optionmenu Model: 1
         option Violin
@@ -120,6 +172,9 @@ endif
 if loudness_minimum_dB < -120 or loudness_maximum_dB > 0 or loudness_minimum_dB + 6 > loudness_maximum_dB
     exitScript: "Loudness range must lie within -120..0 dB and span at least 6 dB."
 endif
+if silence_threshold_dB > loudness_maximum_dB - 6
+    exitScript: "Silence threshold must be at least 6 dB below the loudness maximum."
+endif
 if pitch_smoothing_percent < 0 or pitch_smoothing_percent > 100 or loudness_smoothing_percent < 0 or loudness_smoothing_percent > 100
     exitScript: "Smoothing values are percentages (0-100)."
 endif
@@ -130,8 +185,9 @@ endif
 scale_root$ = "C"
 glide_ms = 30
 edge_taper_ms = 30
-tail_release_ms = 1200
-tail_ms = 1000
+note_release_ms = 1200
+final_tail_ms = 1000
+restore_dynamics = 1
 motion_depth_dB = 25
 motion_reference_st_per_s = 6
 model_conditioning = 1
@@ -151,9 +207,10 @@ if advanced_settings
             option: "Instrument range (model statistics)"
             option: "Raw (drawn dB fed directly)"
         positive: "Edge_taper_ms", string$(edge_taper_ms)
-        comment: "Tail release: 0 = gate closes after each note, negative = gate off"
-        real: "Tail_release_ms", string$(tail_release_ms)
-        real: "Tail_ms", string$(tail_ms)
+        boolean: "Restore_dynamics", restore_dynamics
+        comment: "Note release: 0 = gate closes after each note, negative = gate off"
+        real: "Note_release_ms", string$(note_release_ms)
+        real: "Final_tail_ms", string$(final_tail_ms)
         positive: "Motion_depth_dB", string$(motion_depth_dB)
         positive: "Motion_reference_st_per_s", string$(motion_reference_st_per_s)
         comment: "Transforms, ; separated: transpose 12; invert; retrograde;"
@@ -167,8 +224,8 @@ if advanced_settings
         word: "Output_name", output_name$
         boolean: "Keep_temp_files", keep_temp_files
     endPause: "Continue", 1
-    if tail_ms < 0
-        tail_ms = 0
+    if final_tail_ms < 0
+        final_tail_ms = 0
     endif
 endif
 
@@ -217,6 +274,7 @@ lY1 = 49
 colPitch$ = "{0.15, 0.35, 0.75}"
 colLoud$ = "{0.75, 0.25, 0.15}"
 colProc$ = "{0.95, 0.60, 0.10}"
+colModel$ = "{0.45, 0.20, 0.60}"
 colGrid$ = "{0.86, 0.87, 0.90}"
 colGridStrong$ = "{0.74, 0.76, 0.82}"
 colText$ = "{0.35, 0.37, 0.42}"
@@ -239,6 +297,7 @@ strokeLastT = 0
 strokeStartBreak = 0
 ovValid = 0
 ovN = 0
+ovHasModel = 0
 uTop = 0
 uCount = 0
 lastResult = 0
@@ -257,6 +316,19 @@ endif
 cacheDir$ = preferencesDirectory$ + "/ddsp_cache/"
 createDirectory: cacheDir$
 lastGesture$ = cacheDir$ + "last_gesture.txt"
+userDir$ = cacheDir$ + "user_gestures/"
+createDirectory: userDir$
+libDir$ = pluginDir$ + "py/ddsp_gesture_library/"
+if not fileReadable (libDir$ + "01_Sustained_Tone.txt")
+    libDir$ = defaultDirectory$ + "/ddsp_gesture_library/"
+endif
+libN = 0
+lastPresetPath$ = ""
+lastPresetName$ = ""
+lastPresetDur = 0
+lastPresetCenter = 0
+lastPresetSpan = 0
+lastPresetWhat = 1
 # temporaryDirectory$ can be the user's home folder on Windows, so keep the
 # temp files in their own subfolder.
 workDir$ = temporaryDirectory$ + "/praat_ddsp_drawing/"
@@ -345,7 +417,7 @@ if fileReadable (tmpProbe$)
     deleteFile: tmpProbe$
 endif
 
-writeInfoLine: "=== DDSP Neural Drawing Synthesizer v0.2 ==="
+writeInfoLine: "=== DDSP Neural Drawing Synthesizer v0.3.1 ==="
 if canSynth
     appendInfoLine: "Python:  ", python$
 elsif canPreview
@@ -363,19 +435,21 @@ appendInfoLine: "Engine:  ", engine$
 # ---- INITIAL GESTURE ----
 if start_from = 2
     if fileReadable (lastGesture$)
-        @loadGesture: lastGesture$, 1
+        @loadGesture: lastGesture$, 1, 0, 0, 0
     else
         status$ = "No saved last gesture yet - starting blank."
     endif
 elsif start_from = 3
     startFile$ = chooseReadFile$: "Open a DDSP drawing gesture"
     if startFile$ <> ""
-        @loadGesture: startFile$, 1
+        @loadGesture: startFile$, 1, 0, 0, 0
     else
         status$ = "No file chosen - starting blank."
     endif
 elsif start_from = 4
     @exampleGesture
+elsif start_from = 5
+    @libraryDialog
 endif
 
 # ============================================================
@@ -458,6 +532,10 @@ procedure handleKey: .k$
         @doButton: 5
     elsif .k$ = "q" or .k$ = "Q"
         @doButton: 10
+    elsif .k$ = "l" or .k$ = "L"
+        @libraryDialog
+    elsif .k$ = "r" or .k$ = "R"
+        @randomPreset
     elsif .k$ = "g" or .k$ = "G"
         drawMode = 3 - drawMode
         ovValid = 0
@@ -472,6 +550,8 @@ endproc
 procedure doButton: .b
     if .b = 1
         modelIdx = modelIdx mod 5 + 1
+        # The dashed conditioning curve belonged to the previous model.
+        ovHasModel = 0
         status$ = "Model: " + modelShow$ [modelIdx]
     elsif .b = 2
         modeIdx = modeIdx mod 5 + 1
@@ -496,24 +576,29 @@ procedure doButton: .b
         ovValid = 0
         status$ = "Cleared (Z restores)."
     elsif .b = 6
-        .f$ = chooseReadFile$: "Load a DDSP drawing gesture"
-        if .f$ <> ""
-            beginPause: "Load gesture"
-                choice: "Load_what", 1
-                    option: "Pitch and loudness (adopt its duration)"
-                    option: "Pitch only (fitted to this canvas)"
-                    option: "Loudness only (fitted to this canvas)"
-            .clicked = endPause: "Cancel", "Load", 2
-            if .clicked = 2
-                @pushUndo
-                @loadGesture: .f$, load_what
-            endif
-        endif
+        @libraryDialog
     elsif .b = 7
-        .f$ = chooseWriteFile$: "Save the DDSP drawing gesture", "gesture.txt"
-        if .f$ <> ""
-            @writeGesture: .f$
-            status$ = "Saved gesture: " + .f$
+        if cN [1] + cN [2] = 0
+            status$ = "Nothing to save yet."
+        else
+            beginPause: "Save gesture"
+                choice: "Save_as", 1
+                    option: "User preset (relative - rescalable, appears in the library)"
+                    option: "Gesture file (absolute)"
+                sentence: "Preset_name", "My gesture"
+                boolean: "Store_synthesis_settings_as_recommended", 1
+            .clicked = endPause: "Cancel", "Save", 2
+            if .clicked = 2
+                if save_as = 1
+                    @writeUserPreset: preset_name$, store_synthesis_settings_as_recommended
+                else
+                    .f$ = chooseWriteFile$: "Save the DDSP drawing gesture", "gesture.txt"
+                    if .f$ <> ""
+                        @writeGesture: .f$
+                        status$ = "Saved gesture: " + .f$
+                    endif
+                endif
+            endif
         endif
     elsif .b = 8
         @runPreview
@@ -697,14 +782,376 @@ procedure writeGesture: .path$
     writeFile: .path$, .s$
 endproc
 
+# ============================================================
+# GESTURE LIBRARY (relative presets)
+# ============================================================
+procedure scanLibrary
+    libN = 0
+    for .src to 2
+        .dir$ = if .src = 1 then libDir$ else userDir$ fi
+        .sl = Create Strings as file list: "ddsp_lib", .dir$ + "*.txt"
+        Sort
+        .n = Get number of strings
+        for .i to .n
+            selectObject: .sl
+            .f$ = Get string: .i
+            libN += 1
+            libPath$ [libN] = .dir$ + .f$
+            .s$ = replace_regex$ (.f$, "\.txt$", "", 0)
+            .s$ = replace_regex$ (.s$, "^[0-9]+_", "", 0)
+            .s$ = replace$ (.s$, "_", " ", 0)
+            libShow$ [libN] = if .src = 1 then .s$ else "User: " + .s$ fi
+        endfor
+        removeObject: .sl
+    endfor
+endproc
+
+procedure peekPreset: .path$
+    # Header of a gesture file: relative or not, name, defaults.
+    .rel = 0
+    .name$ = ""
+    .cat$ = ""
+    .desc$ = ""
+    .model$ = ""
+    .dDur = 0
+    .dCenter = 0
+    .dSpan = 0
+    .recCond$ = ""
+    .recRestore$ = ""
+    .recRelease$ = ""
+    .recEdge$ = ""
+    .recPSmooth$ = ""
+    .recLSmooth$ = ""
+    Read Strings from raw text file: .path$
+    .sid = selected ("Strings")
+    .nl = Get number of strings
+    .i = 0
+    .done = 0
+    while .i < .nl and not .done
+        .i += 1
+        .line$ = Get string: .i
+        .line$ = replace_regex$ (.line$, "^[ \t]+|[ \t\r]+$", "", 0)
+        if startsWith (.line$, "[")
+            .done = 1
+        elsif .line$ <> "" and not startsWith (.line$, "#")
+            .sp = index (.line$, " ")
+            if .sp = 0
+                .key$ = .line$
+                .val$ = ""
+            else
+                .key$ = left$ (.line$, .sp - 1)
+                .val$ = replace_regex$ (mid$ (.line$, .sp + 1, length (.line$) - .sp), "^ +", "", 0)
+            endif
+            if .key$ = "units"
+                .rel = (.val$ = "relative")
+            elsif .key$ = "name"
+                .name$ = .val$
+            elsif .key$ = "category"
+                .cat$ = .val$
+            elsif .key$ = "description"
+                .desc$ = .val$
+            elsif .key$ = "recommended_model"
+                .model$ = .val$
+            elsif .key$ = "default_duration"
+                .dDur = number (.val$)
+            elsif .key$ = "default_center_hz"
+                .dCenter = number (.val$)
+            elsif .key$ = "default_span_st"
+                .dSpan = number (.val$)
+            elsif .key$ = "recommended_conditioning"
+                .recCond$ = .val$
+            elsif .key$ = "recommended_restore_dynamics"
+                .recRestore$ = .val$
+            elsif .key$ = "recommended_note_release_ms"
+                .recRelease$ = .val$
+            elsif .key$ = "recommended_edge_taper_ms"
+                .recEdge$ = .val$
+            elsif .key$ = "recommended_pitch_smoothing"
+                .recPSmooth$ = .val$
+            elsif .key$ = "recommended_loudness_smoothing"
+                .recLSmooth$ = .val$
+            endif
+        endif
+    endwhile
+    removeObject: .sid
+    if .dDur = undefined
+        .dDur = 0
+    endif
+    if .dCenter = undefined
+        .dCenter = 0
+    endif
+    if .dSpan = undefined
+        .dSpan = 0
+    endif
+    if .name$ = ""
+        .name$ = "Gesture"
+    endif
+endproc
+
+procedure libraryDialog
+    @scanLibrary
+    .off = if lastPresetPath$ <> "" then 1 else 0 fi
+    beginPause: "Gesture library"
+        comment: "Factory gestures, your presets (User:), or a gesture file."
+        optionmenu: "Gesture", 1
+            if .off
+                option: "Reload last: " + lastPresetName$
+            endif
+            for .i to libN
+                option: libShow$ [.i]
+            endfor
+            option: "Open a gesture file..."
+    .clicked = endPause: "Cancel", "Next", 2
+    if .clicked = 2
+        .g = gesture - .off
+        if .g = 0
+            @pushUndo
+            @loadGesture: lastPresetPath$, lastPresetWhat, lastPresetDur, lastPresetCenter, lastPresetSpan
+        else
+            .path$ = ""
+            if .g > libN
+                .path$ = chooseReadFile$: "Load a DDSP drawing gesture"
+            else
+                .path$ = libPath$ [.g]
+            endif
+            if .path$ <> ""
+                @peekPreset: .path$
+                @recommendedText
+                if peekPreset.rel
+                    .dd = if peekPreset.dDur > 0 then peekPreset.dDur else dur fi
+                    .dc = if peekPreset.dCenter > 0 then peekPreset.dCenter else 440 fi
+                    .ds = if peekPreset.dSpan > 0 then peekPreset.dSpan else 12 fi
+                    beginPause: "Gesture: " + peekPreset.name$
+                        comment: left$ (peekPreset.desc$, 130)
+                        positive: "Gesture_duration_s", string$ (.dd)
+                        positive: "Pitch_center_Hz", string$ (.dc)
+                        positive: "Pitch_span_st", string$ (.ds)
+                        choice: "Load_what", 1
+                            option: "Pitch and loudness (adopt the duration above)"
+                            option: "Pitch only (fitted to this canvas)"
+                            option: "Loudness only (fitted to this canvas)"
+                        comment: "Recommended: " + left$ (recommendedText.s$, 80)
+                        boolean: "Apply_recommended_settings", 0
+                        boolean: "Synthesize_after_loading", 0
+                    .c2 = endPause: "Cancel", "Load", 2
+                    if .c2 = 2
+                        @pushUndo
+                        @loadGesture: .path$, load_what, gesture_duration_s, pitch_center_Hz, pitch_span_st
+                        lastPresetPath$ = .path$
+                        lastPresetName$ = peekPreset.name$
+                        lastPresetDur = gesture_duration_s
+                        lastPresetCenter = pitch_center_Hz
+                        lastPresetSpan = pitch_span_st
+                        lastPresetWhat = load_what
+                        @afterLoad: apply_recommended_settings, synthesize_after_loading
+                    endif
+                else
+                    beginPause: "Load gesture"
+                        choice: "Load_what", 1
+                            option: "Pitch and loudness (adopt its duration)"
+                            option: "Pitch only (fitted to this canvas)"
+                            option: "Loudness only (fitted to this canvas)"
+                        boolean: "Synthesize_after_loading", 0
+                    .c2 = endPause: "Cancel", "Load", 2
+                    if .c2 = 2
+                        @pushUndo
+                        @loadGesture: .path$, load_what, 0, 0, 0
+                        @afterLoad: 0, synthesize_after_loading
+                    endif
+                endif
+            endif
+        endif
+    endif
+endproc
+
+procedure recommendedText
+    # One line describing the preset's recommended synthesis settings.
+    .s$ = ""
+    if peekPreset.model$ <> ""
+        .s$ = .s$ + "model " + peekPreset.model$ + ", "
+    endif
+    if peekPreset.recCond$ <> ""
+        .s$ = .s$ + "conditioning " + peekPreset.recCond$ + ", "
+    endif
+    if peekPreset.recRestore$ <> ""
+        .s$ = .s$ + "restore " + peekPreset.recRestore$ + ", "
+    endif
+    if peekPreset.recRelease$ <> ""
+        .s$ = .s$ + "note release " + peekPreset.recRelease$ + " ms, "
+    endif
+    if peekPreset.recEdge$ <> ""
+        .s$ = .s$ + "edge " + peekPreset.recEdge$ + " ms, "
+    endif
+    if peekPreset.recPSmooth$ <> ""
+        .s$ = .s$ + "pitch smoothing " + peekPreset.recPSmooth$ + ", "
+    endif
+    if peekPreset.recLSmooth$ <> ""
+        .s$ = .s$ + "loudness smoothing " + peekPreset.recLSmooth$ + ", "
+    endif
+    if .s$ = ""
+        .s$ = "none yet"
+    else
+        .s$ = left$ (.s$, length (.s$) - 2)
+    endif
+endproc
+
+procedure applyRecommended
+    # Synthesis settings only - never playback, output level, rate or display.
+    .n = 0
+    if peekPreset.model$ <> ""
+        for .m to 5
+            if peekPreset.model$ = modelKey$ [.m] or peekPreset.model$ = modelShow$ [.m]
+                modelIdx = .m
+                ovHasModel = 0
+                .n += 1
+            endif
+        endfor
+    endif
+    if peekPreset.recCond$ = "instrument" or peekPreset.recCond$ = "raw"
+        model_conditioning = if peekPreset.recCond$ = "instrument" then 1 else 2 fi
+        .n += 1
+    endif
+    if peekPreset.recRestore$ = "on" or peekPreset.recRestore$ = "off"
+        restore_dynamics = if peekPreset.recRestore$ = "on" then 1 else 0 fi
+        .n += 1
+    endif
+    .v = number (peekPreset.recRelease$)
+    if .v <> undefined
+        note_release_ms = .v
+        .n += 1
+    endif
+    .v = number (peekPreset.recEdge$)
+    if .v <> undefined
+        if .v > 0
+            edge_taper_ms = .v
+            .n += 1
+        endif
+    endif
+    .v = number (peekPreset.recPSmooth$)
+    if .v <> undefined
+        pitch_smoothing_percent = max (0, min (100, .v))
+        .n += 1
+    endif
+    .v = number (peekPreset.recLSmooth$)
+    if .v <> undefined
+        loudness_smoothing_percent = max (0, min (100, .v))
+        .n += 1
+    endif
+endproc
+
+procedure afterLoad: .apply, .synth
+    if .apply
+        @applyRecommended
+        if applyRecommended.n = 0
+            status$ = status$ + "  (No recommended settings in this preset.)"
+        else
+            status$ = status$ + "  Applied " + string$ (applyRecommended.n) + " recommended setting(s)."
+        endif
+    endif
+    if .synth
+        @redraw
+        demoShow ()
+        @runSynth
+    endif
+endproc
+
+procedure randomPreset
+    @scanLibrary
+    if libN = 0
+        status$ = "No library gestures found (expected in " + libDir$ + ")."
+    else
+        .k = randomInteger (1, libN)
+        @pushUndo
+        @loadGesture: libPath$ [.k], 1, 0, 0, 0
+        if loadGesture.rel
+            lastPresetPath$ = libPath$ [.k]
+            lastPresetName$ = peekPreset.name$
+            lastPresetDur = 0
+            lastPresetCenter = 0
+            lastPresetSpan = 0
+            lastPresetWhat = 1
+        endif
+    endif
+endproc
+
+procedure writeUserPreset: .name$, .withSettings
+    .file$ = replace_regex$ (.name$, "[^A-Za-z0-9_\-]", "_", 0)
+    if .file$ = ""
+        .file$ = "gesture"
+    endif
+    .path$ = userDir$ + .file$ + ".txt"
+    .k = 1
+    while fileReadable (.path$)
+        .k += 1
+        .path$ = userDir$ + .file$ + "_" + string$ (.k) + ".txt"
+    endwhile
+    # Pitch centre and span from the drawn pitch points (semitones).
+    .lo = 1e9
+    .hi = -1e9
+    for .i to cN [1]
+        .st = 12 * log2 (cV [1, .i] / 440)
+        .lo = min (.lo, .st)
+        .hi = max (.hi, .st)
+    endfor
+    if cN [1] = 0
+        .lo = 0
+        .hi = 0
+    endif
+    .c = (.lo + .hi) / 2
+    .span = max (.hi - .lo, 1)
+    .thr = silence_threshold_dB
+    .top = loudness_maximum_dB
+    .s$ = "# DDSP Neural Drawing Synthesizer - gesture preset (relative units)" + newline$
+        ... + "# time = fraction of the duration; pitch = offset from the centre in" + newline$
+        ... + "# units of half the span; loudness = 0 at the silence threshold," + newline$
+        ... + "# 1 at the loudness maximum, below 0 = silent. Third column: 1 = pen" + newline$
+        ... + "# lifted before this point." + newline$
+        ... + "format ddsp_drawing_gesture 2" + newline$
+        ... + "units relative" + newline$
+        ... + "name " + .name$ + newline$
+        ... + "category User" + newline$
+        ... + "description Saved from the canvas (drawn with " + modelShow$ [modelIdx] + ")." + newline$
+        ... + "default_duration " + fixed$ (dur, 4) + newline$
+        ... + "default_center_hz " + fixed$ (440 * 2 ^ (.c / 12), 3) + newline$
+        ... + "default_span_st " + fixed$ (.span, 3) + newline$
+    if .withSettings
+        .s$ = .s$ + "recommended_model " + modelKey$ [modelIdx] + newline$
+            ... + "recommended_conditioning " + condKey$ [model_conditioning] + newline$
+            ... + "recommended_restore_dynamics " + (if restore_dynamics then "on" else "off" fi) + newline$
+            ... + "recommended_note_release_ms " + fixed$ (note_release_ms, 0) + newline$
+            ... + "recommended_edge_taper_ms " + fixed$ (edge_taper_ms, 0) + newline$
+            ... + "recommended_pitch_smoothing " + fixed$ (pitch_smoothing_percent, 1) + newline$
+            ... + "recommended_loudness_smoothing " + fixed$ (loudness_smoothing_percent, 1) + newline$
+    else
+        .s$ = .s$ + "recommended_model" + newline$
+    endif
+    .s$ = .s$ + "[PITCH]" + newline$
+    for .i to cN [1]
+        .st = 12 * log2 (cV [1, .i] / 440)
+        .s$ = .s$ + fixed$ (cT [1, .i] / dur, 6) + " " + fixed$ ((.st - .c) / (.span / 2), 5)
+            ... + " " + string$ (cB [1, .i]) + newline$
+    endfor
+    .s$ = .s$ + "[LOUDNESS]" + newline$
+    for .i to cN [2]
+        .s$ = .s$ + fixed$ (cT [2, .i] / dur, 6) + " " + fixed$ ((cV [2, .i] - .thr) / (.top - .thr), 5)
+            ... + " " + string$ (cB [2, .i]) + newline$
+    endfor
+    writeFile: .path$, .s$
+    status$ = "Saved user preset: " + .path$
+endproc
+
 procedure autosaveGesture
     if cN [1] + cN [2] > 0
         @writeGesture: lastGesture$
     endif
 endproc
 
-procedure loadGesture: .path$, .what
+procedure loadGesture: .path$, .what, .rDur, .rCenter, .rSpan
     # .what: 1 = both (adopt file duration), 2 = pitch only, 3 = loudness only
+    # .rDur/.rCenter/.rSpan: realisation of a RELATIVE preset (0 = the
+    # preset's own default); ignored for absolute gesture files.
+    @peekPreset: .path$
+    .rel = peekPreset.rel
     Read Strings from raw text file: .path$
     .sid = selected ("Strings")
     .nl = Get number of strings
@@ -748,7 +1195,7 @@ procedure loadGesture: .path$, .what
                     .bv = number (left$ (.rest$, .sp2 - 1))
                     .cv = number (mid$ (.rest$, .sp2 + 1, length (.rest$) - .sp2))
                 endif
-                if .a = undefined or .bv = undefined or (.sec = 1 and .bv <= 0)
+                if .a = undefined or .bv = undefined or (.sec = 1 and .bv <= 0 and not .rel)
                     .bad += 1
                 else
                     if .cv = undefined
@@ -763,6 +1210,28 @@ procedure loadGesture: .path$, .what
         endif
     endfor
     removeObject: .sid
+    if .rel
+        # Relative -> absolute: time x duration; pitch = centre x 2^(offset x
+        # span/2 / 12); loudness 0..1 = silence threshold..loudness maximum.
+        .d = if .rDur > 0 then .rDur else peekPreset.dDur fi
+        .d = if .d > 0 then .d else dur fi
+        .d = max (0.25, min (120, .d))
+        .c = if .rCenter > 0 then .rCenter else peekPreset.dCenter fi
+        .c = if .c > 0 then .c else 440 fi
+        .sp = if .rSpan > 0 then .rSpan else peekPreset.dSpan fi
+        .sp = if .sp > 0 then .sp else 12 fi
+        .thr = silence_threshold_dB
+        .top = loudness_maximum_dB
+        for .i to fN [1]
+            fT [1, .i] = fT [1, .i] * .d
+            fV [1, .i] = max (20, min (5000, .c * 2 ^ (fV [1, .i] * .sp / 24)))
+        endfor
+        for .i to fN [2]
+            fT [2, .i] = fT [2, .i] * .d
+            fV [2, .i] = max (-120, min (0, .thr + fV [2, .i] * (.top - .thr)))
+        endfor
+        .fDur = .d
+    endif
     if .fDur <= 0
         for .p to 2
             for .i to fN [.p]
@@ -807,6 +1276,20 @@ procedure loadGesture: .path$, .what
         if .bad > 0
             status$ = status$ + " - " + string$ (.bad) + " unreadable lines skipped"
         endif
+        if .rel
+            status$ = peekPreset.name$ + " (" + peekPreset.cat$ + "): " + peekPreset.desc$
+            if peekPreset.model$ <> ""
+                status$ = status$ + "  Suggested model: " + peekPreset.model$ + " (not applied)."
+            endif
+            status$ = status$ + "  Z = undo."
+        endif
+        # Single-gesture mode derives loudness from pitch motion and would
+        # ignore the loaded loudness curve (rhythmic gestures would collapse
+        # into one tone), so loading a loudness curve switches modes.
+        if drawMode = 2 and (.what = 1 or .what = 3) and cN [2] > 0
+            drawMode = 1
+            status$ = status$ + "  (Switched to Pitch + Loudness mode: the gesture has a loudness curve; G switches back.)"
+        endif
     endif
 endproc
 
@@ -817,6 +1300,7 @@ procedure engineArgs
     engDrawMode$ = if drawMode = 2 then "gesture" else "curves" fi
     engTransforms$ = if transforms$ = "" then "none" else transforms$ fi
     engRoot$ = if scale_root$ = "" then "C" else scale_root$ fi
+    engRestore$ = if restore_dynamics then "on" else "off" fi
 endproc
 
 procedure runPreview
@@ -841,7 +1325,7 @@ procedure runPreview
             ... "--loudness_max", string$ (loudness_maximum_dB),
             ... "--motion_depth", string$ (motion_depth_dB),
             ... "--glide_ms", string$ (glide_ms), "--edge_ms", string$ (edge_taper_ms),
-            ... "--release_ms", string$ (tail_release_ms),
+            ... "--release_ms", string$ (note_release_ms),
             ... "--motion_ref", string$ (motion_reference_st_per_s),
             ... "--transforms", engTransforms$,
             ... "--controls_out", tmpControls$, "--preview_wav", tmpPreview$,
@@ -901,8 +1385,9 @@ procedure runSynth
             ... "--loudness_max", string$ (loudness_maximum_dB),
             ... "--motion_depth", string$ (motion_depth_dB),
             ... "--glide_ms", string$ (glide_ms), "--edge_ms", string$ (edge_taper_ms),
-            ... "--release_ms", string$ (tail_release_ms),
-            ... "--tail_ms", string$ (tail_ms),
+            ... "--release_ms", string$ (note_release_ms),
+            ... "--tail_ms", string$ (final_tail_ms),
+            ... "--restore_dynamics", engRestore$,
             ... "--motion_ref", string$ (motion_reference_st_per_s),
             ... "--conditioning", condKey$ [model_conditioning],
             ... "--transforms", engTransforms$,
@@ -965,11 +1450,20 @@ procedure readOverlay
     Read Table from tab-separated file: tmpControls$
     .tid = selected ("Table")
     ovN = Get number of rows
+    .cm = Get column index: "loudness_model_db"
+    ovHasModel = 0
     for .i to ovN
         ovT [.i] = Get value: .i, "time"
         ovF [.i] = Get value: .i, "f0_hz"
         ovL [.i] = Get value: .i, "loudness_db"
         ovV [.i] = Get value: .i, "voiced"
+        ovM [.i] = ovL [.i]
+        if .cm > 0
+            ovM [.i] = Get value: .i, "loudness_model_db"
+            if abs (ovM [.i] - ovL [.i]) > 0.5
+                ovHasModel = 1
+            endif
+        endif
     endfor
     removeObject: .tid
     ovValid = ovN > 1
@@ -981,7 +1475,7 @@ procedure reportSynth: .name$
     appendInfoLine: "  mode ", engDrawMode$, " | pitch ", modeKey$ [modeIdx], " (root ", engRoot$,
         ... ") | smoothing ", fixed$ (pitch_smoothing_percent, 0), "/", fixed$ (loudness_smoothing_percent, 0),
         ... " | threshold ", fixed$ (silence_threshold_dB, 1), " dB | transforms: ", engTransforms$
-    .keys$ = "duration_s output_sample_rate synthesis_rate frame_rate time_steps n_notes "
+    .keys$ = "duration_s output_duration_s output_sample_rate synthesis_rate frame_rate time_steps n_notes "
         ... + "voiced_fraction f0_median_hz model_mean_pitch_hz conditioning model_loudness_lo_db "
         ... + "model_loudness_hi_db dynamics_restore_db tail_s output_level_mode level_gain_db peak_limited_db "
         ... + "output_peak model_source timing_inference_s timing_total_s warnings "
@@ -1087,9 +1581,9 @@ procedure redraw
     @san: status$
     @txt: cx0, "left", 15.5, "half", 10.5, "{0.10, 0.12, 0.18}", san.out$
     if drawMode = 2
-        .help$ = "Click = add point   Space = lift pen (gap)   Z = undo   P = preview   S = synthesize   G = two-curve mode"
+        .help$ = "Click = point   Space = lift pen   Z = undo   L = library   R = random   P = preview   S = synthesize   G = two-curve mode"
     else
-        .help$ = "Click = add point   Space = lift pen (gap)   Z = undo   P = preview   S = synthesize   G = single-gesture mode"
+        .help$ = "Click = point   Space = lift pen   Z = undo   L = library   R = random   P = preview   S = synthesize   G = single-gesture mode"
     endif
     @txt: cx0, "left", 12.3, "half", 8.5, colText$, .help$
 endproc
@@ -1250,6 +1744,28 @@ procedure drawOverlay
             demo Draw line: .xa, .ya, .xb, .yb
         endif
     endfor
+    if ovHasModel
+        # What the model actually receives (instrument conditioning), dashed.
+        demo Colour: colModel$
+        demo Line width: 1.5
+        demo Dashed line
+        for .i from 2 to ovN
+            if ovV [.i] and ovV [.i - 1]
+                .xa = cx0 + ovT [.i - 1] / dur * (cx1 - cx0)
+                .xb = cx0 + ovT [.i] / dur * (cx1 - cx0)
+                .ya = lY0 + max (0, min (1, (ovM [.i - 1] - lMin) / (lMax - lMin))) * (lY1 - lY0)
+                .yb = lY0 + max (0, min (1, (ovM [.i] - lMin) / (lMax - lMin))) * (lY1 - lY0)
+                demo Draw line: .xa, .ya, .xb, .yb
+            endif
+        endfor
+        demo Solid line
+        demo Line width: 1
+        demo Colour: colModel$
+        demo Dashed line
+        demo Draw line: cx1 - 34, lY0 - 4.1, cx1 - 32, lY0 - 4.1
+        demo Solid line
+        @txt: cx1 - 31.5, "left", lY0 - 4.1, "half", 8, colText$, "model receives"
+    endif
     demo Line width: 1
     demo Colour: colProc$
     demo Draw line: cx1 - 16, lY0 - 4.1, cx1 - 14, lY0 - 4.1
@@ -1316,7 +1832,7 @@ procedure drawButtons
     bl$ [3] = "Undo"
     bl$ [4] = "Lift pen"
     bl$ [5] = "Clear"
-    bl$ [6] = "Load"
+    bl$ [6] = "Library"
     bl$ [7] = "Save"
     bl$ [8] = "Preview"
     bl$ [9] = "Synthesize"

@@ -1,6 +1,6 @@
 """
 ddsp_neural_drawing_engine.py - DDSP Neural Drawing Synthesizer engine
-Version: 0.2.0 (2026)
+Version: 0.3.1 (2026)
 
 Part of Praat AudioTools plugin.
 Author: Shai Cohen, Department of Music, Bar-Ilan University.
@@ -40,6 +40,25 @@ Two modes:
 
 Changelog
 ---------
+  0.3.1  The relative-preset check now runs from the header, before any data
+         row is parsed; in 0.3.0 the "pitch must be > 0 Hz" row check fired
+         first, so the dedicated message never appeared.
+  0.3.0  Gesture Library release (the library lives entirely in the Praat
+         script, which converts relative presets to absolute breakpoints
+         before calling the engine). The engine now refuses a relative
+         preset file ("units relative") with a clear message instead of
+         reading semitone offsets as Hz and 0..1 as dB.
+  0.2.1  Second external review.
+         * Synth crashed on an all-silent gesture (empty array in the new
+           dynamics-restore stats). An all-silent gesture now writes exact
+           digital silence of the full output length without running the
+           model (warning nothing_voiced:silent_output_model_not_run).
+         * Note release vs final tail separated: --release_ms gates the gaps
+           between notes; after the LAST note the gate stays open for the
+           whole --tail_ms and fades out with a raised cosine over its second
+           half, instead of being cut by a 10 ms end fade.
+         * The controls table carries a loudness_model_db column (what the
+           model actually receives), drawn by Praat next to the drawn curve.
   0.2.0  Fixes from an external review; every item below was reproduced
          numerically on the control path before it was changed.
          * Model-aware conditioning (--conditioning instrument, default): the
@@ -115,7 +134,7 @@ import time
 import traceback
 import wave
 
-VERSION = "0.2.0"
+VERSION = "0.3.1"
 GESTURE_MAGIC = "ddsp_drawing_gesture"
 GESTURE_FORMAT_VERSION = 1
 
@@ -236,6 +255,11 @@ def read_gesture(path):
                 continue
             up = line.upper()
             if up in ("[PITCH]", "[LOUDNESS]"):
+                if meta.get("units", "").strip().lower() == "relative":
+                    raise ValueError(
+                        "this is a RELATIVE gesture preset (units relative); "
+                        "load it in Praat's Gesture Library, which converts "
+                        "it to Hz/dB for the chosen duration and range")
                 section = up[1:-1].lower()
                 continue
             if section is None:
@@ -774,7 +798,7 @@ def render_controls(gesture, settings, frame_rate, ld_range):
     }
 
 
-def gate_curve(voiced, frame_rate, release_ms, fade_ms=40.0):
+def gate_curve(voiced, frame_rate, release_ms, fade_ms=40.0, final_ms=None):
     """Frame-rate gain for the post-synthesis silence gate: 1 while voiced and
     for release_ms after each note (so the model's reverb tail survives), then
     a raised-cosine fade to true digital silence. Opens fade_ms BEFORE onsets
@@ -786,10 +810,33 @@ def gate_curve(voiced, frame_rate, release_ms, fade_ms=40.0):
         return np.ones(n)
     rel = int(round(release_ms / 1000.0 * frame_rate))
     fade = max(int(round(fade_ms / 1000.0 * frame_rate)), 1)
+    runs = _runs(voiced)
+    if final_ms is None or not runs:
+        open_ = np.zeros(n, dtype=bool)
+        for a, b in runs:
+            open_[max(0, a - fade):min(n, b + rel + fade)] = True
+        return _raised_cosine_taper(open_, fade)
+    # Inner notes: note release as above.
     open_ = np.zeros(n, dtype=bool)
-    for a, b in _runs(voiced):
+    for a, b in runs[:-1]:
         open_[max(0, a - fade):min(n, b + rel + fade)] = True
-    return _raised_cosine_taper(open_, fade)
+    g = _raised_cosine_taper(open_, fade)
+    # Last note: open for the whole final tail, raised-cosine fade over its
+    # second half (never shorter than the note-release fade).
+    # The fade always starts after the note and ends inside the buffer.
+    a, b = runs[-1]
+    fin = max(int(round(final_ms / 1000.0 * frame_rate)), rel)
+    end = min(n, b + fin + fade)
+    down = max((end - b) // 2, fade)
+    last = np.zeros(n)
+    s0 = max(0, a - fade)
+    up = np.arange(s0, a)
+    last[up] = 0.5 - 0.5 * np.cos(np.pi * (up - s0 + 1) / float(max(a - s0, 1)))
+    last[a:end] = 1.0
+    d0 = max(b, end - down)
+    k = np.arange(d0, end)
+    last[k] = 0.5 + 0.5 * np.cos(np.pi * (k - d0 + 1) / float(max(end - d0, 1)))
+    return np.maximum(g, last)
 
 
 def frames_to_samples(x, frame_rate, sr, n_samples):
@@ -816,10 +863,12 @@ def write_controls_table(ctl, path):
     keep[trans] = True
     keep[np.minimum(trans + 1, n - 1)] = True
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("time\tf0_hz\tloudness_db\tvoiced\n")
+        lm = ctl.get("loudness_model_db", ctl["loudness_db"])
+        f.write("time\tf0_hz\tloudness_db\tvoiced\tloudness_model_db\n")
         for k in np.flatnonzero(keep):
-            f.write("%.5f\t%.3f\t%.3f\t%d\n" % (ctl["times"][k], ctl["f0_hz"][k],
-                                               ctl["loudness_db"][k], int(v[k])))
+            f.write("%.5f\t%.3f\t%.3f\t%d\t%.3f\n" % (
+                ctl["times"][k], ctl["f0_hz"][k], ctl["loudness_db"][k],
+                int(v[k]), lm[k]))
 
 
 def _write_wav16(path, audio, sr):
@@ -1204,6 +1253,25 @@ def main(argv=None):
             write_controls_table(ctl, a.controls_out)
         stats["timing_controls_s"] = round(time.perf_counter() - t, 3)
 
+        if not ctl["voiced"].any():
+            # Nothing to render: exact silence of the full output length,
+            # without running the model.
+            n_tail0 = max(int(round(max(a.tail_ms, 0.0) / 1000.0 * fr)), 0)
+            out_rate = int(a.output_rate) if a.output_rate else sr
+            n_sil = int(round((gesture.duration + n_tail0 / fr) * out_rate))
+            import soundfile as sf
+            sf.write(a.output, np.zeros(n_sil, dtype="float32"), out_rate)
+            warnings.append("nothing_voiced:silent_output_model_not_run")
+            stats.update(output_level_mode=a.output_level, level_gain_db=0.0,
+                         peak_limited_db=0.0, output_sample_rate=out_rate,
+                         output_duration_s=round(n_sil / float(out_rate), 4),
+                         output_rms=0.0, output_peak=0.0,
+                         tail_s=round(n_tail0 / fr, 4))
+            stats["status"] = "SUCCESS"
+            log("Gesture is silent everywhere - wrote %.2f s of silence." %
+                (n_sil / float(out_rate)))
+            return _finish(stats, warnings, t_total, a.stats, 0)
+
         mean_hz = model_mean_pitch_hz(dstats)
         if mean_hz > 0:
             stats["model_mean_pitch_hz"] = round(mean_hz, 1)
@@ -1239,7 +1307,9 @@ def main(argv=None):
             audio = np.pad(audio, (0, n_out - audio.size))
         audio = audio[:n_out]
 
-        audio *= frames_to_samples(gate_curve(voiced_ext, fr, a.release_ms),
+        audio *= frames_to_samples(gate_curve(voiced_ext, fr, a.release_ms,
+                                              final_ms=(a.tail_ms if a.tail_ms > 0
+                                                        else None)),
                                    fr, sr, n_out)
 
         # Restore the drawn dynamic contour that instrument conditioning
@@ -1249,7 +1319,8 @@ def main(argv=None):
                                   np.full(n_tail, ctl["restore_db"][-1])])
             audio *= 10.0 ** (frames_to_samples(env, fr, sr, n_out) / 20.0)
             rv = ctl["restore_db"][ctl["voiced"]]
-            stats["dynamics_restore_db"] = "%.1f..%.1f" % (rv.min(), rv.max())
+            stats["dynamics_restore_db"] = ("%.1f..%.1f" % (rv.min(), rv.max())
+                                            if rv.size else "0.0..0.0")
 
         gain_db = 0.0
         mode = a.output_level
