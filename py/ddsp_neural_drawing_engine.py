@@ -1,6 +1,6 @@
 """
 ddsp_neural_drawing_engine.py - DDSP Neural Drawing Synthesizer engine
-Version: 0.1.1 (2026)
+Version: 0.2.0 (2026)
 
 Part of Praat AudioTools plugin.
 Author: Shai Cohen, Department of Music, Bar-Ilan University.
@@ -40,6 +40,50 @@ Two modes:
 
 Changelog
 ---------
+  0.2.0  Fixes from an external review; every item below was reproduced
+         numerically on the control path before it was changed.
+         * Model-aware conditioning (--conditioning instrument, default): the
+           drawn dB range [silence threshold .. loudness maximum] is mapped
+           affinely onto the checkpoint's own training loudness range (5th-95th
+           percentile from dataset_statistics.pkl; mean +/- 1.645 sd if only
+           moments are stored). The drawn curve still sets the OUTPUT level
+           ("Match drawn loudness"), so drawn dynamics, model conditioning and
+           output amplitude are now three separate things. Because the map
+           compresses the drawn range (violin: 55 dB -> 16 dB), a per-frame
+           output gain (drawn - conditioning, centred on its voiced median,
+           20 ms smoothed) restores the DRAWN dynamic contour after synthesis;
+           a single global gain could not (--restore_dynamics, default on). 'raw' = v0.1
+           behaviour. No statistics -> raw, with a warning.
+           dataset_statistics.pkl is read with a restricted unpickler (numpy
+           only; any other class becomes an inert stub), so it no longer needs
+           scikit-learn and cannot execute code.
+         * Single-gesture mode: loudness came from motion normalised to the
+           gesture's own 95th-percentile speed, so a 0.01 Hz drift was as loud
+           as an octave glissando (both -15 dB, static -40 dB). Now an absolute
+           saturating map m = 1 - exp(-v / motion_ref), v in semitones/s
+           (--motion_ref, default 6 st/s).
+         * Pitch smoothing no longer crosses pen-lift leaps: each stroke is
+           smoothed on its own, so a leap is a leap (a 220->880 Hz leap at
+           2.500 s used to start moving at 2.444 s). Glide in the quantised
+           modes is unchanged (that is an explicit portamento control).
+         * Edge taper is applied in linear amplitude instead of linearly in dB
+           from the -120 dB floor; default edge 15 -> 30 ms.
+         * Gate: release 0 used to DISABLE the gate; now 0 = close right after
+           each note (fade only) and a negative release disables it.
+         * Tail: --tail_ms (default 1000) renders extra silent-conditioning
+           frames after the canvas so the model's reverb tail is not cropped.
+           The output is longer than the drawn duration by that amount.
+         * Preview sketch: level now follows the drawn loudness relative to
+           the canvas maximum instead of always peaking at 0.7.
+         * A transform with wrong arguments is skipped with a warning instead
+           of aborting the render.
+         * No loudness drawn: the flat default is the middle of the drawable
+           range [silence threshold .. loudness max] (-42.5 dB with the form
+           defaults) instead of -25 dB, which in match mode always triggered
+           ~7 dB of level reduction.
+         * The match-mode headroom warning is now
+           match_level_reduced_by_XdB(global_gain,no_distortion): the safety
+           stage is one gain for the whole file, not a compressor.
   0.1.1  Preview sketch: an all-silent gesture (every loudness point below the
          silence threshold) played at full level, because the sketch envelope
          was normalised to the loudest voiced frame and with nothing voiced
@@ -55,9 +99,10 @@ Honest limitations
     far outside an instrument's training range still renders, but the timbre
     degrades; the stats report the model's mean training pitch when the
     checkpoint ships dataset statistics.
-  * The model's trainable reverb is cropped at the gesture's end (the output
-    length equals the drawn duration exactly), so end the loudness curve a
-    little before the end of the canvas if you want the tail.
+  * The output is the drawn duration plus --tail_ms (default 1 s) so the
+    model's reverb can ring out; --tail_ms 0 restores the exact canvas length.
+  * Instrument conditioning keeps dynamics inside the training range; it does
+    not move pitch. Pitch far from the model's register still degrades.
   * The synthesis rate is 16 kHz. Resampling to 44.1/48 kHz adds no content
     above ~8 kHz.
 """
@@ -70,7 +115,7 @@ import time
 import traceback
 import wave
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 GESTURE_MAGIC = "ddsp_drawing_gesture"
 GESTURE_FORMAT_VERSION = 1
 
@@ -470,26 +515,51 @@ def curve_to_frames(curve, times, to_domain=None):
 
 
 def _onsets_take_next_pitch(curve, times, st, voiced):
+    """Also returns the frame index of every pen-lift pitch jump, so pitch
+    smoothing can treat each stroke separately."""
     import numpy as np
     pt = np.asarray(curve.t, dtype="float64")
+    n = times.size
+    jumps = []
+    runs = _runs(voiced)
     for i in range(1, len(curve)):
         if not curve.brk[i]:
             continue
         ga = int(np.searchsorted(times, pt[i - 1], side="right"))
         gb = int(np.searchsorted(times, pt[i], side="left"))
-        if gb <= ga:
-            continue
-        nxt = hz_to_st(curve.v[i])
-        runs = _runs(voiced)
-        for k, (a, b) in enumerate(runs):
-            if ga <= a <= gb:
-                # Jump midway through the silence before this onset, so
-                # smoothing and glide settle there - not in the previous
-                # note's tail, nor in this note's attack.
-                prev_end = runs[k - 1][1] if k > 0 else 0
-                start = max(ga, prev_end)
-                st[(start + a) // 2:gb] = nxt
-                break
+        j = gb
+        if gb > ga:
+            nxt = hz_to_st(curve.v[i])
+            for k, (a, b) in enumerate(runs):
+                if ga <= a <= gb:
+                    # Jump midway through the silence before this onset, so
+                    # glide settles there - not in the previous note's tail,
+                    # nor in this note's attack.
+                    prev_end = runs[k - 1][1] if k > 0 else 0
+                    start = max(ga, prev_end)
+                    j = (start + a) // 2
+                    st[j:gb] = nxt
+                    break
+        if 0 < j < n:
+            jumps.append(int(j))
+    return sorted(set(jumps))
+
+
+def _smooth_segments(x, sigma, cuts):
+    """Gaussian smoothing inside each segment between cut indices only."""
+    out = x.copy()
+    edges = [0] + list(cuts) + [x.size]
+    for a, b in zip(edges[:-1], edges[1:]):
+        if b > a:
+            out[a:b] = _gauss_smooth(x[a:b], sigma)
+    return out
+
+
+def _amp_taper(ld, w, floor_db):
+    """Taper in linear amplitude: 20log10(w*A + (1-w)*A_floor)."""
+    import numpy as np
+    a = 10.0 ** ((ld - floor_db) / 20.0)
+    return floor_db + 20.0 * np.log10(1.0 + w * (a - 1.0))
 
 
 def _quantize(st, mode, root_pc, hysteresis=0.15):
@@ -552,7 +622,10 @@ def render_controls(gesture, settings, frame_rate, ld_range):
     warnings += tw
     for name, args in transforms:
         if name in GESTURE_TRANSFORMS:
-            GESTURE_TRANSFORMS[name](g, *args)
+            try:
+                GESTURE_TRANSFORMS[name](g, *args)
+            except (TypeError, ValueError):
+                warnings.append("bad_transform_args:%s" % name)
 
     if len(g.pitch) == 0:
         raise ValueError("no pitch curve drawn - draw at least two points in "
@@ -572,7 +645,11 @@ def render_controls(gesture, settings, frame_rate, ld_range):
     else:
         ld_raw, l_on = curve_to_frames(g.loudness, times)
         if ld_raw is None:
-            default_db = min(settings["loudness_max"] - 10.0, -20.0)
+            # Middle of the drawable range: in "match" mode the drawn dB is an
+            # absolute output target, and -25 dB (the old default) is already
+            # near full scale for a violin, so it was always level-reduced.
+            default_db = 0.5 * (settings["silence_threshold"]
+                                + settings["loudness_max"])
             warnings.append("no_loudness_drawn:flat_%.0fdB_under_pitch"
                             % default_db)
             ld_raw = np.full(n, default_db)
@@ -585,22 +662,26 @@ def render_controls(gesture, settings, frame_rate, ld_range):
     # A note whose onset falls inside a pitch gap (pen lifted between two
     # pitch strokes) starts on the NEXT stroke's pitch, not on the held end
     # of the previous one - otherwise it would begin on a stale note and leap.
-    _onsets_take_next_pitch(g.pitch, times, st_raw, voiced)
+    jumps = _onsets_take_next_pitch(g.pitch, times, st_raw, voiced)
 
     # ---- pitch: smoothing -> (gesture loudness) -> quantize -> glide --------
+    # Smoothed per stroke: a pen-lift leap stays a leap.
     sigma_p = settings["pitch_smoothing"] / 100.0 * 0.25 * fr
-    st = _gauss_smooth(st_raw, sigma_p)
+    st = _smooth_segments(st_raw, sigma_p, jumps)
 
     if gesture_mode:
         vel = np.abs(np.gradient(st)) * fr               # semitones per second
-        run_edges = np.zeros(n, dtype=bool)
+        excl = ~voiced.copy()
         for a, b in _runs(voiced):
-            run_edges[a] = True
-            run_edges[b - 1] = True
-        vel[~voiced | run_edges] = 0.0
+            excl[a] = True
+            excl[b - 1] = True
+        for j in jumps:                                   # leaps are not motion
+            excl[max(j - 1, 0):min(j + 2, n)] = True
+        vel[excl] = 0.0
         vel = _gauss_smooth(vel, 0.05 * fr)
-        ref = float(np.percentile(vel[voiced], 95)) if voiced.any() else 0.0
-        m = np.clip(vel / ref, 0.0, 1.0) if ref > 1e-6 else np.zeros(n)
+        # Absolute, saturating: the same motion gives the same loudness in
+        # every gesture (no per-gesture normalisation).
+        m = 1.0 - np.exp(-vel / max(settings.get("motion_ref", 6.0), 1e-3))
         ld_raw = settings["loudness_max"] - settings["motion_depth"] * (1.0 - m)
 
     mode = settings["pitch_mode"]
@@ -614,7 +695,12 @@ def render_controls(gesture, settings, frame_rate, ld_range):
     ctx = {"st": st, "times": times, "voiced": voiced, "frame_rate": fr}
     for name, args in transforms:
         if name in FRAME_TRANSFORMS:
-            FRAME_TRANSFORMS[name](ctx, *args)
+            st_before = ctx["st"]
+            try:
+                FRAME_TRANSFORMS[name](ctx, *args)
+            except (TypeError, ValueError):
+                ctx["st"] = st_before
+                warnings.append("bad_transform_args:%s" % name)
     st = ctx["st"]
 
     # ---- unvoiced pitch: hold the previous note, switch just before the next
@@ -649,12 +735,34 @@ def render_controls(gesture, settings, frame_rate, ld_range):
     ld = _gauss_smooth(ld, sigma_l)
     ld = np.clip(ld, floor_db, 0.0)
     w = _raised_cosine_taper(voiced, edge)
-    ld = floor_db + w * (ld - floor_db)
+    # Conditioning for the model: the drawn range mapped onto the
+    # checkpoint's training loudness range (instrument mode), else as drawn.
+    ld_map = settings.get("ld_map")
+    if ld_map:
+        ld_model = np.clip(ld_map[0] * ld + ld_map[1], floor_db, 0.0)
+    else:
+        ld_model = ld
+    # Output dynamics restore (instrument mode): per-frame dB that brings the
+    # rendered level back onto the DRAWN contour. Taken before the edge taper
+    # (both curves share it), held into gaps, lightly smoothed, and centred on
+    # its voiced median so the overall level stays with the output-level mode.
+    restore = ld - ld_model
+    if voiced.any():
+        restore = _fill_from_mask(restore, voiced)
+        restore = _gauss_smooth(restore, 0.02 * fr)
+        restore = restore - float(np.median(restore[voiced]))
+    else:
+        restore = np.zeros(n)
+    ld_model = _amp_taper(ld_model, w, floor_db)
+    ld = _amp_taper(ld, w, floor_db)
 
     vf = f0[voiced]
     return {
         "times": times, "f0_hz": f0.astype("float32"),
         "loudness_db": ld.astype("float32"), "voiced": voiced, "taper": w,
+        "loudness_model_db": ld_model.astype("float32"),
+        "restore_db": restore,
+        "level_ref_db": float(settings["loudness_max"]),
         "frame_rate": fr, "floor_db": floor_db, "n_frames": n,
         "duration": g.duration, "warnings": warnings,
         "n_notes": len(vruns),
@@ -670,10 +778,11 @@ def gate_curve(voiced, frame_rate, release_ms, fade_ms=40.0):
     """Frame-rate gain for the post-synthesis silence gate: 1 while voiced and
     for release_ms after each note (so the model's reverb tail survives), then
     a raised-cosine fade to true digital silence. Opens fade_ms BEFORE onsets
-    so the gate never shaves an attack. release_ms <= 0 disables it."""
+    so the gate never shaves an attack. release_ms = 0 closes right after
+    each note (fade only); release_ms < 0 disables the gate."""
     import numpy as np
     n = voiced.size
-    if release_ms <= 0:
+    if release_ms < 0:
         return np.ones(n)
     rel = int(round(release_ms / 1000.0 * frame_rate))
     fade = max(int(round(fade_ms / 1000.0 * frame_rate)), 1)
@@ -732,12 +841,12 @@ def render_sketch(ctl, path, sr=SKETCH_RATE):
     n_s = int(round(ctl["duration"] * sr))
     f0 = frames_to_samples(ctl["f0_hz"].astype("float64"), fr, sr, n_s)
     ld = ctl["loudness_db"].astype("float64")
-    ref = ctl["loudness_max"]
-    amp_f = 10.0 ** ((ld - ref) / 20.0)
+    # Level relative to the canvas maximum (not to the loudest drawn point),
+    # so a quiet gesture previews quietly.
+    ref = ctl["level_ref_db"]
+    amp_f = np.minimum(10.0 ** ((ld - ref) / 20.0), 1.0)
     amp = frames_to_samples(amp_f, fr, sr, n_s)
-    # amp_f is relative to the loudest VOICED frame; when nothing is voiced
-    # that reference is the floor itself and silence would come out at full
-    # level. The voicing taper makes gaps - and an all-silent gesture - exact 0.
+    # The voicing taper makes gaps - and an all-silent gesture - exact 0.
     amp *= frames_to_samples(ctl["taper"].astype("float64"), fr, sr, n_s)
     if not ctl["voiced"].any():
         _write_wav16(path, np.zeros(n_s), sr)
@@ -749,10 +858,10 @@ def render_sketch(ctl, path, sr=SKETCH_RATE):
     for k in range(1, int(min(40, nyq // fmin)) + 1):
         lim = np.clip((nyq - k * f0) / (0.05 * nyq), 0.0, 1.0)
         out += lim * np.sin(k * phase) / (k ** 1.3)
-    out *= amp
     peak = float(np.max(np.abs(out))) if out.size else 0.0
     if peak > 1e-9:
-        out *= 0.7 / peak
+        out *= 0.7 / peak                    # tone at canvas maximum -> 0.7
+    out *= amp
     _apply_end_fades(out, sr)
     _write_wav16(path, out, sr)
 
@@ -776,6 +885,9 @@ STATS_KEYS = [
     "synthesis_rate", "output_sample_rate", "loudness_floor_db",
     "n_notes", "voiced_fraction", "f0_min_hz", "f0_max_hz", "f0_median_hz",
     "loudness_max_db", "model_mean_pitch_hz", "transforms",
+    "conditioning", "model_loudness_lo_db", "model_loudness_hi_db",
+    "conditioning_gain", "conditioning_offset_db", "model_stats_keys",
+    "tail_s", "dynamics_restore_db",
     "output_level_mode", "level_gain_db", "peak_limited_db",
     "output_rms", "output_peak", "gate_release_ms",
     "model_source", "model_cache_path",
@@ -846,20 +958,87 @@ def model_geometry(model_dir, rev):
     return geo
 
 
-def model_mean_pitch_hz(model_dir):
-    """Mean MIDI pitch of the training data, if the checkpoint ships
-    dataset_statistics.pkl and it can be unpickled here. 0 if unavailable."""
+class _Stub(object):
+    """Stands in for any non-numpy class in dataset_statistics.pkl (e.g. the
+    scikit-learn QuantileTransformer): keeps its attributes, runs no code."""
+    def __init__(self, *a, **k):
+        pass
+
+    def __setstate__(self, state):
+        if isinstance(state, tuple) and len(state) == 2:
+            state = state[0] or state[1]
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+
+
+def read_dataset_stats(model_dir):
+    """dict from dataset_statistics.pkl, or {} if absent/unreadable. Only
+    numpy and plain builtins are reconstructed; everything else is a _Stub."""
+    import pickle
     p = os.path.join(model_dir, "dataset_statistics.pkl")
     if not os.path.isfile(p):
-        return 0.0
+        return {}
+
+    class _Safe(pickle.Unpickler):
+        def find_class(self, module, name):
+            if module == "numpy" or module.startswith("numpy."):
+                return super(_Safe, self).find_class(module, name)
+            if module == "copyreg" and name == "_reconstructor":
+                return super(_Safe, self).find_class(module, name)
+            if module in ("builtins", "__builtin__") and name in (
+                    "object", "dict", "list", "tuple", "set", "frozenset",
+                    "float", "int", "str", "bytes", "complex", "slice"):
+                return super(_Safe, self).find_class(module, name)
+            return _Stub
+
     try:
-        import pickle
         with open(p, "rb") as f:
-            st = pickle.load(f)
-        mp = float(st["mean_pitch"])
+            st = _Safe(f, encoding="latin1").load()
+        return st if isinstance(st, dict) else {}
+    except Exception as e:
+        log("WARNING: could not read dataset_statistics.pkl (%s)" % e)
+        return {}
+
+
+def model_mean_pitch_hz(stats):
+    try:
+        mp = float(stats["mean_pitch"])
         return st_to_hz(mp) if mp < 200 else mp
     except Exception:
         return 0.0
+
+
+def model_loudness_range(stats, lo_p=0.05, hi_p=0.95):
+    """(lo_db, hi_db, source) of the training loudness, or None."""
+    import numpy as np
+    qt = stats.get("quantile_transform")
+    try:
+        q = np.asarray(getattr(qt, "quantiles_")).reshape(-1)
+        r = np.asarray(getattr(qt, "references_")).reshape(-1)
+        if q.size == r.size and q.size >= 2 and np.all(np.isfinite(q)):
+            lo, hi = float(np.interp(lo_p, r, q)), float(np.interp(hi_p, r, q))
+            if hi - lo > 3.0:
+                return lo, hi, "quantiles"
+    except Exception:
+        pass
+    try:
+        m, s = float(stats["mean_loudness"]), float(stats["std_loudness"])
+        if math.isfinite(m) and math.isfinite(s) and s > 0.5:
+            return m - 1.645 * s, m + 1.645 * s, "mean_std"
+    except Exception:
+        pass
+    return None
+
+
+def conditioning_map(settings, rng):
+    """Affine map drawn dB -> model dB: [silence threshold, loudness max] of
+    the canvas onto the model's [lo, hi] training loudness."""
+    hi_d = float(settings["loudness_max"])
+    lo_d = float(settings["silence_threshold"])
+    if hi_d - lo_d < 6.0:
+        lo_d = hi_d - 40.0
+    a = (rng[1] - rng[0]) / (hi_d - lo_d)
+    return a, rng[0] - a * lo_d
 
 
 def match_drawn_loudness(audio, ctl, sr):
@@ -897,8 +1076,13 @@ def parse_args(argv=None):
     p.add_argument("--loudness_max", type=float, default=-15.0)
     p.add_argument("--motion_depth", type=float, default=25.0)
     p.add_argument("--glide_ms", type=float, default=30.0)
-    p.add_argument("--edge_ms", type=float, default=15.0)
+    p.add_argument("--edge_ms", type=float, default=30.0)
     p.add_argument("--release_ms", type=float, default=1200.0)
+    p.add_argument("--tail_ms", type=float, default=1000.0)
+    p.add_argument("--motion_ref", type=float, default=6.0)
+    p.add_argument("--conditioning", choices=["instrument", "raw"],
+                   default="instrument")
+    p.add_argument("--restore_dynamics", choices=["on", "off"], default="on")
     p.add_argument("--transforms", default="none")
     p.add_argument("--output_level", choices=["match", "peak", "raw"],
                    default="match")
@@ -922,6 +1106,8 @@ def settings_from_args(a):
         "silence_threshold": a.silence_threshold,
         "loudness_max": a.loudness_max,
         "motion_depth": max(a.motion_depth, 0.0),
+        "motion_ref": max(a.motion_ref, 0.1),
+        "ld_map": None,
         "glide_ms": max(a.glide_ms, 0.0),
         "edge_ms": max(a.edge_ms, 1.0),
         "transforms": a.transforms,
@@ -937,7 +1123,7 @@ def main(argv=None):
     stats = {"status": "FAILURE", "version": VERSION, "mode": a.mode,
              "model": a.model, "draw_mode": a.draw_mode,
              "pitch_mode": a.pitch_mode, "transforms": a.transforms,
-             "gate_release_ms": a.release_ms}
+             "gate_release_ms": a.release_ms, "conditioning": "raw"}
     warnings = []
     try:
         try:
@@ -993,6 +1179,23 @@ def main(argv=None):
         sr, hop, fr = geo["sample_rate"], geo["hop"], geo["frame_rate"]
         stats.update(frame_rate=round(fr, 4), hop_size=hop, synthesis_rate=sr)
 
+        dstats = read_dataset_stats(model_dir)
+        stats["model_stats_keys"] = " ".join(sorted(str(k) for k in dstats))
+        if a.conditioning == "instrument":
+            rng = model_loudness_range(dstats)
+            if rng is None:
+                warnings.append("no_model_loudness_stats:raw_conditioning_used")
+            else:
+                settings["ld_map"] = conditioning_map(settings, rng)
+                stats.update(conditioning="instrument:" + rng[2],
+                             model_loudness_lo_db=round(rng[0], 2),
+                             model_loudness_hi_db=round(rng[1], 2),
+                             conditioning_gain=round(settings["ld_map"][0], 4),
+                             conditioning_offset_db=round(settings["ld_map"][1], 2))
+                log("Conditioning: drawn %.1f..%.1f dB -> model %.1f..%.1f dB (%s)"
+                    % (settings["silence_threshold"], settings["loudness_max"],
+                       rng[0], rng[1], rng[2]))
+
         t = time.perf_counter()
         ctl = render_controls(gesture, settings, fr, ld_range)
         warnings += ctl["warnings"]
@@ -1001,33 +1204,52 @@ def main(argv=None):
             write_controls_table(ctl, a.controls_out)
         stats["timing_controls_s"] = round(time.perf_counter() - t, 3)
 
-        mean_hz = model_mean_pitch_hz(model_dir)
+        mean_hz = model_mean_pitch_hz(dstats)
         if mean_hz > 0:
             stats["model_mean_pitch_hz"] = round(mean_hz, 1)
             if ctl["f0_median"] > 0 and abs(12 * math.log(ctl["f0_median"] / mean_hz, 2)) > 12:
                 warnings.append("drawn_register_over_an_octave_from_model_mean")
 
-        n = ctl["n_frames"]
+        # Tail: extra frames after the canvas, pitch held, conditioning at the
+        # floor, so the model's reverb can ring out instead of being cropped.
+        n_draw = ctl["n_frames"]
+        n_tail = max(int(round(max(a.tail_ms, 0.0) / 1000.0 * fr)), 0)
+        n = n_draw + n_tail
+        f0_feed = np.concatenate([ctl["f0_hz"],
+                                  np.full(n_tail, ctl["f0_hz"][-1], "float32")])
+        ld_feed = np.concatenate([ctl["loudness_model_db"],
+                                  np.full(n_tail, ctl["floor_db"], "float32")])
+        voiced_ext = np.concatenate([ctl["voiced"], np.zeros(n_tail, bool)])
         feats = {
-            "f0_hz": ctl["f0_hz"],
-            "loudness_db": ctl["loudness_db"],
+            "f0_hz": f0_feed.astype("float32"),
+            "loudness_db": ld_feed.astype("float32"),
             "f0_confidence": np.ones(n, dtype="float32"),
             "audio": np.zeros((1, n * hop), dtype="float32"),
         }
         stats["time_steps"] = n
+        stats["tail_s"] = round(n_tail / fr, 4)
         t = time.perf_counter()
         log("Running pretrained DDSP model '%s' on %d control frames..."
             % (a.model, n))
         audio = rev.run_model(model_dir, feats).astype("float64")
         stats["timing_inference_s"] = round(time.perf_counter() - t, 3)
 
-        n_out = int(round(gesture.duration * sr))
+        n_out = int(round(gesture.duration * sr)) + n_tail * hop
         if audio.size < n_out:
             audio = np.pad(audio, (0, n_out - audio.size))
         audio = audio[:n_out]
 
-        audio *= frames_to_samples(gate_curve(ctl["voiced"], fr, a.release_ms),
+        audio *= frames_to_samples(gate_curve(voiced_ext, fr, a.release_ms),
                                    fr, sr, n_out)
+
+        # Restore the drawn dynamic contour that instrument conditioning
+        # compressed (one global gain cannot). Zero in raw conditioning.
+        if settings["ld_map"] and a.restore_dynamics == "on":
+            env = np.concatenate([ctl["restore_db"],
+                                  np.full(n_tail, ctl["restore_db"][-1])])
+            audio *= 10.0 ** (frames_to_samples(env, fr, sr, n_out) / 20.0)
+            rv = ctl["restore_db"][ctl["voiced"]]
+            stats["dynamics_restore_db"] = "%.1f..%.1f" % (rv.min(), rv.max())
 
         gain_db = 0.0
         mode = a.output_level
@@ -1059,7 +1281,8 @@ def main(argv=None):
             audio *= 0.99 / peak
             gain_db -= limited
             if mode == "match" and limited > 1.0:
-                warnings.append("match_peak_limited_by_%.1fdB" % limited)
+                warnings.append("match_level_reduced_by_%.1fdB"
+                                "(global_gain,no_distortion)" % limited)
         _apply_end_fades(audio, out_rate)
 
         import soundfile as sf

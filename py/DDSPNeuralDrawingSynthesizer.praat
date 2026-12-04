@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 0.1 (2026)
+# Version: 0.2 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -48,9 +48,26 @@
 #   - The models were trained on real solo recordings; curves drawn far
 #     outside an instrument's range still render, with degraded timbre.
 #   - The model synthesizes at 16 kHz; higher output rates add nothing
-#     above ~8 kHz. The output is exactly as long as the canvas, so the
-#     model's reverb tail is cut at the end - finish the loudness curve a
-#     little before the right edge.
+#     above ~8 kHz. The output is the canvas plus Tail_ms (default 1 s) so
+#     the model's reverb can ring out; Tail_ms 0 = exact canvas length.
+#
+# Changelog v0.2 (engine 0.2.0):
+#   - Model conditioning (advanced, default "Instrument range"): the drawn
+#     loudness range [silence threshold .. loudness maximum] is mapped onto
+#     the model's own training loudness range (from the checkpoint's
+#     dataset statistics). The drawn curve still sets the output level via
+#     "Match drawn loudness", and a per-frame output gain restores the drawn
+#     dynamic contour that the mapping compresses. "Raw" = v0.1 behaviour.
+#   - Single-gesture mode: loudness follows ABSOLUTE pitch speed
+#     (Motion_reference_st_per_s); a tiny drift no longer plays as loud as
+#     an octave glissando.
+#   - Pitch smoothing stays inside each stroke: pen-lift leaps are leaps.
+#   - Edge taper in linear amplitude; default 15 -> 30 ms.
+#   - Tail_release_ms 0 now closes the gate right after each note (it used
+#     to disable the gate); a negative value disables it.
+#   - Preview sketch level follows the drawn loudness.
+#   - Click snap zone capped at 20 ms, so long canvases keep fine detail.
+#   - Wrong transform arguments are skipped with a warning.
 #
 # Changelog v0.1:
 #   - Initial release.
@@ -112,22 +129,33 @@ endif
 # auto-continues, the fields would otherwise never be assigned.
 scale_root$ = "C"
 glide_ms = 30
-edge_taper_ms = 15
+edge_taper_ms = 30
 tail_release_ms = 1200
+tail_ms = 1000
 motion_depth_dB = 25
+motion_reference_st_per_s = 6
+model_conditioning = 1
 transforms$ = ""
 output_sample_rate = 44100
 pitch_guides = 1
 output_name$ = "DDSP_Drawing"
 keep_temp_files = 0
+condKey$ [1] = "instrument"
+condKey$ [2] = "raw"
 if advanced_settings
     beginPause: "DDSP Drawing - advanced settings"
         comment: "Scale root for Major / Minor / Pentatonic (C, F#, Bb ...)"
         word: "Scale_root", scale_root$
         positive: "Glide_ms", string$(glide_ms)
+        choice: "Model_conditioning", model_conditioning
+            option: "Instrument range (model statistics)"
+            option: "Raw (drawn dB fed directly)"
         positive: "Edge_taper_ms", string$(edge_taper_ms)
+        comment: "Tail release: 0 = gate closes after each note, negative = gate off"
         real: "Tail_release_ms", string$(tail_release_ms)
+        real: "Tail_ms", string$(tail_ms)
         positive: "Motion_depth_dB", string$(motion_depth_dB)
+        positive: "Motion_reference_st_per_s", string$(motion_reference_st_per_s)
         comment: "Transforms, ; separated: transpose 12; invert; retrograde;"
         comment: "contour 0.5; vibrato 5.5 30; perturb 20 1   (blank = none)"
         sentence: "Transforms", transforms$
@@ -139,6 +167,9 @@ if advanced_settings
         word: "Output_name", output_name$
         boolean: "Keep_temp_files", keep_temp_files
     endPause: "Continue", 1
+    if tail_ms < 0
+        tail_ms = 0
+    endif
 endif
 
 # Praat 7 refuses file writes, deletes and subprocesses without full trust.
@@ -314,7 +345,7 @@ if fileReadable (tmpProbe$)
     deleteFile: tmpProbe$
 endif
 
-writeInfoLine: "=== DDSP Neural Drawing Synthesizer v0.1 ==="
+writeInfoLine: "=== DDSP Neural Drawing Synthesizer v0.2 ==="
 if canSynth
     appendInfoLine: "Python:  ", python$
 elsif canPreview
@@ -499,7 +530,7 @@ endproc
 # ============================================================
 procedure addPoint: .p, .t, .v
     @pushUndo
-    .snap = dur * 0.004
+    .snap = min (dur * 0.004, 0.02)
     if penLifted or strokePanel <> .p
         @deleteWhere: .p, .t - .snap, .t + .snap, -1
         .brk = penLifted
@@ -811,6 +842,7 @@ procedure runPreview
             ... "--motion_depth", string$ (motion_depth_dB),
             ... "--glide_ms", string$ (glide_ms), "--edge_ms", string$ (edge_taper_ms),
             ... "--release_ms", string$ (tail_release_ms),
+            ... "--motion_ref", string$ (motion_reference_st_per_s),
             ... "--transforms", engTransforms$,
             ... "--controls_out", tmpControls$, "--preview_wav", tmpPreview$,
             ... "--stats", tmpStats$, "--log", tmpLog$
@@ -870,6 +902,9 @@ procedure runSynth
             ... "--motion_depth", string$ (motion_depth_dB),
             ... "--glide_ms", string$ (glide_ms), "--edge_ms", string$ (edge_taper_ms),
             ... "--release_ms", string$ (tail_release_ms),
+            ... "--tail_ms", string$ (tail_ms),
+            ... "--motion_ref", string$ (motion_reference_st_per_s),
+            ... "--conditioning", condKey$ [model_conditioning],
             ... "--transforms", engTransforms$,
             ... "--output_level", levelKey$ [output_level],
             ... "--output_rate", string$ (output_sample_rate),
@@ -947,7 +982,8 @@ procedure reportSynth: .name$
         ... ") | smoothing ", fixed$ (pitch_smoothing_percent, 0), "/", fixed$ (loudness_smoothing_percent, 0),
         ... " | threshold ", fixed$ (silence_threshold_dB, 1), " dB | transforms: ", engTransforms$
     .keys$ = "duration_s output_sample_rate synthesis_rate frame_rate time_steps n_notes "
-        ... + "voiced_fraction f0_median_hz model_mean_pitch_hz output_level_mode level_gain_db "
+        ... + "voiced_fraction f0_median_hz model_mean_pitch_hz conditioning model_loudness_lo_db "
+        ... + "model_loudness_hi_db dynamics_restore_db tail_s output_level_mode level_gain_db peak_limited_db "
         ... + "output_peak model_source timing_inference_s timing_total_s warnings "
     .rest$ = .keys$
     while index (.rest$, " ") > 0
