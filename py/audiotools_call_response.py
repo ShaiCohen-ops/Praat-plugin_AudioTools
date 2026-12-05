@@ -4,7 +4,8 @@
 # Script:      audiotools_call_response.py
 # Author:      Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
-# Version:     0.4.14 (2026) - Automatic microphone and gate calibration (from v0.4.13)
+# Version:     0.4.18 (2026) - Staggered polyphonic Direct Echo
+# Explicit passthrough disables musical processing and corpus storage.
 # License:     MIT License
 # Repository:  https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -30,6 +31,23 @@
 #
 #   Both paths share the same feature extraction, scoring, eligibility
 #   gates, parameter mapping and phrase detector.
+#
+# Changelog v0.4.18 - Staggered polyphonic Direct Echo:
+#   Each captured phrase schedules up to 3 original copies (configurable),
+#   with distinct onset times. Spacing is shortened for short phrases so
+#   the copies overlap. Extra copies use free slots only; the primary
+#   answer retains FIFO allocation. No memory, processing or voice stealing.
+#   The status distinguishes sounding from scheduled voices.
+#
+# Changelog v0.4.17 - Direct Echo playback dialog (from v0.4.16):
+#   Praat opens the Direct Echo voice settings automatically in interactive
+#   runs; headless runs retain the existing opt-in. Engine behaviour unchanged.
+#
+# Changelog v0.4.16 - Polyphonic Direct Echo (from v0.4.15):
+#   Four overlapping original phrases by default, or user-selected polyphony
+#   and voice limit. At capacity foreground answers wait, never steal another
+#   foreground voice. Existing bounded queues, peak protection and feedback
+#   gate remain active. No memory, layers, background or artistic processing.
 #
 # Changelog v0.4.14 - Automatic microphone and gate calibration (from v0.4.13):
 #   NEW --auto-calib 1 (Praat: Advanced settings > Auto_calibrate_gate; off
@@ -527,7 +545,7 @@ import time
 import zlib
 
 T_PROCESS_START = time.perf_counter()
-VERSION = "0.4.14"
+VERSION = "0.4.18"
 
 TRANSFORM_IDS = ["paulstretch", "markov", "mds", "spiral", "speeddev", "groove"]
 TRANSFORM_NAMES = {
@@ -1285,7 +1303,11 @@ def decide(F, forced=None):
     ranking = [k for k in TRANSFORM_IDS if E[k][0] and S[k] >= CONFIDENCE_THRESHOLD[k]]
     ranking.sort(key=lambda k: (-round(S[k], 6), TIE_PRIORITY.index(k)))
     info = {"scores": S, "components": C, "elig": E, "notes": notes, "ranking": ranking}
-    if forced and forced in TRANSFORM_IDS:
+    if forced == "passthrough":
+        info["mode"] = "manual"
+        info["selected"] = "passthrough"
+        ranking.clear()
+    elif forced and forced in TRANSFORM_IDS:
         info["mode"] = "manual"
         info["selected"] = forced
         if not E[forced][0]:
@@ -1913,12 +1935,14 @@ def build_report(F, info, P, header=""):
     for n in info["notes"]:
         L.append("  safeguard: " + n)
     below = [k for k in TRANSFORM_IDS if info["elig"][k][0] and k not in info["ranking"]]
-    for k in below:
-        L.append("  rejected %s: score below confidence threshold" % k)
+    if not (info["mode"] == "manual" and info["selected"] == "passthrough"):
+        for k in below:
+            L.append("  rejected %s: score below confidence threshold" % k)
     L.append("-- Decision --")
     L.append("  mode %s -> %s" % (info["mode"], info["selected"]))
     if info["selected"] == "passthrough":
-        L.append("  no candidate reached its threshold: the phrase is returned untransformed")
+        L.append("  Direct Echo: explicit untransformed playback" if info["mode"] == "manual"
+                 else "  no candidate reached its threshold: the phrase is returned untransformed")
     if "ambiguous" in info:
         L.append("  AMBIGUOUS: " + info["ambiguous"])
     if "warning" in info:
@@ -3046,6 +3070,106 @@ def _t_pb_overlap(sr):
         " ".join("%.1f" % v for v in at.values()), mx.max_active)
 
 
+
+def _t_direct_echo_polyphony(sr):
+    """Actual engine configuration, direct voice preparation and mixer, no devices."""
+    import numpy as np
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        base = ["serve", "--session", folder, "--script", "unused", "--plugin-root", folder,
+                "--force", "passthrough", "--sr", str(sr), "--use-c", "1",
+                "--layered", "1", "--follow-input", "1"]
+        a = build_parser().parse_args(base)
+        _configure_direct_echo(a)
+        e = Engine(a, None)
+        assert e.pcfg["polyphony"] and e.pcfg["max_voices"] == 4
+        assert not any(e.mcfg[k] for k in ("enabled", "use_A", "use_B", "use_C", "layered"))
+        assert not e.pcfg["background"] and not e.pcfg["level_match"] and e.follower is None
+        n = int(sr * 0.1)
+        signals = [np.full((n * 5, 1), 0.04, np.float32),
+                   np.tile(np.array([[0.05, -0.02]], np.float32), (n * 5, 1)),
+                   np.full((n * 5, 1), 0.03, np.float32),
+                   np.tile(np.array([[-0.01, 0.06]], np.float32), (n * 5, 1))]
+        expected = np.zeros((n * 8, 2), np.float32)
+        output = []
+        voices = []
+        for i, x in enumerate(signals):
+            v, trunc = e._make_voice(x, sr, "fg", "echo")
+            stereo = np.repeat(x, 2, axis=1) if x.shape[1] == 1 else x
+            assert not trunc and np.array_equal(v.buf, stereo)
+            assert e._allocate(v, may_wait=False)
+            voices.append(v)
+            expected[i*n:i*n+len(x)] += stereo
+            output.append(e.mixer.render(n).copy())
+        extra, _ = e._make_voice(signals[0], sr, "fg", "fifth")
+        assert not e._allocate(extra, may_wait=False)
+        assert not any(v.kill for v in voices)
+        for _ in range(4):
+            output.append(e.mixer.render(n).copy())
+        assert all(v.done and v.pos == v.n for v in voices)
+        assert np.array_equal(np.concatenate(output), expected)
+        assert e.mixer.max_active == 4 and e.mixer.max_reduction_db == 0
+        assert e._allocate(extra, may_wait=False)
+        for poly, count in ((0, 4), (1, 2)):
+            a = build_parser().parse_args(base + ["--polyphony", str(poly), "--max-voices", str(count)])
+            _configure_direct_echo(a)
+            e = Engine(a, None)
+            assert e.pcfg["polyphony"] == bool(poly) and e.pcfg["max_voices"] == count
+            for i in range(count if poly else 1):
+                v, _ = e._make_voice(signals[0], sr, "fg", "echo")
+                assert e._allocate(v, may_wait=False)
+            v, _ = e._make_voice(signals[0], sr, "fg", "echo")
+            assert not e._allocate(v, may_wait=False)
+    return True, "four overlapping original voices, exact sample sum, no stealing; user limits and serial mode honoured"
+
+
+def _t_direct_echo_staggered(sr):
+    import numpy as np
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        for poly, limit, count in ((1, 4, 3), (0, 4, 1), (1, 2, 2)):
+            a = build_parser().parse_args(["serve", "--session", folder,
+                "--script", "unused", "--plugin-root", folder, "--force", "passthrough",
+                "--sr", str(sr), "--polyphony", str(poly), "--max-voices", str(limit)])
+            _configure_direct_echo(a)
+            e = Engine(a, None)
+            n = int(sr * 0.5)
+            x = (0.07 * np.sin(2 * np.pi * 317 * np.arange(n) / sr)).astype(np.float32)[:, None]
+            j = Job(1, x, sr, {"end": time.time()})
+            j.selected = j.used = "passthrough"
+            j.answer = x
+            e.play_q.put(j)
+            worker = threading.Thread(target=e._play_loop, daemon=True)
+            worker.start()
+            try:
+                until = time.monotonic() + 3
+                while not e.c["done"] and not e.stop_ev.is_set() and time.monotonic() < until:
+                    time.sleep(0.005)
+                assert e.c["done"] == 1 and not e.fatal, e.fatal
+                voices = e.mixer.active()
+                assert len(voices) == count
+                waits = [v.wait for v in voices]
+                assert waits[0] == 0 and waits[-1] < n
+                assert len(set(waits)) == count
+                assert all(v.buf is voices[0].buf for v in voices)
+                st = dict(e.status_pairs())
+                assert st["voices_fg"] == 1 and st["voices_scheduled"] == count - 1
+                expected = np.zeros((n + waits[-1], 2), np.float32)
+                for w in waits:
+                    expected[w:w+n] += x
+                got = []
+                for pos in range(0, len(expected), 256):
+                    got.append(e.mixer.render(min(256, len(expected) - pos)).copy())
+                assert np.array_equal(np.concatenate(got), expected)
+                assert e.mixer.max_active == count
+                assert not e.mixer.active()
+            finally:
+                e.stop_ev.set()
+                e.play_q.close()
+                worker.join(1)
+    return True, "real play worker: staggered original copies, sample-exact sum, 3 simultaneous voices; serial and voice cap honoured"
+
+
 def _t_pb_steal(sr):
     import numpy as np
     import types
@@ -3147,6 +3271,8 @@ V040_TESTS = [("stereo placement / mono compatibility", _t_pb_stereo),
               ("stereo source preserved", _t_pb_stereo_keep),
               ("envelope continuity", _t_pb_envelope),
               ("polyphonic overlap", _t_pb_overlap), ("voice stealing", _t_pb_steal),
+              ("Direct Echo polyphony (v0.4.16)", _t_direct_echo_polyphony),
+              ("Direct Echo staggered playback worker (v0.4.18)", _t_direct_echo_staggered),
               ("clipping prevention", _t_pb_clip), ("safe shutdown fade", _t_pb_shutdown),
               ("background texture + receding", _t_pb_background),
               ("stereo leakage fit", _t_pb_leak_stereo)]
@@ -5792,6 +5918,11 @@ class Mixer:
     def add(self, v):
         with self.add_lock:
             self.voices = [x for x in self.voices if not x.done] + [v]
+
+    def add_many(self, voices):
+        """Publish a group atomically to the output callback."""
+        with self.add_lock:
+            self.voices = [x for x in self.voices if not x.done] + list(voices)
 
     def sweep(self):
         with self.add_lock:
@@ -8996,7 +9127,8 @@ class Engine:
                     job.msg = "recalled %s" % job.recall_item.id
                 elif job.selected == "passthrough":
                     job.answer, job.answer_sr, job.used = job.audio, job.sr, "passthrough"
-                    job.msg = "no transformation reached its confidence threshold"
+                    job.msg = ("Direct Echo: explicit original phrase playback" if self.a.force == "passthrough"
+                               else "no transformation reached its confidence threshold")
                     self.c["passthrough"] += 1
                     self.log("job %s: %s - answering with the phrase itself" % (job.tag, job.msg), True)
                 else:
@@ -9075,6 +9207,16 @@ class Engine:
             self.c["voices_trimmed"] += 1
         if len(a) < int(0.02 * self.sr):
             return None, trunc
+        if getattr(self.a, "force", "auto") == "passthrough":
+            # No artistic envelope, gain, or panning; preserve stereo / duplicate mono.
+            st = np.repeat(a, 2, axis=1) if a.shape[1] == 1 else a[:, :2].copy()
+            pk = float(np.max(np.abs(st)))
+            if pk > VOICE_PEAK_CEILING:
+                st *= VOICE_PEAK_CEILING / pk
+                self.c["voices_peak_trimmed"] += 1
+            v = Voice(st, role, name, 0.0, wait=int(wait_s * self.sr))
+            v.shape = shape
+            return v, trunc
         b, fi, fo = shape_envelope(a, self.sr, pc["fade_in"], pc["fade_out"],
                                    pc["transients"], truncated=trunc)
         gain_db = gain_db + self._level_offset(corpus)
@@ -9139,6 +9281,42 @@ class Engine:
         self.mixer.add(v)
         return True
 
+    def _allocate_echo_group(self, v):
+        """One primary plus staggered copies, sharing its immutable PCM.
+
+        Wait for one free slot, not for a whole group. Existing voices are
+        never cut, and additional copies are admitted only within the limit.
+        Publish the group together so their onset offsets are sample exact.
+        """
+        pc = self.pcfg
+        limit = pc["max_voices"] if pc["polyphony"] else 1
+        while not self.stop_ev.is_set():
+            free = limit - len(self.mixer.active())
+            if free > 0:
+                break
+            time.sleep(0.05)
+        if self.stop_ev.is_set():
+            return False
+        requested = min(limit, max(1, self.a.echoes_per_phrase)) if pc["polyphony"] else 1
+        count = min(requested, free)
+        group = [v]
+        # All copies overlap the first copy, even for short phrases.
+        step = 0
+        if count > 1:
+            step = max(1, min(round(self.a.echo_spacing * self.sr),
+                              int(0.8 * v.n / (count - 1))))
+            for i in range(1, count):
+                copy = Voice(v.buf, v.role, v.name, v.center, wait=i * step)
+                copy.shape = v.shape
+                copy.item_id = v.item_id
+                group.append(copy)
+        self.mixer.add_many(group)
+        self.c["echo_voices"] += count
+        self.c["echo_extra_skipped"] += requested - count
+        self.log("Direct Echo: %d/%d copies, spacing %.3f s" %
+                 (count, requested, step / float(self.sr)), True)
+        return True
+
     def _play_loop(self):
         try:
             while not self.stop_ev.is_set():
@@ -9168,13 +9346,14 @@ class Engine:
                 if v is not None:
                     v.item_id = job.source_id or job.phrase_id or None
                 # keep the latest answers as material for the background layer
-                if job.answer is not None:
+                if job.answer is not None and self.a.force != "passthrough":
                     m = job.answer.mean(axis=1) if job.answer.ndim == 2 else job.answer
                     self.recent_answers.append((m[:int(15 * job.answer_sr)].astype(self.np.float32),
                                                 job.answer_sr, "answer %s" % job.tag))
                 played = False
                 if self.a.play and v is not None:
-                    played = self._allocate(v, may_wait=True)
+                    played = (self._allocate_echo_group(v) if self.a.force == "passthrough"
+                              else self._allocate(v, may_wait=True))
                 job.t["play_start"] = time.time()
                 if played:
                     self.log("job %s: voice %d '%s' at %+.2f, %s" %
@@ -9376,6 +9555,9 @@ class Engine:
         lk = "none" if self.leak_db is None else fnum(self.leak_db, 1)
         mc = self.memory.counts()
         act = self.mixer.active()
+        scheduled = sum(v.wait > 0 for v in act) if self.a.force == "passthrough" else 0
+        if self.a.force == "passthrough":
+            act = [v for v in act if v.wait == 0]
         nfg = [v for v in act if v.role == "fg"]
         nsec = sum(1 for v in act if v.role == "sec")
         nbg = sum(1 for v in act if v.role == "bg")
@@ -9387,6 +9569,7 @@ class Engine:
             ("phrase", 1 if self.det.state == "PHRASE" else 0),
             ("processing", self.processing), ("playing", playing),
             ("voices", len(act)), ("voices_fg", len(nfg)), ("voices_sec", nsec),
+            ("voices_scheduled", scheduled),
             ("voices_bg", nbg), ("max_voices", self.pcfg["max_voices"]),
             ("background", self.bg_state if self.pcfg["background"] else "off"),
             ("bg_gain", fnum(max([v.gain for v in act if v.role == "bg"] or [0.0]), 3)),
@@ -9508,10 +9691,13 @@ class Engine:
         sd = self.sd
         a = self.a
         self.write_status()
-        if not self.renderer.find():
-            return self.finish("error", self.renderer.error)
-        self.log("Praat renderer: %s (version %d, flags %s)" %
-                 (self.renderer.exe, self.renderer.version, " ".join(self.renderer.flags)), True)
+        if a.force != "passthrough":
+            if not self.renderer.find():
+                return self.finish("error", self.renderer.error)
+            self.log("Praat renderer: %s (version %d, flags %s)" %
+                     (self.renderer.exe, self.renderer.version, " ".join(self.renderer.flags)), True)
+        else:
+            self.log("Direct Echo: headless Praat renderer bypassed", True)
         if self.mcfg["enabled"] and self.mcfg["use_C"] and a.corpus_c not in ("", "none"):
             def progress(msg):
                 self.message = msg
@@ -9733,6 +9919,9 @@ class Engine:
                              fo.offset, fo.counted, fo.excluded),
                          self.pcfg["corpus_c_db"], self.c["voices_trimmed"],
                          self.c["layers_excerpt"], self.c["voices_peak_trimmed"]))
+        if self.a.force == "passthrough":
+            lines.append("direct_echo copies=%d extra_skipped=%d" %
+                         (self.c["echo_voices"], self.c["echo_extra_skipped"]))
         gt = self.gate
         if gt is None:
             lines.append("gate mode=%s leak_discarded=%d" % (self.gate_mode,
@@ -9822,8 +10011,22 @@ class Engine:
         return 0 if state != "error" else 1
 
 
+def _configure_direct_echo(args):
+    """Keep user-selected voice count and polyphony; disable all memory and processing."""
+    if args.force == "passthrough":
+        args.memory = args.use_a = args.use_b = args.use_c = 0
+        args.response_mode = "transform"
+        args.corpus_c = "none"
+        args.background = args.layered = args.follow_input = args.level_match = 0
+        args.movement = args.pan_variation = args.density = 0
+        args.echoes_per_phrase = max(1, args.echoes_per_phrase)
+        if not math.isfinite(args.echo_spacing) or args.echo_spacing <= 0:
+            args.echo_spacing = 0.35
+
+
 def cmd_serve(args):
     global MAX_RESPONSE_S
+    _configure_direct_echo(args)
     MAX_RESPONSE_S = float(args.max_response)
     if not os.path.isdir(args.session):
         return 1                      # session already removed by Praat
@@ -9970,6 +10173,8 @@ def build_parser():
     # ---- v0.4.0 polyphonic spatial playback ----
     p.add_argument("--polyphony", type=int, default=1)
     p.add_argument("--max-voices", dest="max_voices", type=int, default=4)
+    p.add_argument("--echoes-per-phrase", type=int, default=3)
+    p.add_argument("--echo-spacing", type=float, default=0.35)
     p.add_argument("--density", type=float, default=0.5)
     p.add_argument("--stereo-width", dest="stereo_width", type=float, default=1.0)
     p.add_argument("--movement", type=float, default=0.3)
@@ -10016,7 +10221,7 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if getattr(args, "force", "auto") not in ["auto", ""] + TRANSFORM_IDS:
+    if getattr(args, "force", "auto") not in ["auto", "", "passthrough"] + TRANSFORM_IDS:
         args.force = "auto"
     fn = {"probe": cmd_probe, "devices": cmd_devices, "listen": cmd_listen, "serve": cmd_serve,
           "analyze": cmd_analyze, "cleanup": cmd_cleanup,

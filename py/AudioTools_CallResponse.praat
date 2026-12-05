@@ -3,7 +3,10 @@
 # Script:      AudioTools_CallResponse.praat
 # Author:      Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
-# Version:     0.4.14 (2026) - Automatic microphone and gate calibration (from v0.4.13)
+# Version:     0.4.18 (2026) - Staggered polyphonic Direct Echo
+# Direct Echo: 3 staggered original copies per phrase, 4 voice slots by default; no corpus or transformations.
+# Direct Echo always opens its Polyphony / Max_voices dialog in interactive runs.
+# Unattended runs retain the default settings unless Playback_settings is ticked.
 # License:     MIT License
 # Repository:  https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -382,7 +385,8 @@
 #   unticked when this script is run from another script.
 #
 # Presets (v0.4.2): pick one in the first form field; tick Memory_settings
-#   / Playback_settings to see and fine-tune what it set.
+#   / Playback_settings to see and fine-tune what it set. Direct Echo opens
+#   its playback dialog automatically unless AUDIOTOOLS_CR_HEADLESS=1.
 #
 # Testing without a microphone:
 #   Select Sounds, Source = "Selected Sound(s)" (one answer per Sound, or
@@ -403,7 +407,7 @@
 #     session / idle limits).
 # ============================================================
 
-form: "AudioTools Call & Response 0.4.14"
+form: "AudioTools Call & Response 0.4.18"
     optionmenu: "Preset", 1
         option: "Custom (form and dialogs)"
         option: "Classic transform (v0.2)"
@@ -420,6 +424,7 @@ form: "AudioTools Call & Response 0.4.14"
         option: "Sparse / intimate"
         option: "Ambient bed"
         option: "Percussive / rhythmic"
+        option: "Direct Echo - no transformation, no memory"
     optionmenu: "Source", 1
         option: "Live - continuous (v0.2)"
         option: "Live - turn-taking (v0.1.3)"
@@ -466,7 +471,7 @@ praatExe$ = ""
 # ------------------------------------------------------------------------
 waitTimeout = 30
 preroll = 0.25
-version$ = "0.4.14"
+version$ = "0.4.18"
 diagnostics = 0
 
 # ---- Advanced settings: defaults (also used when the dialog is skipped) ----
@@ -487,6 +492,8 @@ maxResponse = max_response_s
 # ---- Playback settings (v0.4.0): defaults (also used when the dialog is skipped) ----
 polyphony = 1
 max_voices = 4
+echoes_per_phrase = 3
+echo_spacing_s = 0.35
 polyphonic_density = 0.5
 background_layer = 1
 background_level_dB = -33
@@ -658,6 +665,10 @@ endif
 # ============================================================
 presetName$ = preset$
 presetNeedsC = 0
+directEcho = preset = 16
+if directEcho and source <> 1
+    exitScript: "Direct Echo requires Source: Live - continuous (v0.2)."
+endif
 if preset > 1 and source = 1
     # common base for every preset = the v0.4.1 defaults
     sonic_memory = 1
@@ -808,6 +819,26 @@ if preset > 1 and source = 1
         pan_variation = 0.8
     endif
 
+    if directEcho
+        sonic_memory = 0
+        response_mode = 2
+        use_live_corpus_A = 0
+        use_processed_corpus_B = 0
+        use_preloaded_corpus_C = 0
+        corpus_C_folder$ = ""
+        polyphony = 1
+        max_voices = 4
+        polyphonic_density = 0
+        background_layer = 0
+        layered_response = 0
+        spatial_movement = 0
+        pan_variation = 0
+        level_matching = 0
+        follow_live_input = 0
+        influence_depth = 1
+        transformation = 1
+    endif
+
     # a preset that recalls from the preloaded corpus needs its folder
     presetCdir$ = replace_regex$ (corpus_C_folder$, "^\s+|\s+$", "", 0)
     if presetNeedsC and presetCdir$ = ""
@@ -820,7 +851,7 @@ endif
 
 # ---- Advanced dialog (GUI only; keep the box unticked for batch runs) ----
 if advanced_settings
-    beginPause: "Call & Response 0.4.14 - advanced"
+    beginPause: "Call & Response 0.4.18 - advanced"
         comment: "Audio"
         positive: "Sample_rate", string$ (sample_rate)
         natural: "Channels", string$ (channels)
@@ -851,8 +882,20 @@ endif
 
 # ---- Sonic memory dialog (continuous mode) ----
 # ---- Playback dialog (v0.4.0, continuous mode) ----
-if playback_settings and source = 1
-    beginPause: "Call & Response 0.4.14 - playback"
+# Direct Echo is deliberately interactive even if Playback_settings is unticked.
+# The headless render child exits above; unattended live sessions can skip this.
+if source = 1 and directEcho and (not headless or playback_settings)
+    beginPause: "Call & Response 0.4.18 - Direct Echo playback"
+        boolean: "Polyphony", polyphony
+        natural: "Max_voices", string$ (max_voices)
+        natural: "Echoes_per_phrase", string$ (echoes_per_phrase)
+        positive: "Echo_spacing_s", string$ (echo_spacing_s)
+    pbClicked = endPause: "Cancel", "Start", 2, 1
+    if pbClicked = 1
+        exitScript: "Cancelled."
+    endif
+elsif playback_settings and source = 1
+    beginPause: "Call & Response 0.4.18 - playback"
         comment: "Polyphony"
         boolean: "Polyphony", polyphony
         natural: "Max_voices", string$ (max_voices)
@@ -886,7 +929,7 @@ if memory_settings and sonic_memory and source = 1
     memPage = 1
     while memPage > 0
         if memPage = 1
-            beginPause: "Call & Response 0.4.14 - sonic memory"
+            beginPause: "Call & Response 0.4.18 - sonic memory"
                 comment: "Corpora (C also needs Corpus_C_folder in the main form)"
                 boolean: "Use_live_corpus_A", use_live_corpus_A
                 boolean: "Use_processed_corpus_B", use_processed_corpus_B
@@ -915,7 +958,7 @@ if memory_settings and sonic_memory and source = 1
             endif
             memPage = if memClicked = 2 then 2 else 0 fi
         else
-            beginPause: "Call & Response 0.4.14 - memory limits and influence"
+            beginPause: "Call & Response 0.4.18 - memory limits and influence"
                 natural: "Max_generation", string$ (max_generation)
                 natural: "Max_live_phrases", string$ (max_live_phrases)
                 natural: "Max_processed_responses", string$ (max_processed_responses)
@@ -1940,6 +1983,10 @@ procedure continuousSession
     appendFileLine: argsFile$, string$ (polyphony)
     appendFileLine: argsFile$, "--max-voices"
     appendFileLine: argsFile$, string$ (max_voices)
+    appendFileLine: argsFile$, "--echoes-per-phrase"
+    appendFileLine: argsFile$, string$ (echoes_per_phrase)
+    appendFileLine: argsFile$, "--echo-spacing"
+    appendFileLine: argsFile$, fixed$ (echo_spacing_s, 4)
     appendFileLine: argsFile$, "--density"
     appendFileLine: argsFile$, fixed$ (polyphonic_density, 3)
     appendFileLine: argsFile$, "--background"
@@ -2515,8 +2562,13 @@ procedure voiceLine
     if stField.v$ = "on"
         .s1$ = if .fg$ = "1" then "" else "s" fi
         .s2$ = if .sec$ = "1" then "" else "s" fi
-        .txt$ = "VOICES: " + .n$ + "/" + .mx$ + " (" + .fg$ + " response" + .s1$ + ", "
-            ... + .sec$ + " layer" + .s2$ + ", background " + .bg$ + ")"
+        if directEcho
+            @stField: "voices_scheduled"
+            .txt$ = "VOICES: " + .fg$ + "/" + .mx$ + " sounding   |   " + stField.v$ + " scheduled"
+        else
+            .txt$ = "VOICES: " + .n$ + "/" + .mx$ + " (" + .fg$ + " response" + .s1$ + ", "
+                ... + .sec$ + " layer" + .s2$ + ", background " + .bg$ + ")"
+        endif
     endif
     # v0.4.1: level offset when Follow_live_input is on
     @stField: "level_offset"
@@ -2847,7 +2899,6 @@ procedure drawStatusView: .stopping
         demo Axes: 0, 100, 0, 100
         demo Paint rectangle: "{0.80, 0.25, 0.25}", 36, 64, 3, 13
         @dtext: 50, 8, 20, "{1.00, 1.00, 1.00}", "##STOP##  (Esc / S)"
-        @dtext: 50, 16, 11, "{0.35, 0.35, 0.50}", "If Praat then reports ""Mouse click not completely handled"", press OK - the session stops."
         if graphTable
             @dtext: 84, 8, 11, "{0.35, 0.35, 0.50}", "G: memory map"
         endif
@@ -2860,7 +2911,9 @@ endproc
 # ============================================================
 clearinfo
 @log: "=== AudioTools Call & Response " + version$ + " ==="
-if transformation = 1
+if directEcho
+    modeName$ = "direct echo"
+elsif transformation = 1
     modeName$ = "automatic"
 elsif sweep
     modeName$ = "test all six"
@@ -2894,7 +2947,9 @@ force$ = "auto"
 autoCalNote$ = ""
 calReport$ = ""
 calVer$ = ""
-if transformation >= 2 and transformation <= 7
+if directEcho
+    force$ = "passthrough"
+elsif transformation >= 2 and transformation <= 7
     force$ = tId$[transformation - 1]
 endif
 

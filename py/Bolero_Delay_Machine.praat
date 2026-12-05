@@ -199,9 +199,9 @@
 #     recorded (from its first moment: the recording is held back 80 ms).
 #     The sound is not filtered: only its level is switched.
 #     Advanced: Feedback_protection (Off / Adaptive envelope gate, default)
-#     and Calibration_sound (ON by default here: unlike Call & Response, the
-#     repetitions sound under the performer almost all the time, and without
-#     it the model did not learn in the simulated test).  Display: the
+#     and Calibration_sound (OFF by default; enable for room calibration.
+#     Without it, the model may not learn when repetitions and performer
+#     sound together almost all the time).  Display: the
 #     calibration is announced; a GATE line.  Simulated rooms (-30 .. -12 dB
 #     coupling): leakage-only stretches recorded 34-39 dB lower, gestures over
 #     playback kept to 0.0 dB, onsets kept - preliminary, not a real room.
@@ -282,7 +282,17 @@
 # Citation: Cohen, S. (2026). Praat AudioTools. Springer.
 # ============================================================
 
+# Front-end extension: six compositional presets (engine protocol 0.8.1 unchanged).
 form: "Bolero Delay Machine 0.8.1"
+    optionmenu: "Compositional_preset", 1
+        option: "Manual - use the settings below"
+        option: "Competing Memories"
+        option: "Disintegrating Memory"
+        option: "Temporal Arch"
+        option: "Responsive Memory - Gesture"
+        option: "Nonlinear Memory Architecture"
+        option: "Responsive Memory - Silence"
+    comment: "A compositional preset loads musical settings; a review dialog allows changes."
     optionmenu: "Playback_preset", 1
         option: "Faithful Playback - Original Level"
         option: "Gentle Accumulation"
@@ -372,6 +382,152 @@ procedure presetValues: .k
     wet_level_dB = number (.w$[6])
 endproc
 
+# ---- Compositional presets: independent of the original playback table ----
+# Named profiles explicitly load musical defaults; devices, routing, source,
+# calibration and saving are never overridden. Manual preserves legacy behaviour.
+compositionName$ = ""
+if compositional_preset > 1
+    structure = 1
+    if compositional_preset = 2
+        compositionName$ = "Competing Memories"
+        cp_playback_preset = 5
+        cp_compositional_process = 1
+        cp_range_s = 37
+        cp_repetitions = 6
+        cp_interval_s = 11.3
+        cp_cell_s = 0.73
+        cp_undercurrent_period_s = 17.3
+        cp_random_seed = 173
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 6
+        cp_density_compensation = 0.45
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+    elsif compositional_preset = 3
+        compositionName$ = "Disintegrating Memory"
+        cp_playback_preset = 4
+        cp_compositional_process = 2
+        cp_range_s = 43
+        cp_repetitions = 6
+        cp_interval_s = 9.7
+        cp_cell_s = 0.47
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 271
+        cp_first_repetition_dB = -5
+        cp_crescendo_dB = 14
+        cp_density_compensation = 0.3
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 18
+        cp_forgetting_rate = 0.65
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+    elsif compositional_preset = 4
+        compositionName$ = "Temporal Arch"
+        cp_playback_preset = 5
+        cp_compositional_process = 3
+        cp_range_s = 31
+        cp_repetitions = 6
+        cp_interval_s = 23.7
+        cp_cell_s = 0.83
+        cp_undercurrent_period_s = 13.7
+        cp_random_seed = 137
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 4
+        cp_density_compensation = 0.6
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 3
+        cp_target_interval_s = 0.7
+        cp_transition_duration_s = 480
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+    elsif compositional_preset = 5
+        compositionName$ = "Responsive Memory - Gesture"
+        cp_playback_preset = 4
+        cp_compositional_process = 4
+        cp_range_s = 19
+        cp_repetitions = 6
+        cp_interval_s = 5.3
+        cp_cell_s = 0.61
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 317
+        cp_first_repetition_dB = -2
+        cp_crescendo_dB = 3
+        cp_density_compensation = 0.4
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 2
+        cp_activity_threshold_dB = -42
+        cp_maximum_wait_s = 12
+    elsif compositional_preset = 6
+        compositionName$ = "Nonlinear Memory Architecture"
+        cp_playback_preset = 5
+        cp_compositional_process = 3
+        cp_range_s = 47
+        cp_repetitions = 6
+        cp_interval_s = 13.7
+        cp_cell_s = 0.67
+        cp_undercurrent_period_s = 19.1
+        cp_random_seed = 137
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 5
+        cp_density_compensation = 0.45
+        cp_session_minutes = 8
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 3
+        cp_target_interval_s = 1.3
+        cp_transition_duration_s = 360
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+    elsif compositional_preset = 7
+        compositionName$ = "Responsive Memory - Silence"
+        cp_playback_preset = 4
+        cp_compositional_process = 4
+        cp_range_s = 19
+        cp_repetitions = 6
+        cp_interval_s = 5.3
+        cp_cell_s = 0.61
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 317
+        cp_first_repetition_dB = -2
+        cp_crescendo_dB = 3
+        cp_density_compensation = 0.4
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -42
+        cp_maximum_wait_s = 12
+    endif
+    playback_preset = cp_playback_preset
+    compositional_process = cp_compositional_process
+    range_s = cp_range_s
+    repetitions = cp_repetitions
+    interval_s = cp_interval_s
+endif
+
 # ---- Advanced settings: defaults (also used when the dialog is skipped) ----
 procedure standards
     # technical defaults + the musical values of the selected preset
@@ -382,11 +538,20 @@ procedure standards
     sample_rate = 44100
     session_minutes = 60
     feedback_protection = 2
-    calibration_sound = 1
+    calibration_sound = 0
     @presetValues: playback_preset
+    if compositional_preset > 1
+        cell_s = cp_cell_s
+        undercurrent_period_s = cp_undercurrent_period_s
+        random_seed = cp_random_seed
+        first_repetition_dB = cp_first_repetition_dB
+        crescendo_dB = cp_crescendo_dB
+        density_compensation = cp_density_compensation
+        session_minutes = cp_session_minutes
+        normalize_level = 1
+    endif
 endproc
 @standards
-@presetValues: playback_preset
 pSel = selection
 pNorm = normalize_level
 pFirst = first_repetition_dB
@@ -404,6 +569,24 @@ if praatVersion >= 7000
     trustGranted = askForTrust ()
     if not trustGranted
         exitScript: "Bolero Delay Machine needs FULL TRUST (temporary audio files, Python)."
+    endif
+endif
+
+if compositional_preset > 1 and (source = 1 or source = 2)
+    beginPause: "Compositional preset: " + compositionName$
+        comment: "Loaded musical settings. Devices, source and output routing are unchanged."
+        comment: "The following values replace the main form's musical settings."
+        optionmenu: "Structure", structure
+            option: "Loop"
+            option: "Block"
+            option: "Continuous delay"
+        positive: "Range_s", string$ (range_s)
+        natural: "Repetitions", string$ (repetitions)
+        positive: "Interval_s", string$ (interval_s)
+        boolean: "Advanced_settings", advanced_settings
+    cpClick = endPause: "Cancel", "Continue", 2, 1
+    if cpClick = 1
+        exitScript: "Cancelled."
     endif
 endif
 
@@ -433,7 +616,7 @@ while advanced_settings and clicked = 2
         optionmenu: "Feedback_protection", feedback_protection
             option: "Off"
             option: "Adaptive envelope gate"
-        comment: "Calibration sound: 1.4 s of noise bursts, left then right, at start - stay quiet"
+        comment: "Optional calibration sound (default Off): 1.4 s of noise bursts - stay quiet"
         boolean: "Calibration_sound", calibration_sound
         comment: "Save performance (from START; empty folder = Documents/Bolero_Recordings)"
         optionmenu: "Save_performance", save_performance
@@ -486,6 +669,16 @@ procedure processStandards
     response_strategy = 1
     activity_threshold_dB = -45
     maximum_wait_s = 8
+    if compositional_preset > 1
+        memory_retention_percent = cp_memory_retention_percent
+        forgetting_rate = cp_forgetting_rate
+        temporal_trajectory = cp_temporal_trajectory
+        target_interval_s = cp_target_interval_s
+        transition_duration_s = cp_transition_duration_s
+        response_strategy = cp_response_strategy
+        activity_threshold_dB = cp_activity_threshold_dB
+        maximum_wait_s = cp_maximum_wait_s
+    endif
 endproc
 @processStandards
 pclick = 2
@@ -523,6 +716,22 @@ while compositional_process > 1 and pclick = 2
         @processStandards
     endif
 endwhile
+if compositional_preset > 1
+    cpModified = structure <> 1 or range_s <> cp_range_s or repetitions <> cp_repetitions
+        ... or interval_s <> cp_interval_s or cell_s <> cp_cell_s or undercurrent_period_s <> cp_undercurrent_period_s
+        ... or random_seed <> cp_random_seed or session_minutes <> cp_session_minutes or presetModified
+    if compositional_process = 2
+        cpModified = cpModified or memory_retention_percent <> cp_memory_retention_percent or forgetting_rate <> cp_forgetting_rate
+    elsif compositional_process = 3
+        cpModified = cpModified or temporal_trajectory <> cp_temporal_trajectory or target_interval_s <> cp_target_interval_s
+            ... or transition_duration_s <> cp_transition_duration_s
+    elsif compositional_process = 4
+        cpModified = cpModified or response_strategy <> cp_response_strategy or activity_threshold_dB <> cp_activity_threshold_dB
+            ... or maximum_wait_s <> cp_maximum_wait_s
+    endif
+    presetLabel$ = compositionName$ + if cpModified then " (modified)" else "" fi
+    presetDesc$ = "selection " + selNames$[selection] + " | cell " + fixed$ (cell_s, 2) + " s | crescendo " + fixed$ (crescendo_dB, 1) + " dB"
+endif
 procWordUsed$ = procWord$[compositional_process]
 trajWord$ = if temporal_trajectory = 1 then "converge" else if temporal_trajectory = 2 then "diverge"
     ... else "arch" fi fi
