@@ -3,7 +3,8 @@
 # Script:      Bolero_Delay_Machine.praat
 # Author:      Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
-# Version:     0.8.1 (2026) - review fixes to 0.8.0 (compositional memory, saving, routing)
+# Version:     0.9.0 (2026) - temporal organisation (onset quantization) and duration-aware
+#              offline composition
 # License:     MIT License
 # Repository:  https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -50,6 +51,37 @@
 #   Praat -> args file -> Python (launch | render) -> status.txt / WAV +
 #   decisions.tsv -> Praat display.  Same session / heartbeat / cleanup
 #   protocol as AudioTools_CallResponse.praat.
+#
+# Changelog v0.9.0 - temporal organisation, duration-aware offline (from v0.8.1):
+#   QUANTIZATION (new main-form field, Loop / Block, any process and any
+#     selection; Off by default = v0.8.1 unchanged): the ONSET of every
+#     return moves toward a grid - its length, speed, material, repetition,
+#     gains and routing do not.  Shared Grid (one grid), Independent Grids
+#     (G(k) = base x ratio^(k-1)), Custom Grids (one interval per
+#     repetition, the count is checked).  Grid phase Aligned / Distributed /
+#     Seeded, direction Forward / Nearest, partial strength t + a (q - t).
+#     Never before the block is recorded, never before a Responsive
+#     release; Nearest that would go too early takes the next legal grid
+#     position (reported).  Dynamic strength: Static, Crystallization,
+#     Dissolution, Arch, Competing Trajectories (odd / even repetitions in
+#     opposite directions), raised cosine on its own transition.
+#     Continuous delay + quantization: refused (no read-position jumps).
+#   OFFLINE COMPOSITION (Selected Sound): the source is recorded until it
+#     ends - no artificial zero blocks; a final block shorter than Range_s
+#     is a valid block.  Output duration: Natural Completion (default: the
+#     render ends when the memory is exhausted), Match Source, Fit to
+#     Target Duration (the spacing is scaled - never the sound), Fixed
+#     Duration (a conflict asks: allow completion or truncate).  Process
+#     timing Absolute / Relative to Source (default) / Relative to Planned
+#     Output scales Temporal Convergence and the quantization trajectory
+#     (their proportions kept).  Leading / trailing ENGINE silence trimmed
+#     by event boundaries (not by level) - identical cuts for the result,
+#     the saved mix and the saved repetitions.  The plan is shown in the
+#     Info window before the render.
+#   PRESETS: six new compositional presets (Polytemporal Memory ...
+#     Responsive Polytemporality); the six earlier ones are unchanged (no
+#     quantization).  FIGURE: nominal and actual onsets, displacement, grids,
+#     the long-term trajectories, source progress and memory tail.
 #
 # Changelog v0.8.1 - review fixes (from v0.8.0):
 #   Import of saved files: each field of "path|channels|bytes|seconds|ok"
@@ -282,8 +314,7 @@
 # Citation: Cohen, S. (2026). Praat AudioTools. Springer.
 # ============================================================
 
-# Front-end extension: six compositional presets (engine protocol 0.8.1 unchanged).
-form: "Bolero Delay Machine 0.8.1"
+form: "Bolero Delay Machine 0.9.0"
     optionmenu: "Compositional_preset", 1
         option: "Manual - use the settings below"
         option: "Competing Memories"
@@ -292,6 +323,12 @@ form: "Bolero Delay Machine 0.8.1"
         option: "Responsive Memory - Gesture"
         option: "Nonlinear Memory Architecture"
         option: "Responsive Memory - Silence"
+        option: "Polytemporal Memory"
+        option: "Temporal Crystallization"
+        option: "Temporal Dissolution"
+        option: "Competing Temporal Systems"
+        option: "Temporal Morphogenesis"
+        option: "Responsive Polytemporality"
     comment: "A compositional preset loads musical settings; a review dialog allows changes."
     optionmenu: "Playback_preset", 1
         option: "Faithful Playback - Original Level"
@@ -305,6 +342,11 @@ form: "Bolero Delay Machine 0.8.1"
         option: "Forgetting"
         option: "Temporal Convergence"
         option: "Responsive Memory"
+    optionmenu: "Quantization", 1
+        option: "Off"
+        option: "Shared Grid"
+        option: "Independent Grids"
+        option: "Custom Grids"
     optionmenu: "Output_routing", 1
         option: "Stereo"
         option: "Discrete multichannel (R1 -> output 1 ... Rn -> output n)"
@@ -313,6 +355,11 @@ form: "Bolero Delay Machine 0.8.1"
         option: "Selected Sound (offline render)"
         option: "List audio devices"
         option: "Check audio (tone, 3 s input level, playback)"
+    optionmenu: "Offline_duration", 1
+        option: "Natural Completion (offline)"
+        option: "Match Source"
+        option: "Fit to Target Duration"
+        option: "Fixed Duration"
     optionmenu: "Structure", 1
         option: "Loop - record endlessly, each block climbs R1 -> Rn"
         option: "Block - record Range_s once, then repeat it"
@@ -330,7 +377,7 @@ endform
 # ---- EDIT IF YOUR PYTHON IS NON-STANDARD (empty = auto-detect only) ----
 pyCandidate1$ = "C:/Users/user/praat_ddsp_env/Scripts/python.exe"
 # ------------------------------------------------------------------------
-version$ = "0.8.1"
+version$ = "0.9.0"
 
 # ---- v0.7 playback presets -------------------------------------------------
 # One row per preset: selection, Normalize_level, First_repetition_dB,
@@ -356,6 +403,15 @@ presetText$[5] = "Original level | ostinato mask in canon, drifting hidden rules
 presetName$[6] = "Custom"
 presetRow$[6] = presetRow$[1]
 presetText$[6] = "Advanced Settings"
+articMs[1] = 10
+articMs[2] = 50
+articMs[3] = 150
+articMs[4] = 500
+articName$[1] = "Anti-click"
+articName$[2] = "Soft"
+articName$[3] = "Smooth"
+articName$[4] = "Organic"
+articName$[5] = "Custom"
 selNames$[1] = "chance"
 selNames$[2] = "rules"
 selNames$[3] = "undercurrent"
@@ -386,10 +442,29 @@ endproc
 # Named profiles explicitly load musical defaults; devices, routing, source,
 # calibration and saving are never overridden. Manual preserves legacy behaviour.
 compositionName$ = ""
+# v0.9: every preset defines its temporal organisation too - the six
+# earlier presets explicitly WITHOUT quantization (their identity is kept)
+cp_quantization = 1
+cp_grid_interval_s = 0.5
+cp_grid_ratio = 1.3
+cp_custom_grid_intervals$ = "0.37, 0.53, 0.79, 1.13, 1.67, 2.31"
+cp_grid_phase = 1
+cp_quantization_direction = 1
+cp_quantization_trajectory = 1
+cp_start_strength = 65
+cp_target_strength = 100
+cp_quantization_transition_s = 300
+# v0.9 temporal articulation (Advanced Settings): 1 Anti-click 10 ms,
+# 2 Soft 50, 3 Smooth 150, 4 Organic 500, 5 Custom; cell release 15 = the gate
+cp_event_boundary_articulation = 1
+cp_event_release_ms = 10
+cp_cell_release_ms = 15
 if compositional_preset > 1
     structure = 1
     if compositional_preset = 2
         compositionName$ = "Competing Memories"
+        cp_event_boundary_articulation = 2
+        cp_cell_release_ms = 15
         cp_playback_preset = 5
         cp_compositional_process = 1
         cp_range_s = 37
@@ -412,6 +487,8 @@ if compositional_preset > 1
         cp_maximum_wait_s = 8
     elsif compositional_preset = 3
         compositionName$ = "Disintegrating Memory"
+        cp_event_boundary_articulation = 3
+        cp_cell_release_ms = 60
         cp_playback_preset = 4
         cp_compositional_process = 2
         cp_range_s = 43
@@ -434,6 +511,8 @@ if compositional_preset > 1
         cp_maximum_wait_s = 8
     elsif compositional_preset = 4
         compositionName$ = "Temporal Arch"
+        cp_event_boundary_articulation = 3
+        cp_cell_release_ms = 15
         cp_playback_preset = 5
         cp_compositional_process = 3
         cp_range_s = 31
@@ -456,6 +535,8 @@ if compositional_preset > 1
         cp_maximum_wait_s = 8
     elsif compositional_preset = 5
         compositionName$ = "Responsive Memory - Gesture"
+        cp_event_boundary_articulation = 2
+        cp_cell_release_ms = 25
         cp_playback_preset = 4
         cp_compositional_process = 4
         cp_range_s = 19
@@ -478,6 +559,8 @@ if compositional_preset > 1
         cp_maximum_wait_s = 12
     elsif compositional_preset = 6
         compositionName$ = "Nonlinear Memory Architecture"
+        cp_event_boundary_articulation = 4
+        cp_cell_release_ms = 15
         cp_playback_preset = 5
         cp_compositional_process = 3
         cp_range_s = 47
@@ -500,6 +583,8 @@ if compositional_preset > 1
         cp_maximum_wait_s = 8
     elsif compositional_preset = 7
         compositionName$ = "Responsive Memory - Silence"
+        cp_event_boundary_articulation = 3
+        cp_cell_release_ms = 40
         cp_playback_preset = 4
         cp_compositional_process = 4
         cp_range_s = 19
@@ -520,9 +605,210 @@ if compositional_preset > 1
         cp_response_strategy = 1
         cp_activity_threshold_dB = -42
         cp_maximum_wait_s = 12
+    elsif compositional_preset = 8
+        # v0.9 presets: starting points for musical evaluation, not
+        # acoustically validated optimal settings
+        compositionName$ = "Polytemporal Memory"
+        cp_event_boundary_articulation = 2
+        cp_cell_release_ms = 15
+        cp_playback_preset = 5
+        cp_compositional_process = 1
+        cp_range_s = 37
+        cp_repetitions = 6
+        cp_interval_s = 11.3
+        cp_cell_s = 0.73
+        cp_undercurrent_period_s = 17.3
+        cp_random_seed = 401
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 6
+        cp_density_compensation = 0.45
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+        cp_quantization = 3
+        cp_grid_interval_s = 0.47
+        cp_grid_ratio = 1.37
+        cp_grid_phase = 2
+        cp_quantization_direction = 1
+        cp_quantization_trajectory = 1
+        cp_start_strength = 75
+        cp_target_strength = 100
+        cp_quantization_transition_s = 300
+    elsif compositional_preset = 9
+        compositionName$ = "Temporal Crystallization"
+        cp_event_boundary_articulation = 3
+        cp_cell_release_ms = 40
+        cp_playback_preset = 4
+        cp_compositional_process = 3
+        cp_range_s = 43
+        cp_repetitions = 6
+        cp_interval_s = 17.3
+        cp_cell_s = 0.67
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 409
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 5
+        cp_density_compensation = 0.55
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2.7
+        cp_transition_duration_s = 360
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+        cp_quantization = 2
+        cp_grid_interval_s = 0.61
+        cp_grid_ratio = 1.3
+        cp_grid_phase = 1
+        cp_quantization_direction = 1
+        cp_quantization_trajectory = 2
+        cp_start_strength = 0
+        cp_target_strength = 100
+        cp_quantization_transition_s = 360
+    elsif compositional_preset = 10
+        compositionName$ = "Temporal Dissolution"
+        cp_event_boundary_articulation = 4
+        cp_cell_release_ms = 120
+        cp_playback_preset = 4
+        cp_compositional_process = 2
+        cp_range_s = 43
+        cp_repetitions = 6
+        cp_interval_s = 9.7
+        cp_cell_s = 0.47
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 419
+        cp_first_repetition_dB = -5
+        cp_crescendo_dB = 12
+        cp_density_compensation = 0.35
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 18
+        cp_forgetting_rate = 0.65
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+        cp_quantization = 2
+        cp_grid_interval_s = 0.83
+        cp_grid_ratio = 1.3
+        cp_grid_phase = 1
+        cp_quantization_direction = 1
+        cp_quantization_trajectory = 3
+        cp_start_strength = 100
+        cp_target_strength = 0
+        cp_quantization_transition_s = 360
+    elsif compositional_preset = 11
+        compositionName$ = "Competing Temporal Systems"
+        cp_event_boundary_articulation = 2
+        cp_cell_release_ms = 15
+        cp_playback_preset = 5
+        cp_compositional_process = 1
+        cp_range_s = 47
+        cp_repetitions = 6
+        cp_interval_s = 13.7
+        cp_cell_s = 0.67
+        cp_undercurrent_period_s = 19.1
+        cp_random_seed = 421
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 4
+        cp_density_compensation = 0.45
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+        cp_quantization = 3
+        cp_grid_interval_s = 0.53
+        cp_grid_ratio = 1.43
+        cp_grid_phase = 3
+        cp_quantization_direction = 1
+        cp_quantization_trajectory = 5
+        cp_start_strength = 0
+        cp_target_strength = 100
+        cp_quantization_transition_s = 360
+    elsif compositional_preset = 12
+        compositionName$ = "Temporal Morphogenesis"
+        cp_event_boundary_articulation = 4
+        cp_cell_release_ms = 15
+        cp_playback_preset = 5
+        cp_compositional_process = 3
+        cp_range_s = 47
+        cp_repetitions = 6
+        cp_interval_s = 13.7
+        cp_cell_s = 0.67
+        cp_undercurrent_period_s = 19.1
+        cp_random_seed = 431
+        cp_first_repetition_dB = -3
+        cp_crescendo_dB = 5
+        cp_density_compensation = 0.45
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 3
+        cp_target_interval_s = 1.3
+        cp_transition_duration_s = 360
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+        cp_quantization = 3
+        cp_grid_interval_s = 0.41
+        cp_grid_ratio = 1.31
+        cp_grid_phase = 2
+        cp_quantization_direction = 1
+        cp_quantization_trajectory = 4
+        cp_start_strength = 0
+        cp_target_strength = 90
+        cp_quantization_transition_s = 240
+    elsif compositional_preset = 13
+        compositionName$ = "Responsive Polytemporality"
+        cp_event_boundary_articulation = 3
+        cp_cell_release_ms = 25
+        cp_playback_preset = 4
+        cp_compositional_process = 4
+        cp_range_s = 19
+        cp_repetitions = 6
+        cp_interval_s = 5.3
+        cp_cell_s = 0.61
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 433
+        cp_first_repetition_dB = -2
+        cp_crescendo_dB = 3
+        cp_density_compensation = 0.4
+        cp_session_minutes = 10
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 2
+        cp_activity_threshold_dB = -42
+        cp_maximum_wait_s = 12
+        cp_quantization = 3
+        cp_grid_interval_s = 0.37
+        cp_grid_ratio = 1.29
+        cp_grid_phase = 1
+        cp_quantization_direction = 1
+        cp_quantization_trajectory = 1
+        cp_start_strength = 70
+        cp_target_strength = 100
+        cp_quantization_transition_s = 300
     endif
     playback_preset = cp_playback_preset
     compositional_process = cp_compositional_process
+    quantization = cp_quantization
     range_s = cp_range_s
     repetitions = cp_repetitions
     interval_s = cp_interval_s
@@ -539,6 +825,9 @@ procedure standards
     session_minutes = 60
     feedback_protection = 2
     calibration_sound = 0
+    event_boundary_articulation = cp_event_boundary_articulation
+    event_release_ms = cp_event_release_ms
+    cell_release_ms = cp_cell_release_ms
     @presetValues: playback_preset
     if compositional_preset > 1
         cell_s = cp_cell_s
@@ -583,6 +872,11 @@ if compositional_preset > 1 and (source = 1 or source = 2)
         positive: "Range_s", string$ (range_s)
         natural: "Repetitions", string$ (repetitions)
         positive: "Interval_s", string$ (interval_s)
+        optionmenu: "Quantization", quantization
+            option: "Off"
+            option: "Shared Grid"
+            option: "Independent Grids"
+            option: "Custom Grids"
         boolean: "Advanced_settings", advanced_settings
     cpClick = endPause: "Cancel", "Continue", 2, 1
     if cpClick = 1
@@ -592,7 +886,7 @@ endif
 
 clicked = 2
 while advanced_settings and clicked = 2
-    beginPause: "Bolero Delay Machine 0.8.1 - advanced (preset: " + presetName$[playback_preset] + ")"
+    beginPause: "Bolero Delay Machine " + version$ + " - advanced (preset: " + presetName$[playback_preset] + ")"
         comment: "Preset values are loaded below; what you change here is used for this run"
         optionmenu: "Selection", selection
             option: "Arbitrary (chance)"
@@ -609,7 +903,16 @@ while advanced_settings and clicked = 2
         boolean: "Normalize_level", normalize_level
         real: "Dry_level_dB", string$ (dry_level_dB)
         real: "Wet_level_dB", string$ (wet_level_dB)
-        comment: "Live"
+        comment: "Articulation: how a cut return ends (event) and how a cell stops before a held-back one"
+        optionmenu: "Event_boundary_articulation", event_boundary_articulation
+            option: "Anti-click (10 ms)"
+            option: "Soft (50 ms)"
+            option: "Smooth (150 ms)"
+            option: "Organic (500 ms)"
+            option: "Custom (Event_release_ms)"
+        positive: "Event_release_ms", string$ (event_release_ms)
+        positive: "Cell_release_ms", string$ (cell_release_ms)
+        comment: "Live only: (offline the render ends with the memory - see Offline_duration)"
         positive: "Sample_rate", string$ (sample_rate)
         positive: "Session_minutes", string$ (session_minutes)
         comment: "Leakage protection: the loop does not record the speakers (Call & Response gate)"
@@ -683,7 +986,7 @@ endproc
 @processStandards
 pclick = 2
 while compositional_process > 1 and pclick = 2
-    beginPause: "Bolero Delay Machine 0.8.1 - " + procName$[compositional_process]
+    beginPause: "Bolero Delay Machine " + version$ + " - " + procName$[compositional_process]
     if compositional_process = 2
         comment: "Forgetting: an event forgotten by the memory never returns in any later repetition."
         comment: "R1 remembers everything; by the last repetition this share is left:"
@@ -716,6 +1019,144 @@ while compositional_process > 1 and pclick = 2
         @processStandards
     endif
 endwhile
+# ---- v0.9 temporal organisation: only when Quantization is on ----
+quantName$[1] = "Off"
+quantName$[2] = "Shared Grid"
+quantName$[3] = "Independent Grids"
+quantName$[4] = "Custom Grids"
+quantWord$[1] = "off"
+quantWord$[2] = "shared"
+quantWord$[3] = "independent"
+quantWord$[4] = "custom"
+phaseWord$[1] = "aligned"
+phaseWord$[2] = "distributed"
+phaseWord$[3] = "seeded"
+qtrajWord$[1] = "static"
+qtrajWord$[2] = "crystallize"
+qtrajWord$[3] = "dissolve"
+qtrajWord$[4] = "arch"
+qtrajWord$[5] = "competing"
+qtrajName$[1] = "Static"
+qtrajName$[2] = "Crystallization"
+qtrajName$[3] = "Dissolution"
+qtrajName$[4] = "Arch"
+qtrajName$[5] = "Competing Trajectories"
+procedure quantStandards
+    grid_interval_s = cp_grid_interval_s
+    grid_ratio = cp_grid_ratio
+    custom_grid_intervals$ = cp_custom_grid_intervals$
+    grid_phase = cp_grid_phase
+    quantization_direction = cp_quantization_direction
+    quantization_trajectory = cp_quantization_trajectory
+    start_strength = cp_start_strength
+    target_strength = cp_target_strength
+    quantization_transition_s = cp_quantization_transition_s
+endproc
+@quantStandards
+qclick = 2
+while quantization > 1 and qclick = 2
+    beginPause: "Bolero Delay Machine " + version$ + " - Temporal Organization (" + quantName$[quantization] + ")"
+        comment: "Each return's ONSET moves toward a grid; its length, speed, material and level stay."
+        if quantization = 2
+            comment: "Shared Grid: one grid for every repetition (phase aligned)."
+            positive: "Grid_interval_s", string$ (grid_interval_s)
+        elsif quantization = 3
+            comment: "Independent Grids: G(k) = Grid_interval_s x Grid_ratio^(k-1)  (R1 = the base)"
+            positive: "Grid_interval_s", string$ (grid_interval_s)
+            positive: "Grid_ratio", string$ (grid_ratio)
+        else
+            comment: "Custom Grids: one interval (s) per repetition, R1 first - exactly Repetitions values"
+            sentence: "Custom_grid_intervals", custom_grid_intervals$
+        endif
+        if quantization > 2
+            optionmenu: "Grid_phase", grid_phase
+                option: "Aligned (all grids start together)"
+                option: "Distributed (fixed offsets per repetition)"
+                option: "Seeded (offsets from Random_seed)"
+        endif
+        optionmenu: "Quantization_direction", quantization_direction
+            option: "Forward (to the next grid position)"
+            option: "Nearest (never before the legal onset)"
+        optionmenu: "Quantization_trajectory", quantization_trajectory
+            option: "Static (Start_strength throughout)"
+            option: "Crystallization (towards the grid)"
+            option: "Dissolution (towards free time)"
+            option: "Arch (to the target and back)"
+            option: "Competing Trajectories (odd / even repetitions opposed)"
+        real: "Start_strength", string$ (start_strength)
+        real: "Target_strength", string$ (target_strength)
+        positive: "Quantization_transition_s", string$ (quantization_transition_s)
+        comment: "Strength in percent: 0 = free, 100 = on the grid.  Offline the transition follows Process timing."
+    qclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+    if qclick = 1
+        exitScript: "Cancelled."
+    elsif qclick = 2
+        @quantStandards
+    endif
+endwhile
+if quantization = 2
+    grid_phase = 1
+endif
+
+# ---- v0.9 offline composition (Selected Sound only) ----
+odWord$[1] = "natural"
+odWord$[2] = "match"
+odWord$[3] = "fit"
+odWord$[4] = "fixed"
+odName$[1] = "Natural Completion"
+odName$[2] = "Match Source"
+odName$[3] = "Fit to Target Duration"
+odName$[4] = "Fixed Duration"
+ptWord$[1] = "absolute"
+ptWord$[2] = "source"
+ptWord$[3] = "output"
+ptName$[1] = "Absolute Seconds"
+ptName$[2] = "Relative to Source"
+ptName$[3] = "Relative to Planned Output"
+fxWord$[1] = "ask"
+fxWord$[2] = "complete"
+fxWord$[3] = "truncate"
+procedure offlineStandards
+    target_output_duration_s = 300
+    if_returns_exceed_the_window = 1
+    process_timing = 2
+    process_duration_percent = 100
+    trim_leading_engine_silence = 1
+    trim_trailing_engine_silence = 1
+endproc
+@offlineStandards
+oclick = 2
+while source = 2 and (offline_duration > 1 or advanced_settings) and oclick = 2
+    beginPause: "Bolero Delay Machine " + version$ + " - Offline Composition (" + odName$[offline_duration] + ")"
+        comment: "Offline the whole source is known: recording ends with it, the render ends when the memory is exhausted."
+        if offline_duration >= 3
+            positive: "Target_output_duration_s", string$ (target_output_duration_s)
+        endif
+        if offline_duration = 3
+            comment: "Fit: the spacing of the returns is scaled (never the sound); the result says how close it came."
+        endif
+        if offline_duration = 4
+            optionmenu: "If_returns_exceed_the_window", if_returns_exceed_the_window
+                option: "Ask before rendering"
+                option: "Allow completion (longer than the window)"
+                option: "Truncate at the boundary (10 ms fade)"
+        endif
+        optionmenu: "Process_timing", process_timing
+            option: "Absolute Seconds (the transitions as entered)"
+            option: "Relative to Source"
+            option: "Relative to Planned Output"
+        positive: "Process_duration_percent", string$ (process_duration_percent)
+        comment: "Process timing scales Temporal Convergence and the quantization trajectory, not Range / Cell / Undercurrent."
+        boolean: "Trim_leading_engine_silence", trim_leading_engine_silence
+        boolean: "Trim_trailing_engine_silence", trim_trailing_engine_silence
+        comment: "Only silence the scheduler adds is trimmed; the source's own silences and decays stay."
+    oclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+    if oclick = 1
+        exitScript: "Cancelled."
+    elsif oclick = 2
+        @offlineStandards
+    endif
+endwhile
 if compositional_preset > 1
     cpModified = structure <> 1 or range_s <> cp_range_s or repetitions <> cp_repetitions
         ... or interval_s <> cp_interval_s or cell_s <> cp_cell_s or undercurrent_period_s <> cp_undercurrent_period_s
@@ -729,8 +1170,22 @@ if compositional_preset > 1
         cpModified = cpModified or response_strategy <> cp_response_strategy or activity_threshold_dB <> cp_activity_threshold_dB
             ... or maximum_wait_s <> cp_maximum_wait_s
     endif
+    cpModified = cpModified or quantization <> cp_quantization
+        ... or event_boundary_articulation <> cp_event_boundary_articulation or cell_release_ms <> cp_cell_release_ms
+        ... or (event_boundary_articulation = 5 and event_release_ms <> cp_event_release_ms)
+    if quantization > 1
+        cpModified = cpModified or grid_interval_s <> cp_grid_interval_s or grid_ratio <> cp_grid_ratio
+            ... or grid_phase <> cp_grid_phase or quantization_direction <> cp_quantization_direction
+            ... or quantization_trajectory <> cp_quantization_trajectory or start_strength <> cp_start_strength
+            ... or target_strength <> cp_target_strength or quantization_transition_s <> cp_quantization_transition_s
+        if quantization = 4
+            cpModified = cpModified or custom_grid_intervals$ <> cp_custom_grid_intervals$
+        endif
+    endif
     presetLabel$ = compositionName$ + if cpModified then " (modified)" else "" fi
     presetDesc$ = "selection " + selNames$[selection] + " | cell " + fixed$ (cell_s, 2) + " s | crescendo " + fixed$ (crescendo_dB, 1) + " dB"
+        ... + " | release event " + string$ (if event_boundary_articulation < 5 then articMs[event_boundary_articulation] else event_release_ms fi)
+        ... + " / cell " + string$ (cell_release_ms) + " ms"
 endif
 procWordUsed$ = procWord$[compositional_process]
 trajWord$ = if temporal_trajectory = 1 then "converge" else if temporal_trajectory = 2 then "diverge"
@@ -771,10 +1226,74 @@ elsif compositional_process = 4
         ... + fixed$ (maximum_wait_s, 1) + " s"
 endif
 
+# ---- v0.9 temporal articulation ----
+eventReleaseUsed = if event_boundary_articulation < 5 then articMs[event_boundary_articulation] else event_release_ms fi
+if eventReleaseUsed < 10 or eventReleaseUsed > 2000
+    exitScript: "Event_release_ms must lie between 10 ms (the anti-click edge) and 2000 ms."
+endif
+if cell_release_ms < 15 or cell_release_ms > 2000
+    exitScript: "Cell_release_ms must lie between 15 ms (the existing gate) and 2000 ms."
+endif
+articDesc$ = "event " + articName$[event_boundary_articulation] + " " + fixed$ (eventReleaseUsed, 0) + " ms, cell "
+    ... + if cell_release_ms <= 15 then "15 ms gate" else fixed$ (min (cell_release_ms, 1000 * cell_s), 0) + " ms"
+    ... + if cell_release_ms > 1000 * cell_s then " (limited to the cell)" else "" fi fi
+
 isLive = source = 1
 isSel = source = 2
 isDev = source = 3
 isChk = source = 4
+# ---- v0.9 temporal organisation: a short description, then the checks ----
+quantLabel$ = quantName$[quantization]
+quantDesc$ = ""
+if quantization > 1
+    if quantization = 2
+        quantDesc$ = "grid " + fixed$ (grid_interval_s, 3) + " s"
+    elsif quantization = 3
+        quantDesc$ = "grids " + fixed$ (grid_interval_s, 3) + " s x " + fixed$ (grid_ratio, 2) + "^(k-1)"
+    else
+        quantDesc$ = "grids " + custom_grid_intervals$ + " s"
+    endif
+    quantDesc$ = quantDesc$ + ", " + phaseWord$[grid_phase] + ", " + if quantization_direction = 1
+        ... then "forward" else "nearest" fi + ", " + qtrajName$[quantization_trajectory]
+    if quantization_trajectory = 1
+        quantDesc$ = quantDesc$ + " " + fixed$ (start_strength, 0) + " %"
+    else
+        quantDesc$ = quantDesc$ + " " + fixed$ (start_strength, 0) + " -> " + fixed$ (target_strength, 0)
+            ... + " % over " + fixed$ (quantization_transition_s, 0) + " s entered"
+    endif
+endif
+if quantization > 1 and (isLive or isSel)
+    if structure = 3
+        exitScript: "Quantization needs Structure Loop or Block." + newline$
+            ... + "The continuous delay reads one running memory at fixed distances: moving a return's onset" + newline$
+            ... + "would mean jumping the read position or changing the read speed - not done."
+    endif
+    if quantization = 4
+        qTok$ = replace$ (replace$ (custom_grid_intervals$, ",", " ", 0), ";", " ", 0)
+        qTok$ = replace_regex$ (replace_regex$ (qTok$, "^ +| +$", "", 0), " +", " ", 0)
+        qnTok = 0
+        if qTok$ <> ""
+            qnTok = 1 + length (replace_regex$ (qTok$, "[^ ]", "", 0))
+        endif
+        if qnTok <> repetitions
+            exitScript: "Custom Grids: " + string$ (qnTok) + " interval(s) entered for " + string$ (repetitions)
+                ... + " repetitions." + newline$ + "Enter exactly one interval per repetition (R1 first) - "
+                ... + "missing values are never filled in."
+        endif
+    endif
+    if start_strength < 0 or start_strength > 100 or target_strength < 0 or target_strength > 100
+        exitScript: "Start_strength and Target_strength are percentages: 0 ... 100."
+    endif
+    if quantization_trajectory = 2 and target_strength <= start_strength
+        exitScript: "Crystallization moves towards the grid: Target_strength (" + fixed$ (target_strength, 0)
+            ... + ") must be HIGHER than Start_strength (" + fixed$ (start_strength, 0) + ")."
+    elsif quantization_trajectory = 3 and target_strength >= start_strength
+        exitScript: "Dissolution moves towards free time: Target_strength (" + fixed$ (target_strength, 0)
+            ... + ") must be LOWER than Start_strength (" + fixed$ (start_strength, 0) + ")."
+    elsif quantization_trajectory > 3 and target_strength = start_strength
+        exitScript: qtrajName$[quantization_trajectory] + " needs Target_strength different from Start_strength."
+    endif
+endif
 # ---- v0.8: unsupported combinations are refused, never changed silently ----
 if (compositional_process = 3 or compositional_process = 4) and structure = 3 and (isLive or isSel)
     exitScript: processLabel$ + " needs Structure Loop or Block." + newline$
@@ -1061,6 +1580,47 @@ procedure writeCfgArgs: .file$
     appendFileLine: .file$, if saveDir$ = "" then "." else saveDir$ fi
     appendFileLine: .file$, "--preset-name"
     appendFileLine: .file$, presetLabel$
+    # v0.9 temporal organisation
+    appendFileLine: .file$, "--quant"
+    appendFileLine: .file$, quantWord$[quantization]
+    appendFileLine: .file$, "--grid"
+    appendFileLine: .file$, fixed$ (grid_interval_s, 5)
+    appendFileLine: .file$, "--grid-ratio"
+    appendFileLine: .file$, fixed$ (grid_ratio, 5)
+    appendFileLine: .file$, "--custom-grids"
+    appendFileLine: .file$, if quantization = 4 then custom_grid_intervals$ else "0.5" fi
+    appendFileLine: .file$, "--grid-phase"
+    appendFileLine: .file$, phaseWord$[grid_phase]
+    appendFileLine: .file$, "--quant-dir"
+    appendFileLine: .file$, if quantization_direction = 1 then "forward" else "nearest" fi
+    appendFileLine: .file$, "--q-traj"
+    appendFileLine: .file$, qtrajWord$[quantization_trajectory]
+    appendFileLine: .file$, "--q-start"
+    appendFileLine: .file$, fixed$ (start_strength, 3)
+    appendFileLine: .file$, "--q-target"
+    appendFileLine: .file$, fixed$ (target_strength, 3)
+    appendFileLine: .file$, "--q-transition"
+    appendFileLine: .file$, fixed$ (quantization_transition_s, 3)
+    # v0.9 offline composition (the live engine ignores these)
+    appendFileLine: .file$, "--out-mode"
+    appendFileLine: .file$, odWord$[offline_duration]
+    appendFileLine: .file$, "--target-out"
+    appendFileLine: .file$, fixed$ (target_output_duration_s, 3)
+    appendFileLine: .file$, "--fixed-overrun"
+    appendFileLine: .file$, fxWord$[if_returns_exceed_the_window]
+    appendFileLine: .file$, "--process-timing"
+    appendFileLine: .file$, ptWord$[process_timing]
+    appendFileLine: .file$, "--process-pct"
+    appendFileLine: .file$, fixed$ (process_duration_percent, 3)
+    appendFileLine: .file$, "--trim-lead"
+    appendFileLine: .file$, string$ (trim_leading_engine_silence)
+    appendFileLine: .file$, "--trim-trail"
+    appendFileLine: .file$, string$ (trim_trailing_engine_silence)
+    # v0.9 temporal articulation
+    appendFileLine: .file$, "--event-release-ms"
+    appendFileLine: .file$, fixed$ (eventReleaseUsed, 3)
+    appendFileLine: .file$, "--cell-release-ms"
+    appendFileLine: .file$, fixed$ (cell_release_ms, 3)
 endproc
 
 procedure safeRead: .path$
@@ -1177,6 +1737,102 @@ procedure splitBar: .s$
     .f$[.n] = .rest$
 endproc
 
+procedure splitList: .s$
+    # "a,b,c" -> .f$[1..n]  (v0.9 grids / phases)
+    .n = 0
+    .rest$ = .s$
+    if .rest$ <> ""
+        while index (.rest$, ",") > 0
+            .p = index (.rest$, ",")
+            .n += 1
+            .f$[.n] = left$ (.rest$, .p - 1)
+            .rest$ = mid$ (.rest$, .p + 1, length (.rest$) - .p)
+        endwhile
+        .n += 1
+        .f$[.n] = .rest$
+    endif
+endproc
+
+procedure planReport: .p$
+    # v0.9 the offline plan (before the render) - and what it adjusted
+    .v$ = extractLine$ (.p$, newline$ + "range_eff_s=")
+    .txt$ = "Bolero Delay Machine " + version$ + " - OFFLINE PLAN (before rendering)" + newline$
+        ... + "Source: " + srcName$ + "   " + extractLine$ (.p$, newline$ + "source_s=") + " s, "
+        ... + string$ (srcCh) + " channel(s) (mono mix), " + extractLine$ (.p$, newline$ + "sr=") + " Hz" + newline$
+    if structWord$ = "delay"
+        .txt$ = .txt$ + "Memory: continuous delay of " + fixed$ (range_s, 2) + " s" + newline$
+    else
+        .txt$ = .txt$ + "Memory: Range " + .v$ + " s (effective) -> " + extractLine$ (.p$, newline$ + "src_blocks=")
+            ... + " block(s), " + extractLine$ (.p$, newline$ + "blocks_complete=") + " complete, final block "
+            ... + extractLine$ (.p$, newline$ + "final_block_s=") + " s" + newline$
+    endif
+    .txt$ = .txt$ + "Repetition layers: " + string$ (repetitions) + "   |   process: " + processLabel$ + newline$
+        ... + "Quantization: " + quantLabel$
+    if quantization > 1
+        .txt$ = .txt$ + " - effective grid intervals " + replace$ (extractLine$ (.p$, newline$ + "grids="), ",", " / ", 0)
+            ... + " s"
+    endif
+    .txt$ = .txt$ + newline$ + "Process timing: " + ptName$[process_timing]
+        ... + if process_timing > 1 then " (" + fixed$ (process_duration_percent, 0) + " percent of "
+        ... + if process_timing = 2 then "the source" else "the planned output" fi + ")" else "" fi
+    .te$ = extractLine$ (.p$, newline$ + "transition_eff=")
+    .qe$ = extractLine$ (.p$, newline$ + "q_transition_eff=")
+    if .te$ <> ""
+        .txt$ = .txt$ + "   |   Temporal Convergence over " + .te$ + " s (entered "
+            ... + extractLine$ (.p$, newline$ + "transition_user=") + " s)"
+    endif
+    if .qe$ <> ""
+        .txt$ = .txt$ + "   |   quantization trajectory over " + .qe$ + " s (entered "
+            ... + extractLine$ (.p$, newline$ + "q_transition_user=") + " s)"
+    endif
+    if .te$ = "" and .qe$ = ""
+        .txt$ = .txt$ + "   |   no long-term trajectory to scale"
+    endif
+    if process_timing = 3 and (.te$ <> "" or .qe$ <> "")
+        .txt$ = .txt$ + newline$ + "  planned-output estimate: " + if extractLine$ (.p$, newline$ + "timing_converged=") = "1"
+            ... then "converged" else "NOT converged (closest used)" fi + " after "
+            ... + extractLine$ (.p$, newline$ + "timing_iterations=") + " step(s), residual "
+            ... + extractLine$ (.p$, newline$ + "timing_delta_s=") + " s"
+    endif
+    .txt$ = .txt$ + newline$ + "Output: " + odName$[offline_duration]
+    if offline_duration >= 3
+        .txt$ = .txt$ + ", requested " + fixed$ (target_output_duration_s, 2) + " s"
+    elsif offline_duration = 2
+        .txt$ = .txt$ + ", requested " + extractLine$ (.p$, newline$ + "source_s=") + " s (the source)"
+    endif
+    .txt$ = .txt$ + "  ->  expected " + extractLine$ (.p$, newline$ + "plan_planned_s=") + " s, memory tail "
+        ... + extractLine$ (.p$, newline$ + "plan_tail_s=") + " s after the source"
+        ... + newline$ + "  status: " + extractLine$ (.p$, newline$ + "plan_status=") + "   |   "
+        ... + extractLine$ (.p$, newline$ + "plan_kind=")
+    .c$ = extractLine$ (.p$, newline$ + "plan_constraint=")
+    if .c$ <> ""
+        .txt$ = .txt$ + newline$ + "  constraint: " + .c$
+    endif
+    # adjustments made by the planning - never silently
+    .adj$ = ""
+    .iu = number (extractLine$ (.p$, newline$ + "interval_user="))
+    .ie = number (extractLine$ (.p$, newline$ + "interval_eff="))
+    if .iu <> undefined and .ie <> undefined
+        if abs (.iu - .ie) > 1e-6
+            .adj$ = "ADJUSTED for the duration: Interval_s " + fixed$ (.iu, 3) + " -> " + fixed$ (.ie, 3) + " s"
+            .tu$ = extractLine$ (.p$, newline$ + "target_user=")
+            if .tu$ <> ""
+                .adj$ = .adj$ + ", Target_interval_s " + .tu$ + " -> " + extractLine$ (.p$, newline$ + "target_eff=") + " s"
+            endif
+            .adj$ = .adj$ + " (spacing scale " + extractLine$ (.p$, newline$ + "plan_scale=") + "; the sound is not changed)"
+        endif
+    endif
+    if .te$ <> "" or .qe$ <> ""
+        if process_timing > 1
+            .adj$ = .adj$ + if .adj$ <> "" then newline$ else "" fi + "ADJUSTED by Process timing: the transition durations above"
+                ... + " replace the entered ones for this render"
+        endif
+    endif
+    if .adj$ <> ""
+        .txt$ = .txt$ + newline$ + .adj$
+    endif
+endproc
+
 procedure importSaved: .sm$, .tag$
     # v0.8: the saved performance - report it, and read it into Praat when
     # it was finished cleanly and is not too large for memory
@@ -1273,6 +1929,19 @@ procedure processLine
             ... + ")   performer " + if .p$ = "active" then "##ACTIVE##" else .p$ fi
             ... + "  |  waiting: " + .w$ + "  |  released " + .ro$ + " gesture / " + .rs$ + " silence / "
             ... + stField.v$ + " forced"
+    endif
+    if quantization > 1
+        # v0.9 temporal organisation
+        @stField: "strength_now"
+        .sn$ = stField.v$
+        if index (.sn$, ",") > 0
+            .sn$ = left$ (.sn$, index (.sn$, ",") - 1)
+        endif
+        @stField: "q_moved"
+        .qm$ = stField.v$
+        @stField: "q_events"
+        .txt$ = .txt$ + "   |   ##QUANT## " + quantLabel$ + ": strength now " + .sn$ + " percent (R1), "
+            ... + .qm$ + " of " + stField.v$ + " returns moved"
     endif
     # second line: where the repetitions are heard, what is kept
     .col2$ = "{0.35, 0.20, 0.50}"
@@ -1509,6 +2178,14 @@ procedure drawBlock
                 endif
             endif
         endif
+        # v0.9 the state of this repetition's return (and its displacement)
+        @stField: "lane" + string$ (.k) + "_state"
+        .es$ = stField.v$
+        @stField: "lane" + string$ (.k) + "_shift"
+        .sh$ = stField.v$
+        if .es$ <> "" and .es$ <> "idle"
+            .state$ = .state$ + "   [" + .es$ + if quantization > 1 and .sh$ <> "" then ", moved " + .sh$ + " s" else "" fi + "]"
+        endif
         @stField: "lane" + string$ (.k) + "_name"
         @label: stField.v$
         .nmb$ = label.s$
@@ -1543,6 +2220,47 @@ procedure drawBlock
         ... + " by the selection   |   output " + .od$ + " dB, limiter " + stField.v$ + " dB"
     @gateLine
     @dtext: 50, 15.5, 9, "{0.45, 0.45, 0.52}", gateLine.txt$
+endproc
+
+procedure trajBars
+    # v0.9 the long-term processes, each on its own bar (actual engine state)
+    .x0 = 68
+    .x1 = 97
+    if compositional_process = 3
+        @stField: "progress"
+        .p = number (stField.v$)
+        @stField: "interval_now"
+        .iv$ = stField.v$
+        if .p <> undefined
+            demo Select inner viewport: 0, 100, 0, 100
+            demo Axes: 0, 100, 0, 100
+            demo Paint rectangle: "{1.00, 1.00, 1.00}", .x0, .x1, 9.5, 11
+            demo Paint rectangle: "{0.48, 0.36, 0.72}", .x0, .x0 + (.x1 - .x0) * max (0, min (1, .p / 100)), 9.5, 11
+            demo Colour: "{0.45, 0.45, 0.52}"
+            demo Draw rectangle: .x0, .x1, 9.5, 11
+            @ltext: .x0, 12.4, 8, "{0.35, 0.35, 0.50}", "TEMPORAL " + fixed$ (.p, 0) + " percent, spacing now " + .iv$ + " s"
+        endif
+    endif
+    if quantization > 1
+        @stField: "strength_now"
+        .sn$ = stField.v$
+        if index (.sn$, ",") > 0
+            .sn$ = left$ (.sn$, index (.sn$, ",") - 1)
+        endif
+        .q = number (.sn$)
+        @stField: "q_progress"
+        .qp$ = stField.v$
+        if .q <> undefined
+            demo Select inner viewport: 0, 100, 0, 100
+            demo Axes: 0, 100, 0, 100
+            demo Paint rectangle: "{1.00, 1.00, 1.00}", .x0, .x1, 4, 5.5
+            demo Paint rectangle: "{0.20, 0.40, 0.80}", .x0, .x0 + (.x1 - .x0) * max (0, min (1, .q / 100)), 4, 5.5
+            demo Colour: "{0.45, 0.45, 0.52}"
+            demo Draw rectangle: .x0, .x1, 4, 5.5
+            @ltext: .x0, 6.9, 8, "{0.35, 0.35, 0.50}", "QUANT strength R1 " + fixed$ (.q, 0) + " percent"
+                ... + if .qp$ <> "-" and .qp$ <> "" then ", trajectory " + .qp$ + " percent" else "" fi
+        endif
+    endif
 endproc
 
 procedure panText: .k
@@ -1621,6 +2339,7 @@ procedure drawLive: .stopping
         @drawReady
     elsif engineState$ = "running" and not .stopping and structWord$ <> "delay"
         @drawBlock
+        @trajBars
         @monitorLine
         @dtext: 50, 23, 9, if monitorLine.alarm then "{0.85, 0.20, 0.20}" else "{0.45, 0.45, 0.52}" fi,
             ... monitorLine.txt$
@@ -1844,8 +2563,53 @@ if isSel
     decFile$ = session$ + "/decisions.tsv"
     sumFile$ = session$ + "/summary.txt"
     argsFile$ = session$ + "/render_args.txt"
+    planFile$ = session$ + "/plan.txt"
+    planArgs$ = session$ + "/plan_args.txt"
     selectObject: srcSound
+    srcCh = Get number of channels
     Save as 32-bit WAV file: inWav$
+    # ---- v0.9: the plan first (nothing is rendered yet) ----
+    writeFileLine: planArgs$, "# Bolero Delay Machine plan arguments"
+    appendFileLine: planArgs$, "--input"
+    appendFileLine: planArgs$, inWav$
+    appendFileLine: planArgs$, "--out"
+    appendFileLine: planArgs$, planFile$
+    @writeCfgArgs: planArgs$
+    appendFileLine: planArgs$, "#end"
+    writeInfoLine: "Bolero Delay Machine " + version$ + " - planning..."
+    nocheck runSubprocess: python$, pyScript$, "plan", "--args-file", planArgs$
+    if not fileReadable (planFile$)
+        @cleanup
+        exitScript: "The offline plan failed (no output from bolero_delay.py)." + newline$
+            ... + "Test the engine in CMD:  python bolero_delay.py self-test"
+    endif
+    pl$ = newline$ + readFile$ (planFile$)
+    pErr$ = extractLine$ (pl$, newline$ + "error=")
+    if pErr$ <> ""
+        @cleanup
+        exitScript: "Bolero Delay Machine: " + pErr$
+    endif
+    @planReport: pl$
+    writeInfoLine: planReport.txt$ + newline$ + "rendering..."
+    # Fixed Duration: returns beyond the window - an explicit choice, never a silent cut
+    if offline_duration = 4 and extractLine$ (pl$, newline$ + "fixed_over=") = "1"
+        ... and if_returns_exceed_the_window = 1
+        fxClick = 1
+        beginPause: "Bolero Delay Machine " + version$ + " - Fixed Duration"
+            comment: "The returns end " + extractLine$ (pl$, newline$ + "fixed_over_s=") + " s after the "
+                ... + fixed$ (target_output_duration_s, 1) + " s window (planned "
+                ... + extractLine$ (pl$, newline$ + "plan_planned_s=") + " s)."
+            comment: "Nothing is cut unless you choose to:"
+            optionmenu: "Choice", 1
+                option: "Allow completion (the result is longer than the window)"
+                option: "Truncate at the boundary (10 ms fade)"
+        fxClick = endPause: "Cancel", "Render", 2, 1
+        if fxClick = 1
+            @cleanup
+            exitScript: "Cancelled - nothing rendered."
+        endif
+        if_returns_exceed_the_window = choice + 1
+    endif
     writeFileLine: argsFile$, "# Bolero Delay Machine render arguments"
     appendFileLine: argsFile$, "--input"
     appendFileLine: argsFile$, inWav$
@@ -1857,7 +2621,6 @@ if isSel
     appendFileLine: argsFile$, sumFile$
     @writeCfgArgs: argsFile$
     appendFileLine: argsFile$, "#end"
-    writeInfoLine: "Bolero Delay Machine " + version$ + " - rendering..."
     nocheck runSubprocess: python$, pyScript$, "render", "--args-file", argsFile$
     if fileReadable (sumFile$) and not fileReadable (outWav$)
         rErr$ = extractLine$ (newline$ + readFile$ (sumFile$), newline$ + "error=")
@@ -1880,13 +2643,21 @@ if isSel
         decTable = Read Table from tab-separated file: decFile$
         nDec = Get number of rows
     endif
-    # v0.8: the scheduled returns (Temporal / Responsive)
+    # v0.8: the scheduled returns (v0.9: every Loop / Block return offline)
     nEv = 0
     evTable = 0
     evFile$ = session$ + "/decisions_events.tsv"
     if fileReadable (evFile$)
         evTable = Read Table from tab-separated file: evFile$
         nEv = Get number of rows
+    endif
+    # v0.9: the long-term trajectories on the output timeline
+    nTr = 0
+    trTable = 0
+    trFile$ = session$ + "/decisions_traj.tsv"
+    if fileReadable (trFile$)
+        trTable = Read Table from tab-separated file: trFile$
+        nTr = Get number of rows
     endif
     selectObject: result
     nOutCh = Get number of channels
@@ -1902,12 +2673,16 @@ if isSel
     limDb$ = extractLine$ (sm$, newline$ + "limiter_min_db=")
     clipped$ = extractLine$ (sm$, newline$ + "clipped=")
     secs$ = extractLine$ (sm$, newline$ + "seconds=")
+    leadS = number (extractLine$ (sm$, newline$ + "lead_s="))
+    if leadS = undefined
+        leadS = 0
+    endif
     for k to repetitions
         ln$ = extractLine$ (sm$, newline$ + "lane" + string$ (k) + "=")
         b1 = index (ln$, "|")
         laneName$[k] = left$ (ln$, b1 - 1)
         rest$ = mid$ (ln$, b1 + 1, length (ln$) - b1)
-        laneDelay[k] = number (rest$)
+        laneDelay[k] = number (rest$) - leadS
         b2 = index (rest$, "|")
         rest$ = mid$ (rest$, b2 + 1, length (rest$) - b2)
         lanePass[k] = number (rest$)
@@ -1924,30 +2699,76 @@ if isSel
             laneCres[k] = number (rest$)
             laneForgot[k] = 0
         endif
+        laneGrid[k] = 0
+        lanePhase[k] = 0
     endfor
+    # v0.9 grids (seconds) of every repetition, for the figure
+    if quantization > 1
+        @splitList: extractLine$ (sm$, newline$ + "grids=")
+        for k to min (repetitions, splitList.n)
+            laneGrid[k] = number (splitList.f$[k])
+        endfor
+        @splitList: extractLine$ (sm$, newline$ + "phases=")
+        for k to min (repetitions, splitList.n)
+            lanePhase[k] = number (splitList.f$[k])
+        endfor
+    endif
 
     # ---- report ----
+    @planReport: sm$
     writeInfoLine: "Bolero Delay Machine " + version$
     appendInfoLine: "PRESET: ", presetLabel$, "   (", presetDesc$, ")"
     appendInfoLine: "Input: ", srcName$, "  (", fixed$ (tIn, 2), " s)"
     appendInfoLine: "Result: ", srcName$, "_bolero  (", fixed$ (tOut, 2), " s, ",
         ... if nOutCh = 2 then "stereo" else string$ (nOutCh) + " channels: repetition k = channel k" fi, ")"
     appendInfoLine: "PROCESS: ", processLabel$, if processDesc$ <> "" then "   (" + processDesc$ + ")" else "" fi
+    appendInfoLine: "ARTICULATION: ", articDesc$, "   (cell releases shaped ",
+        ... extractLine$ (sm$, newline$ + "cell_releases_shaped="), ", left to the gate ",
+        ... extractLine$ (sm$, newline$ + "cell_releases_gate="), ")"
+    appendInfoLine: "QUANTIZATION: ", quantLabel$, if quantDesc$ <> "" then "   (" + quantDesc$ + ")" else "" fi
+    if quantization > 1
+        appendInfoLine: "  returns moved ", extractLine$ (sm$, newline$ + "q_moved="), " of ",
+            ... extractLine$ (sm$, newline$ + "q_events="), ", mean displacement ",
+            ... extractLine$ (sm$, newline$ + "q_mean_shift_s="), " s, latest +",
+            ... extractLine$ (sm$, newline$ + "q_max_post_s="), " s, earliest -",
+            ... extractLine$ (sm$, newline$ + "q_max_adv_s="), " s; moved forward to stay legal: ",
+            ... extractLine$ (sm$, newline$ + "q_resolved=")
+    endif
     if compositional_process = 2
         appendInfoLine: "  forgotten: ", extractLine$ (sm$, newline$ + "forgotten_cells="), " cells; returns left out for good: ",
             ... extractLine$ (sm$, newline$ + "forgotten_heard=")
-    elsif compositional_process > 2
+    elsif compositional_process > 2 or nEv > 0
         appendInfoLine: "  returns scheduled: ", extractLine$ (sm$, newline$ + "events="),
             ... if compositional_process = 4 then "  (gesture " + extractLine$ (sm$, newline$ + "released_onset=")
             ... + ", silence " + extractLine$ (sm$, newline$ + "released_silence=") + ", forced "
-            ... + extractLine$ (sm$, newline$ + "released_forced=") + ")" else "" fi
+            ... + extractLine$ (sm$, newline$ + "released_forced=") + ", after the source "
+            ... + extractLine$ (sm$, newline$ + "released_exhausted=") + ")" else "" fi
+    endif
+    appendInfoLine: "DURATION: ", odName$[offline_duration], " - source ", fixed$ (tIn, 2), " s -> result ",
+        ... fixed$ (tOut, 2), " s  (", extractLine$ (sm$, newline$ + "plan_status="), ")"
+    appendInfoLine: "  engine silence trimmed: start ", extractLine$ (sm$, newline$ + "trim_leading_s="),
+        ... " s, end ", extractLine$ (sm$, newline$ + "trim_trailing_s="), " s;  memory tail after the source ",
+        ... extractLine$ (sm$, newline$ + "memory_tail_s="), " s"
+    if offline_duration = 4
+        appendInfoLine: "  Fixed Duration ", fixed$ (target_output_duration_s, 2), " s: truncated ",
+            ... extractLine$ (sm$, newline$ + "fixed_truncated_s="), " s, completed beyond ",
+            ... extractLine$ (sm$, newline$ + "fixed_completed_beyond_s="), " s, silence added ",
+            ... extractLine$ (sm$, newline$ + "fixed_padded_s="), " s"
+    endif
+    if extractLine$ (sm$, newline$ + "plan_constraint=") <> ""
+        appendInfoLine: "  constraint: ", extractLine$ (sm$, newline$ + "plan_constraint=")
+    endif
+    if planReport.adj$ <> ""
+        appendInfoLine: planReport.adj$
     endif
     appendInfoLine: "Form: memory ", fixed$ (range_s, 1), " s, ", repetitions, " repetitions every ",
         ... fixed$ (ivUsed, 3), " s", if abs (ivUsed - interval_s) > 1e-6 then "  (requested " + fixed$ (interval_s, 3)
-        ... + " s: k x Interval must fit into the memory)" else "" fi
+        ... + " s" + if offline_duration = 2 or offline_duration = 3 then ", scaled to fit the duration)" else
+        ... ": k x Interval must fit into the memory)" fi else "" fi
     if structWord$ = "loop"
-        appendInfoLine: "Loop: the Sound cut into ", extractLine$ (sm$, newline$ + "blocks="), " blocks of ",
-            ... fixed$ (blockS, 2), " s; each block played by R1 .. R", repetitions,
+        appendInfoLine: "Loop: the Sound cut into ", extractLine$ (sm$, newline$ + "src_blocks="), " blocks of ",
+            ... fixed$ (blockS, 2), " s (the last one ", extractLine$ (sm$, newline$ + "final_block_s="),
+            ... " s if incomplete); each block played by R1 .. R", repetitions,
             ... ", R k starting ", fixed$ (blockS, 2), " + (k-1) x ", fixed$ (ivUsed, 2), " s after the block"
         appendInfoLine: "Block gains: ", extractLine$ (sm$, newline$ + "block_gain_db="), " dB",
             ... if normalize_level then " (session level of the material, -26 dBFS RMS at 0 dB; <= +3 dB per block)" else " (normalisation off)" fi
@@ -1962,9 +2783,8 @@ if isSel
     appendInfoLine: "Selection: ", selWord$, "   (no processing)   cell ", fixed$ (cell_s, 2),
         ... " s   crescendo ", fixed$ (crescendo_dB, 1), " dB   seed ", seedUsed$
     for k to repetitions
-        when$ = "delay " + fixed$ (laneDelay[k], 2) + " s"
+        when$ = "delay " + fixed$ (laneDelay[k] + leadS, 2) + " s"
         if nEv > 0
-            # v0.8: scheduled returns - the first one and how many
             nK = 0
             tK = 1e9
             for i to nEv
@@ -1976,7 +2796,8 @@ if isSel
                     tK = min (tK, tOnK)
                 endif
             endfor
-            when$ = string$ (nK) + " returns, the first at " + if nK > 0 then fixed$ (tK, 2) else "-" fi + " s"
+            when$ = string$ (nK) + " returns, the first at " + if nK > 0 then fixed$ (tK, 2) else "-" fi
+                ... + " s" + if quantization > 1 then ", grid " + fixed$ (laneGrid[k], 3) + " s" else "" fi
         endif
         appendInfoLine: "  R", k, " ", laneName$[k], ": ", when$, ", ",
             ... fixed$ (laneCres[k], 1), " dB, ", lanePass[k], " cells sound, ", laneBlock[k], " held back",
@@ -1990,21 +2811,26 @@ if isSel
     appendInfoLine: "Output peak ", fixed$ (peak, 3), ", limiter max reduction ", limDb$, " dB (active ",
         ... extractLine$ (sm$, newline$ + "limiter_share_pct="), " % of the time), clipped samples ",
         ... clipped$, ", engine ", secs$, " s"
+    appendInfoLine: "Times in the figure and the logs are on the result's timeline (",
+        ... fixed$ (leadS, 2), " s of engine silence before it were trimmed)."
+    appendInfoLine: ""
+    appendInfoLine: replace$ (planReport.txt$, "OFFLINE PLAN (before rendering)", "OFFLINE PLAN (as rendered)", 1)
 
     # ---- figure ----
     if draw_visualization
         Erase all
         nR = repetitions
         hLanes = 0.30 * nR
-        yT = 0
         yIn0 = 0.75
         yIn1 = 1.85
         yL0 = 2.25
         yL1 = yL0 + hLanes
-        yO0 = yL1 + 0.40
+        yP0 = yL1 + 0.42
+        yP1 = yP0 + 0.85
+        yO0 = yP1 + 0.42
         yO1 = yO0 + 1.20
         yS0 = yO1 + 0.55
-        yS1 = yS0 + 0.95 + 0.14 * ceiling (nR / 3)
+        yS1 = yS0 + 1.10 + 0.14 * ceiling (nR / 3)
         # title
         Font size: 13
         Select inner viewport: 0, 8, 0, 0.6
@@ -2015,19 +2841,24 @@ if isSel
         Font size: 7
         Select inner viewport: 0, 8, 0, 0.6
         Axes: 0, 1, 0, 1
+        @label: presetLabel$
+        plLab$ = label.s$
         Text: 0.5, "centre", 0.18, "half", if structWord$ = "delay" then "memory " else "block " fi + fixed$ (range_s, 0) + " s   |   " + string$ (nR)
             ... + " repetitions every " + fixed$ (ivUsed, 2) + " s   |   " + structWord$ + "   |   ##preset: "
-            ... + presetLabel$ + "##   |   selection: " + selWord$ + "   |   no processing   |   seed " + seedUsed$
-        # input
+            ... + plLab$ + "##   |   selection: " + selWord$ + "   |   quantization: " + quantLabel$ + "   |   seed " + seedUsed$
+        # input: on the result's timeline (source time - the trimmed lead)
         selectObject: srcSound
         mx = Get maximum: 0, 0, "None"
         mn = Get minimum: 0, 0, "None"
         rgIn = max (abs (mx), abs (mn), 1e-6)
-        Font size: 7
-        Select inner viewport: 0.6, 0.6 + 7.1 * tIn / tOut, yIn0, yIn1
-        Axes: 0, tIn, -rgIn, rgIn
-        Colour: "{0.35, 0.35, 0.50}"
-        Draw: 0, 0, -rgIn, rgIn, "no", "curve"
+        visIn = min (tIn, leadS + tOut) - leadS
+        if visIn > 0.001
+            Font size: 7
+            Select inner viewport: 0.6, 0.6 + 7.1 * visIn / tOut, yIn0, yIn1
+            Axes: leadS, leadS + visIn, -rgIn, rgIn
+            Colour: "{0.35, 0.35, 0.50}"
+            Draw: leadS, leadS + visIn, -rgIn, rgIn, "no", "curve"
+        endif
         Font size: 7
         Select inner viewport: 0.6, 7.7, yIn0, yIn1
         Axes: 0, tOut, 0, 1
@@ -2043,6 +2874,10 @@ if isSel
             inTitle$ = "##Input## (cut into blocks of " + fixed$ (blockS, 1) + " s; every block climbs R1 -> R"
                 ... + string$ (repetitions) + ")"
         endif
+        if leadS > 0.0005
+            inTitle$ = inTitle$ + "  -  the result starts " + fixed$ (leadS, 2) + " s into the source"
+                ... + if visIn <= 0.001 then " (after the source has ended)" else "" fi
+        endif
         Text top: "no", inTitle$
         Font size: 7
         Select inner viewport: 0.6, 7.7, yIn0, yIn1
@@ -2053,6 +2888,25 @@ if isSel
         Select inner viewport: 0.6, 7.7, yL0, yL1
         Axes: 0, tOut, 0, nR
         Paint rectangle: "{1.00, 1.00, 1.00}", 0, tOut, 0, nR
+        gridNote$ = ""
+        if quantization = 2 and laneGrid[1] > 0
+            # Shared Grid: one common background grid
+            if 7.1 * laneGrid[1] / tOut >= 0.04
+                Font size: 7
+                Select inner viewport: 0.6, 7.7, yL0, yL1
+                Axes: 0, tOut, 0, nR
+                Colour: "{0.84, 0.84, 0.90}"
+                Line width: 1
+                n0 = ceiling ((leadS - lanePhase[1]) / laneGrid[1])
+                n1 = floor ((leadS + tOut - lanePhase[1]) / laneGrid[1])
+                for n from n0 to n1
+                    gx = lanePhase[1] + n * laneGrid[1] - leadS
+                    Draw line: gx, 0, gx, nR
+                endfor
+            else
+                gridNote$ = " (grid too fine to draw)"
+            endif
+        endif
         for i to nDec
             selectObject: decTable
             k = Get value: i, "lane"
@@ -2070,19 +2924,58 @@ if isSel
                 else
                     col$ = "{0.86, 0.86, 0.86}"
                 endif
-                Paint rectangle: col$, t0, min (t1, tOut), nR - k + 0.14, nR - k + 0.86
+                Font size: 7
+                Select inner viewport: 0.6, 7.7, yL0, yL1
+                Axes: 0, tOut, 0, nR
+                Paint rectangle: col$, max (0, t0), min (t1, tOut), nR - k + 0.14, nR - k + 0.86
             endif
         endfor
-        # v0.8: each scheduled return marked where it begins
+        # Independent / Custom: each repetition its own grid (ticks along its lane)
+        if quantization > 2
+            for k to nR
+                if laneGrid[k] > 0
+                    if 7.1 * laneGrid[k] / tOut >= 0.04
+                        Font size: 7
+                        Select inner viewport: 0.6, 7.7, yL0, yL1
+                        Axes: 0, tOut, 0, nR
+                        @laneColour: k
+                        Colour: laneColour.c$
+                        Line width: 1
+                        n0 = ceiling ((leadS - lanePhase[k]) / laneGrid[k])
+                        n1 = floor ((leadS + tOut - lanePhase[k]) / laneGrid[k])
+                        for n from n0 to n1
+                            gx = lanePhase[k] + n * laneGrid[k] - leadS
+                            Draw line: gx, nR - k + 0.01, gx, nR - k + 0.13
+                        endfor
+                    else
+                        gridNote$ = " (fine grids not drawn)"
+                    endif
+                endif
+            endfor
+        endif
+        # every return: nominal onset (dotted grey), displacement, actual onset (lane colour)
         for i to nEv
             selectObject: evTable
             k = Get value: i, "repetition"
             tOn = Get value: i, "onset_s"
+            tNom = Get value: i, "nominal_s"
+            snd = Get value: i, "sounded"
             if k <= nR and tOn < tOut
+                Font size: 7
                 Select inner viewport: 0.6, 7.7, yL0, yL1
                 Axes: 0, tOut, 0, nR
+                if quantization > 1 and abs (tNom - tOn) > 0.0005 and tNom >= 0 and tNom <= tOut
+                    Colour: "{0.45, 0.45, 0.52}"
+                    Dotted line
+                    Line width: 1
+                    Draw line: tNom, nR - k + 0.10, tNom, nR - k + 0.90
+                    Solid line
+                    @laneColour: k
+                    Colour: laneColour.c$
+                    Draw line: tNom, nR - k + 0.50, tOn, nR - k + 0.50
+                endif
                 @laneColour: k
-                Colour: laneColour.c$
+                Colour: if snd = 1 then laneColour.c$ else "{0.70, 0.70, 0.72}" fi
                 Line width: 1.5
                 Draw line: tOn, nR - k + 0.05, tOn, nR - k + 0.95
                 Line width: 1
@@ -2095,7 +2988,7 @@ if isSel
             @laneColour: k
             Colour: laneColour.c$
             Line width: 1.5
-            if nEv = 0
+            if nEv = 0 and laneDelay[k] >= 0
                 Draw line: laneDelay[k], nR - k + 0.05, laneDelay[k], nR - k + 0.95
             endif
             Line width: 1
@@ -2104,6 +2997,7 @@ if isSel
             Axes: 0, tOut, 0, nR
             Colour: laneColour.c$
             Text: 0.004 * tOut, "left", nR - k + 0.5, "half", "##R" + string$ (k) + "##"
+                ... + if quantization > 2 then " " + fixed$ (laneGrid[k], 2) + " s" else "" fi
         endfor
         Font size: 7
         Select inner viewport: 0.6, 7.7, yL0, yL1
@@ -2113,11 +3007,115 @@ if isSel
         Font size: 7
         Select inner viewport: 0.6, 7.7, yL0, yL1
         Axes: 0, tOut, 0, nR
-        Text top: "no", "##Repetitions## - each cell as it sounds (colour) or is held back by the selection (grey)"
+        Text top: "no", "##Repetitions## - colour = sounds, grey = held back"
+            ... + if quantization > 1 then "; dotted = nominal onset, bar = actual onset"
+            ... + if quantization = 2 then ", background = shared grid" else ", ticks = own grid" fi
+            ... else "" fi + gridNote$
         Font size: 7
         Select inner viewport: 0.6, 7.7, yL0, yL1
         Axes: 0, 1, 0, 1
         Text special: -0.035, "centre", 0.5, "bottom", "Helvetica", 7, "90", "Repetitions"
+        # long-term processes: trajectories, source progress, memory tail
+        srcEnd = min (tOut, max (0, tIn - leadS))
+        Font size: 7
+        Select inner viewport: 0.6, 7.7, yP0, yP1
+        Axes: 0, tOut, 0, 1
+        Paint rectangle: "{1.00, 1.00, 1.00}", 0, tOut, 0, 1
+        if srcEnd > 0
+            Paint rectangle: "{0.80, 0.87, 0.80}", 0, srcEnd, 0, 0.14
+        endif
+        if srcEnd < tOut
+            Paint rectangle: "{0.93, 0.89, 0.82}", srcEnd, tOut, 0, 0.14
+        endif
+        Font size: 7
+        Select inner viewport: 0.6, 7.7, yP0, yP1
+        Axes: 0, tOut, 0, 1
+        Colour: "{0.45, 0.45, 0.52}"
+        Line width: 1
+        Draw line: 0, 0.20, tOut, 0.20
+        Draw line: 0, 0.95, tOut, 0.95
+        if srcEnd > 0 and srcEnd < tOut
+            Colour: "{0.25, 0.45, 0.25}"
+            Line width: 2
+            Draw line: srcEnd, 0, srcEnd, 1
+            Line width: 1
+        endif
+        trNote$ = ""
+        if nTr > 1
+            # the temporal spacing (Temporal Convergence), scaled to its own range
+            if compositional_process = 3
+                selectObject: trTable
+                ivMin = Get minimum: "interval_s"
+                ivMax = Get maximum: "interval_s"
+                ivSpan = max (ivMax - ivMin, 1e-6)
+                Font size: 7
+                Select inner viewport: 0.6, 7.7, yP0, yP1
+                Axes: 0, tOut, 0, 1
+                Colour: "{0.48, 0.36, 0.72}"
+                Line width: 2
+                Dashed line
+                for i from 2 to nTr
+                    selectObject: trTable
+                    xa = Get value: i - 1, "time_s"
+                    xb = Get value: i, "time_s"
+                    va = Get value: i - 1, "interval_s"
+                    vb = Get value: i, "interval_s"
+                    Draw line: xa, 0.22 + 0.71 * (va - ivMin) / ivSpan, xb, 0.22 + 0.71 * (vb - ivMin) / ivSpan
+                endfor
+                Solid line
+                Line width: 1
+                trNote$ = trNote$ + "dashed: spacing " + fixed$ (ivMax, 2) + " ... " + fixed$ (ivMin, 2) + " s   "
+            endif
+            # the quantization strength (0 ... 100 %), R1 - and R2 when they compete
+            if quantization > 1
+                nCurve = if quantization_trajectory = 5 and nR > 1 then 2 else 1 fi
+                for kc to nCurve
+                    @laneColour: kc
+                    Font size: 7
+                    Select inner viewport: 0.6, 7.7, yP0, yP1
+                    Axes: 0, tOut, 0, 1
+                    Colour: if nCurve = 1 then "{0.20, 0.20, 0.30}" else laneColour.c$ fi
+                    Line width: 2
+                    for i from 2 to nTr
+                        selectObject: trTable
+                        xa = Get value: i - 1, "time_s"
+                        xb = Get value: i, "time_s"
+                        va = Get value: i - 1, "strength" + string$ (kc)
+                        vb = Get value: i, "strength" + string$ (kc)
+                        Draw line: xa, 0.22 + 0.71 * va / 100, xb, 0.22 + 0.71 * vb / 100
+                    endfor
+                    Line width: 1
+                endfor
+                trNote$ = trNote$ + "solid: quantization strength 0 ... 100 percent" + if nCurve = 2 then
+                    ... " (R1 = odd, R2 = even repetitions)" else "" fi
+            endif
+        endif
+        Font size: 6
+        Select inner viewport: 0.6, 7.7, yP0, yP1
+        Axes: 0, tOut, 0, 1
+        Colour: "{0.25, 0.25, 0.35}"
+        if srcEnd > 0.06 * tOut
+            Text: 0.004 * tOut, "left", 0.07, "half", "source active"
+        endif
+        if tOut - srcEnd > 0.12 * tOut
+            Text: srcEnd + 0.004 * tOut, "left", 0.07, "half", "source exhausted - memory tail"
+        endif
+        if offline_duration = 1
+            Text: 0.996 * tOut, "right", 0.07, "half", "natural completion"
+        endif
+        Font size: 7
+        Select inner viewport: 0.6, 7.7, yP0, yP1
+        Axes: 0, tOut, 0, 1
+        Colour: "{0.00, 0.00, 0.00}"
+        Draw inner box
+        Font size: 7
+        Select inner viewport: 0.6, 7.7, yP0, yP1
+        Axes: 0, tOut, 0, 1
+        Text top: "no", "##Long-term processes## - " + if trNote$ = "" then "no long-term trajectory in this setting" else trNote$ fi
+        Font size: 7
+        Select inner viewport: 0.6, 7.7, yP0, yP1
+        Axes: 0, 1, 0, 1
+        Text special: -0.035, "centre", 0.5, "bottom", "Helvetica", 7, "90", "Process"
         # output
         selectObject: result
         mx = Get maximum: 0, 0, "None"
@@ -2130,8 +3128,6 @@ if isSel
             Colour: "{0.20, 0.40, 0.80}"
             Draw: 0, 0, -rgOut, rgOut, "no", "curve"
         else
-            # v0.8.1 discrete: one strip per output channel, in its
-            # repetition's colour, labelled with the channel it feeds
             for ch to nOutCh
                 selectObject: result
                 chSnd = Extract one channel: ch
@@ -2162,12 +3158,16 @@ if isSel
             tick = 2
         elsif tOut <= 70
             tick = 5
+        elsif tOut > 400
+            tick = 60
+        elsif tOut > 160
+            tick = 20
         endif
         Font size: 7
         Select inner viewport: 0.6, 7.7, yO0, yO1
         Axes: 0, tOut, 0, 1
         Marks bottom every: 1, tick, "yes", "yes", "no"
-        Text bottom: "yes", "Time (s)"
+        Text bottom: "yes", "Time (s), on the result's timeline"
         Text top: "no", if nOutCh = 2 then "##Output## (stereo: left above, right below)"
             ... else "##Output## (discrete: " + string$ (nOutCh) + " channels, R k on output k, unpanned"
             ... + if dry_level_dB > -60 then "; the source (Dry_level_dB " + fixed$ (dry_level_dB, 0)
@@ -2181,14 +3181,14 @@ if isSel
         Select inner viewport: 0.6, 7.7, yS0, yS1
         Axes: 0, 1, 0, 1
         Paint rectangle: "{0.94, 0.94, 0.94}", 0, 1, 0, 1
-        nLines = 3 + ceiling (nR / 3)
+        nLines = 5 + ceiling (nR / 3)
         dy = 1 / (nLines + 1)
         Font size: 7
         Select inner viewport: 0.6, 7.7, yS0, yS1
         Axes: 0, 1, 0, 1
         Colour: "{0.20, 0.20, 0.30}"
         Text: 0.02, "left", 1 - dy, "half", "##Summary##   input " + fixed$ (tIn, 2) + " s  ->  output "
-            ... + fixed$ (tOut, 2) + " s   |   cell " + fixed$ (cell_s, 2) + " s   |   R1 "
+            ... + fixed$ (tOut, 2) + " s (" + odName$[offline_duration] + ")   |   cell " + fixed$ (cell_s, 2) + " s   |   R1 "
             ... + fixed$ (laneCres[1], 1) + " dB ... R" + string$ (nR) + " " + fixed$ (laneCres[nR], 1)
             ... + " dB   |   density " + fixed$ (density_compensation, 2)
         for k to nR
@@ -2203,10 +3203,21 @@ if isSel
                 ... + if laneForgot[k] > 0 then " / " + fixed$ (laneForgot[k], 0) + " forgotten" else "" fi
         endfor
         Colour: "{0.20, 0.20, 0.30}"
+        Text: 0.02, "left", 1 - (nLines - 3) * dy, "half", "Engine silence trimmed: start "
+            ... + extractLine$ (sm$, newline$ + "trim_leading_s=") + " s, end "
+            ... + extractLine$ (sm$, newline$ + "trim_trailing_s=") + " s   |   memory tail after the source "
+            ... + extractLine$ (sm$, newline$ + "memory_tail_s=") + " s   |   blocks "
+            ... + extractLine$ (sm$, newline$ + "src_blocks=") + ", final block "
+            ... + extractLine$ (sm$, newline$ + "final_block_s=") + " s"
+        @label: quantDesc$
+        Text: 0.02, "left", 1 - (nLines - 2) * dy, "half", "Quantization: " + quantLabel$
+            ... + if quantization > 1 then " (" + label.s$ + ")  -  " + extractLine$ (sm$, newline$ + "q_moved=")
+            ... + " of " + extractLine$ (sm$, newline$ + "q_events=") + " returns moved, mean "
+            ... + extractLine$ (sm$, newline$ + "q_mean_shift_s=") + " s" else "" fi
         Text: 0.02, "left", 1 - (nLines - 1) * dy, "half", "Output peak " + fixed$ (peak, 3)
             ... + "   |   limiter max reduction " + limDb$ + " dB   |   clipped samples " + clipped$
         Text: 0.02, "left", 1 - nLines * dy, "half", "Silent cells are not drawn (nothing to select).  "
-            ... + if nEv > 0 then "Vertical lines: where each scheduled return begins (" + processLabel$ + ")."
+            ... + if nEv > 0 then "Vertical bars: where each return begins (grey: it stayed silent)."
             ... else "Vertical lines: where each repetition enters ("
             ... + if structWord$ = "delay" then "k x Interval)." else "Range + (k-1) x Interval after block 1)." fi fi
             ... + if compositional_process = 2 then "  Dark red: forgotten (never returns)." else "" fi
@@ -2222,6 +3233,9 @@ if isSel
     endif
     if evTable
         removeObject: evTable
+    endif
+    if trTable
+        removeObject: trTable
     endif
     if save_performance > 1
         @importSaved: sm$, "offline"
@@ -2425,6 +3439,8 @@ if save_performance > 1
 endif
 final$ = "Bolero Delay Machine " + version$ + " - " + if engineState$ = "error" then "STOPPED - ERROR" else "STOPPED" fi
     ... + newline$ + "PRESET: " + presetLabel$ + "   (" + presetDesc$ + ")" + newline$
+    ... + "QUANTIZATION: " + quantLabel$ + if quantDesc$ <> "" then " (" + quantDesc$ + ")" else "" fi
+    ... + "   |   ARTICULATION: " + articDesc$ + newline$
     ... + "PROCESS: " + processLabel$ + if processDesc$ <> "" then "   (" + processDesc$ + ")" else "" fi
     ... + "   |   OUTPUT: " + if output_routing = 2 then "discrete " + string$ (repetitions) + " channels" else "stereo" fi
     ... + newline$ + savedReport$ + extractLine$ (st$, newline$ + "message=") + newline$ + cleanupReport$ + newline$ + newline$

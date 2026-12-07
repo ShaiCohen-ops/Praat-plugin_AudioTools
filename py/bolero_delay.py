@@ -4,8 +4,39 @@
 # Script:      bolero_delay.py
 # Author:      Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
-# Version:     0.5.0 (2026) - leakage protection of the recording, stereo spread
+# Version:     0.9.0 (2026) - temporal organisation (repetition-onset quantization),
+#              duration-aware offline composition
 #
+# Changelog v0.9.0 (from v0.8.1):
+#   QUANTIZATION (--quant off | shared | independent | custom; Loop / Block,
+#     any process and selection; off = v0.8.1 sample for sample): a layer
+#     between the nominal schedule and playback moves each return's ONSET
+#     toward a grid - onset = t + a (q - t), sample-exact; duration, speed,
+#     material, repetition identity, gains and routing unchanged.  Grids on
+#     session time; phase aligned / distributed / seeded; forward / nearest;
+#     never before the block is recorded nor before a Responsive release
+#     (an onset that would be is moved to the next legal grid position).
+#     Nominal onsets are chained from nominal onsets (no drift); Responsive
+#     chains from the release.  Strength: static, crystallize, dissolve,
+#     arch, competing (raised cosine, own transition).  The continuous delay
+#     refuses it.  Standard / Forgetting with quantization are played as
+#     scheduled events (the same decisions and samples).
+#   OFFLINE: render = plan, then a duration-aware render: the source ends
+#     the recording (no zero blocks), a final partial block is a valid
+#     block, the render ends when every return is resolved and finished
+#     (--out-mode natural; match / fit scale the spacing, fixed asks /
+#     completes / truncates with a 10 ms fade; legacy = v0.8.1 exactly).
+#     --process-timing absolute | source | output (bounded bisection) scales
+#     Temporal Convergence and the quantization trajectory, proportions
+#     kept.  Engine silence trimmed by event boundaries, the same cut for
+#     result, saved mix and saved repetitions.  New command "plan".  Logs:
+#     *_events.tsv (nominal / actual onset, displacement, strength, grid,
+#     sounded), *_traj.tsv (trajectories on the output timeline).
+#   Responsive offline: after the source ends no performer can act - due
+#     returns are released at once ('exhausted'; release gap kept).
+#   Self-test: 121 checks (87 earlier ones unchanged, run on --out-mode legacy).
+#
+# Changelog v0.5.0 (from v0.4.0):
 # Changelog v0.5.0 (from v0.4.0):
 #   NEW leakage protection (live; --gate-mode adaptive | off, default
 #     adaptive): raised_cosine, Ring, the v0.4.13 EchoGate (constants +
@@ -128,7 +159,7 @@ import threading
 import time
 
 T_PROCESS_START = time.perf_counter()
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 SESSION_PREFIX = "AudioTools_BD_"
 HEARTBEAT_TIMEOUT_S = 20.0
 SHIFT_WINDOW_S = 0.06          # margins only (v0.1 uses the phase vocoder)
@@ -289,6 +320,92 @@ class Config:
         self.save_mode = str(g("save_mode", "off"))
         self.save_dir = str(g("save_dir", "") or "")
         self.nch = self.reps if self.routing == "discrete" else 2
+        # ---- v0.9 temporal organisation: repetition-onset quantization ----
+        self.quant = str(g("quant", "off"))
+        self.grid = float(g("grid", 0.5))
+        self.grid_ratio = float(g("grid_ratio", 1.3))
+        self.custom_grids = str(g("custom_grids", "") or "")
+        self.grid_phase = str(g("grid_phase", "aligned"))
+        self.quant_dir = str(g("quant_dir", "forward"))
+        self.q_traj = str(g("q_traj", "static"))
+        self.q_raw = (float(g("q_start", 65.0)), float(g("q_target", 100.0)))
+        self.q_start = clamp(self.q_raw[0], 0.0, 100.0) / 100.0
+        self.q_target = clamp(self.q_raw[1], 0.0, 100.0) / 100.0
+        self.q_transition = max(1.0, float(g("q_transition", 300.0)))
+        # ---- v0.9 offline composition (render only; live ignores these) ----
+        self.out_mode = str(g("out_mode", "natural"))
+        self.target_out = float(g("target_out", 0.0))
+        self.fixed_overrun = str(g("fixed_overrun", "ask"))
+        self.proc_timing = str(g("process_timing", "source"))
+        self.proc_pct = float(g("process_pct", 100.0))
+        self.trim_lead = int(g("trim_lead", 1))
+        self.trim_trail = int(g("trim_trail", 1))
+        # ---- v0.9 temporal articulation (live and offline) ----
+        # Event_release_ms: how a return that is cut ends (10 ms = the v0.8
+        # anti-click edge).  Cell_release_ms: how a sounding cell stops when
+        # the next one is held back / forgotten (15 ms = the v0.8 gate).
+        self.event_release = float(g("event_release_ms", 1000.0 * EDGE_S)) / 1000.0
+        self.cell_release = float(g("cell_release_ms", 1000.0 * GATE_RAMP_S)) / 1000.0
+        # the transitions as the user gave them; the offline planner may
+        # replace self.transition / self.q_transition by effective values
+        self.transition_abs = self.transition
+        self.q_transition_abs = self.q_transition
+        self.interval_user, self.target_user = self.interval, self.target
+        self.grid_error = ""
+        self.grids, self.phases = self._make_grids()
+
+    # ---------------- v0.9 grids ----------------
+    def _make_grids(self):
+        """the grid interval and phase of every repetition layer (seconds),
+        fixed for the whole session (a stable grid)"""
+        R = self.reps
+        if self.quant == "shared":
+            G = [self.grid] * R
+        elif self.quant == "independent":
+            G = [self.grid * self.grid_ratio ** (k - 1) for k in range(1, R + 1)]
+        elif self.quant == "custom":
+            txt = self.custom_grids.replace(",", " ").replace(";", " ").split()
+            vals = []
+            for w in txt:
+                try:
+                    vals.append(float(w))
+                except ValueError:
+                    self.grid_error = "Custom_grid_intervals: '%s' is not a number" % w
+                    return [], []
+            if len(vals) != R:
+                # never substituted or repeated silently
+                self.grid_error = ("Custom_grid_intervals: %d value(s) given for %d repetitions - "
+                                   "give exactly one interval per repetition" % (len(vals), R))
+                return [], []
+            G = vals
+        else:
+            return [], []
+        if self.grid_phase == "distributed":
+            P = [G[k] * k / float(R) for k in range(R)]
+        elif self.grid_phase == "seeded":
+            import numpy as np
+            P = [G[k] * float(np.random.default_rng([self.seed, 9091, k + 1]).random())
+                 for k in range(R)]
+        else:
+            P = [0.0] * R
+        return G, P
+
+    def q_strength(self, t_s, k):
+        """v0.9 quantization strength (0..1) of repetition k for an event
+        whose NOMINAL onset is t_s seconds after START.  Raised-cosine paths
+        as in Temporal Convergence, on their own transition duration."""
+        if self.quant == "off":
+            return 0.0
+        a, b = self.q_start, self.q_target
+        if self.q_traj == "static":
+            return a
+        u = clamp(t_s / self.q_transition, 0.0, 1.0)
+        if self.q_traj == "arch":
+            u = 2.0 * u if u <= 0.5 else 2.0 - 2.0 * u
+        w = 0.5 - 0.5 * math.cos(math.pi * u)
+        if self.q_traj == "competing" and k % 2 == 0:
+            return b + (a - b) * w           # R2, R4, R6: the opposite direction
+        return a + (b - a) * w
 
     def errors(self):
         """v0.8: combinations that are rejected explicitly (never changed
@@ -321,7 +438,76 @@ class Config:
                          "(%.2f s)" % (self.target, self.interval))
         if self.process == "responsive" and self.resp_strategy not in ("silence", "onset"):
             e.append("unknown response strategy '%s'" % self.resp_strategy)
+        e += self.quant_errors()
+        e += self.offline_errors()
+        if not (EDGE_S - 1e-9 <= self.event_release <= RELEASE_MAX_S + 1e-9):
+            e.append("Event_release_ms must lie between %.0f and %.0f ms (%.0f ms = the anti-click "
+                     "edge)" % (1000 * EDGE_S, 1000 * RELEASE_MAX_S, 1000 * EDGE_S))
+        if not (GATE_RAMP_S - 1e-9 <= self.cell_release <= RELEASE_MAX_S + 1e-9):
+            e.append("Cell_release_ms must lie between %.0f and %.0f ms (%.0f ms = the existing "
+                     "gate)" % (1000 * GATE_RAMP_S, 1000 * RELEASE_MAX_S, 1000 * GATE_RAMP_S))
         return e
+
+    def quant_errors(self):
+        """v0.9: the temporal organisation layer - unsupported or incomplete
+        settings are refused with a reason, never replaced silently"""
+        e = []
+        if self.quant not in QUANT_MODES:
+            return ["unknown quantization mode '%s'" % self.quant]
+        if self.quant == "off":
+            return e
+        if self.structure == "delay":
+            e.append("Quantization needs Structure Loop or Block: the continuous delay reads one "
+                     "running memory at fixed distances, so moving a repetition's onset would "
+                     "mean jumping the read position or changing the read speed - not done")
+        if self.grid_phase not in GRID_PHASES:
+            e.append("unknown grid phase '%s'" % self.grid_phase)
+        if self.quant_dir not in QUANT_DIRS:
+            e.append("unknown quantization direction '%s'" % self.quant_dir)
+        if self.q_traj not in QUANT_TRAJ:
+            e.append("unknown quantization trajectory '%s'" % self.q_traj)
+        if self.quant == "shared" and self.grid_phase != "aligned":
+            e.append("Shared Grid means ONE grid for every repetition, so its layers cannot have "
+                     "different phases (%s).  For equal intervals with different phases use "
+                     "Independent Grids with Grid_ratio 1.0" % self.grid_phase.capitalize())
+        if self.quant == "independent" and not (GRID_RATIO_MIN <= self.grid_ratio <= GRID_RATIO_MAX):
+            e.append("Grid_ratio must lie between %.2f and %.1f" % (GRID_RATIO_MIN, GRID_RATIO_MAX))
+        if self.grid_error:
+            e.append(self.grid_error)
+        elif self.grids and not all(GRID_MIN_S <= G <= GRID_MAX_S for G in self.grids):
+            e.append("every grid interval must lie between %.2f s and %.0f s (here %s s)"
+                     % (GRID_MIN_S, GRID_MAX_S, ", ".join("%.3f" % G for G in self.grids)))
+        a, b = 100 * self.q_start, 100 * self.q_target
+        if not all(0.0 <= v <= 100.0 for v in self.q_raw):
+            e.append("quantization strengths are percentages 0 ... 100 (given %g / %g)" % self.q_raw)
+        if self.q_traj == "crystallize" and not b > a:
+            e.append("Crystallization moves towards stronger quantization: Target_strength "
+                     "(%.0f %%) must be HIGHER than Start_strength (%.0f %%)" % (b, a))
+        elif self.q_traj == "dissolve" and not b < a:
+            e.append("Dissolution moves towards free time: Target_strength (%.0f %%) must be "
+                     "LOWER than Start_strength (%.0f %%)" % (b, a))
+        elif self.q_traj in ("arch", "competing") and a == b:
+            e.append("%s needs Target_strength different from Start_strength (both %.0f %%)"
+                     % ("Arch" if self.q_traj == "arch" else "Competing Trajectories", a))
+        return e
+
+    def offline_errors(self):
+        e = []
+        if self.out_mode not in OUT_MODES:
+            e.append("unknown output duration mode '%s'" % self.out_mode)
+        if self.out_mode in ("fit", "fixed") and not self.target_out > 0:
+            e.append("%s needs Target_output_duration_s > 0" %
+                     ("Fit to Target Duration" if self.out_mode == "fit" else "Fixed Duration"))
+        if self.fixed_overrun not in ("ask", "complete", "truncate"):
+            e.append("unknown fixed-duration choice '%s'" % self.fixed_overrun)
+        if self.proc_timing not in PROC_TIMINGS:
+            e.append("unknown process timing '%s'" % self.proc_timing)
+        if not (1.0 <= self.proc_pct <= 1000.0):
+            e.append("Process_duration_percent must lie between 1 and 1000")
+        return e
+
+    def grid_samples(self, sr):
+        return [G * sr for G in self.grids], [P * sr for P in self.phases]
 
     def interval_at(self, t_s):
         """v0.8 Temporal Convergence: the spacing between successive
@@ -1123,6 +1309,22 @@ class LeakProtect:
 
 PROCESSES = ("standard", "forgetting", "temporal", "responsive")
 SAVE_MODES = ("off", "mix", "stems", "both")
+# ---- v0.9 temporal organisation / offline composition ----
+QUANT_MODES = ("off", "shared", "independent", "custom")
+GRID_PHASES = ("aligned", "distributed", "seeded")
+QUANT_DIRS = ("forward", "nearest")
+QUANT_TRAJ = ("static", "crystallize", "dissolve", "arch", "competing")
+OUT_MODES = ("natural", "match", "fit", "fixed", "legacy")
+PROC_TIMINGS = ("absolute", "source", "output")
+GRID_MIN_S = 0.02               # the finest grid interval
+GRID_MAX_S = 60.0
+GRID_RATIO_MIN, GRID_RATIO_MAX = 0.25, 4.0
+FIT_TOL_S = 0.010               # Fit / Match: "exact" within one scheduler tick (10 ms)
+FIT_ITER = 22                   # bisection steps of the spacing scale
+PLAN_ITER = 14                  # bisection steps of 'Relative to Planned Output'
+PLAN_CONV_S = 0.05              # ... converged when the estimate moves less than this
+OUT_FADE_S = 0.010              # Fixed Duration, explicit Truncate: the existing 10 ms fade
+RELEASE_MAX_S = 2.0             # v0.9 articulation: longest cell / event release
 TARGET_MIN_S = 0.1              # v0.8 Temporal: the closest spacing allowed
 EDGE_S = 0.010                  # v0.8 event edge fade (only where an event is cut)
 TICK_S = 0.010                  # v0.8 scheduler tick (sample-exact onsets on it)
@@ -1194,10 +1396,18 @@ class Bolero:
                       D_k = margin + Range + (k-1) x Interval  (Interval =
                       Range: a block passes from R1 to R2 to ... R6)"""
 
-    def __init__(self, sr, cfg, np, block_len=None, margin=0):
+    def __init__(self, sr, cfg, np, block_len=None, margin=0, src_end=None, events=False,
+                 plan_only=False):
+        """v0.9: src_end = the length of the source in samples (offline: the
+        whole source is known; None = live, an open-ended stream).  events =
+        play Loop / Block as scheduled events even for Standard / Forgetting
+        (offline duration-aware rendering).  plan_only = the scheduler
+        alone, no cell analysis and no audio (offline planning)."""
         import scipy.signal as ss
         self.np, self.ss = np, ss
         self.sr, self.cfg = int(sr), cfg
+        self.src_end = None if src_end is None else int(src_end)
+        self.plan_only = bool(plan_only)
         self.cellN = max(1, int(round(cfg.cell_s * self.sr)))
         self.structure = cfg.structure
         self.loop = self.structure == "loop"
@@ -1222,12 +1432,24 @@ class Bolero:
               for k in range(1, cfg.reps + 1)]
         # v0.8: the memory must hold a block until its LATEST possible return
         # (Temporal: the longest spacing; Responsive: + the waiting bound)
-        self.evmode = self.block and cfg.process in ("temporal", "responsive")
+        # v0.9: quantization (and the offline duration-aware renderer) play
+        # Loop / Block as explicit events; Quantization Off live = v0.8
+        self.quant_on = self.block and cfg.quant != "off"
+        self.evmode = self.block and (cfg.process in ("temporal", "responsive") or
+                                      self.quant_on or bool(events))
+        # seamless block continuations smooth a block-gain change (50 ms, as
+        # the fixed-distance voices always did); v0.8 event paths unchanged
+        self.smooth_seams = self.quant_on or bool(events)
+        self.gridN, self.phaseN = cfg.grid_samples(self.sr) if self.quant_on else ([], [])
         extra = 0
         if self.evmode:
             extra = int(round((cfg.reps - 1) * cfg.max_spacing() * self.sr))
             if cfg.process == "responsive":
                 extra += int(round(cfg.reps * (cfg.max_wait + 2 * TICK_S) * self.sr))
+            if self.quant_on:
+                # a quantized onset is postponed by at most one grid interval
+                # per repetition (the Responsive order rule can chain them)
+                extra += int(round(cfg.reps * max(self.gridN)))
             extra = max(0, extra - (max(Ds) - self.margin - self.blockN))
         self.Dmax = max(Ds) + extra + int(TICK_S * self.sr) + 1
         self.N = self.Dmax + 2 * self.sr + 2 * READ_GUARD
@@ -1290,9 +1512,32 @@ class Bolero:
         # v0.8 scheduler (Temporal / Responsive): events (block, k)
         self.events = {}
         self.ev_log = collections.deque(maxlen=20000)
+        self.ev_dicts = collections.deque(maxlen=20000)   # v0.9: the same events, full record
         self.ev_count = {"nominal": 0, "silence": 0, "onset": 0, "forced": 0}
+        # v0.9 offline: how many blocks the source makes (None = live)
+        self.n_blocks = None
+        if self.block and self.src_end is not None:
+            self.n_blocks = 1 if self.once else max(1, int(math.ceil(self.src_end /
+                                                                    float(self.blockN))))
+        self.q_stats = dict(n=0, moved=0, resolved=0, max_post=0, max_adv=0, sum_abs=0)
+        self.ev_lo, self.ev_hi = None, 0          # planned onsets / ends (all events)
+        self.snd_lo, self.snd_hi = None, None     # ... of the events that really sounded
         self.tick = max(1, int(round(TICK_S * self.sr)))
         self.edgeN = max(1, int(round(EDGE_S * self.sr)))
+        # v0.9 articulation.  relN: the fade at the end of a CUT return
+        # (= edgeN by default: v0.8 exactly).  cellRelN: 0 = the v0.8 gate
+        # alone; longer = a raised-cosine release INSIDE the last part of a
+        # sounding cell, reaching 0 at its boundary, so held-back / forgotten
+        # material never leaks (at most one cell long)
+        self.relN = max(self.edgeN, int(round(cfg.event_release * self.sr)))
+        self.cellRelN = 0
+        self.cell_rel_clamped = False
+        if cfg.cell_release > GATE_RAMP_S + 1e-9:
+            self.cellRelN = int(round(cfg.cell_release * self.sr))
+            if self.cellRelN > self.cellN:
+                self.cellRelN, self.cell_rel_clamped = self.cellN, True
+        self.shape = {}                  # (k, c) -> the release of cell c was shaped
+        self.rel_stats = dict(shaped=0, unknown=0)
         self.tick_t = 0
         self.next_block_ev = 0
         # v0.8 performer activity (Responsive), 10 ms frames of the MEMORY
@@ -1332,12 +1577,25 @@ class Bolero:
         self.dry_block = None
 
     # ---------------- memory ----------------
+    def src_done(self):
+        """v0.9 offline: the source is exhausted - nothing more will be
+        recorded (live: never)"""
+        return self.src_end is not None and self.written >= min(
+            self.src_end, self.blockN if self.once else self.src_end)
+
     def write(self, x):
         np = self.np
         x = np.asarray(x, dtype=np.float64)
         n = len(x)
         if n == 0:
             return
+        if self.src_end is not None:
+            # v0.9: the end of the source ends the recording - no artificial
+            # zero blocks are appended after it
+            n = min(n, max(0, self.src_end - self.written))
+            if n <= 0:
+                return
+            x = x[:n]
         r = float(np.sqrt(np.mean(x * x)))
         self.in_db = 20 * math.log10(r + 1e-9)
         if self.once:
@@ -1390,7 +1648,12 @@ class Bolero:
     # ---------------- analysis of cells ----------------
     def analyse(self):
         np = self.np
-        done = self.block_done()
+        if self.plan_only:
+            # v0.9 planning: only what the scheduler needs (performer activity)
+            if self.cfg.process == "responsive":
+                self._activity_update()
+            return
+        done = self.block_done() or self.src_done()      # v0.9: the final partial cell
         while ((self.next_cell + 1) * self.cellN <= self.written or
                (done and self.next_cell * self.cellN < self.written)):
             c = self.next_cell
@@ -1433,6 +1696,8 @@ class Bolero:
         if self.block and self.cfg.normalize:
             b = 0
             nb_done = (1 if self.block_done() else 0) if self.once else self.written // self.blockN
+            if not self.once and self.src_done():
+                nb_done = self.n_blocks                   # v0.9: the final partial block too
             for b in range(max(0, nb_done - 2), nb_done):
                 if b not in self.bgain:
                     self._block_gain(b)
@@ -1659,15 +1924,21 @@ class Bolero:
             if self._block_gain(b - 1) is None:
                 return None
         end = (b + 1) * self.blockN
+        partial = False
         if self.once:
-            if not self.block_done():
+            if not self.block_done() and not self.src_done():
                 return None
             end = self.written
+        elif self.n_blocks is not None and b == self.n_blocks - 1 and self.src_end < end:
+            # v0.9: the final incomplete block of the source - a valid block
+            if not self.src_done():
+                return None
+            end, partial = self.src_end, True
         elif self.written < end:
             return None
         c0, c1 = b * self.nbc, (b + 1) * self.nbc
-        if self.once:
-            c1 = int(math.ceil(self.written / float(self.cellN)))
+        if self.once or partial:
+            c1 = int(math.ceil(end / float(self.cellN)))
         if self.next_cell < c1:
             return None                                   # cells not analysed yet
         st = self._window(c1 - 1)
@@ -1825,6 +2096,8 @@ class Bolero:
             # the gate: a closed
             # gate feeds exact zeros, so skipping it is block-size independent
             g[g < 1e-9] = 0.0
+            if self.cellRelN:
+                g = g * self._release_env(v["k"], cells, t, v["D"], None)
             # block gain: computed and smoothed whether the voice sounds or
             # not, so its state never depends on where render blocks begin
             bg = np.ones(n)
@@ -1853,23 +2126,100 @@ class Bolero:
 
     # ---------------- v0.8 scheduler: events ----------------
     def _blen(self, b):
-        return self.blockN if not self.once else min(self.blockN, max(self.written, 1))
+        if self.once:
+            if self.src_end is not None:
+                return min(self.blockN, max(self.src_end, 1))   # v0.9: known offline
+            return min(self.blockN, max(self.written, 1))
+        if self.src_end is not None and (b + 1) * self.blockN > self.src_end:
+            return max(1, self.src_end - b * self.blockN)   # v0.9: the final partial block
+        return self.blockN
+
+    def _block_end(self, b):
+        """the moment block b is completely recorded (v0.9 offline: the
+        final partial block ends with the source)"""
+        e = (b + 1) * self.blockN
+        if self.src_end is not None:
+            e = min(e, max(self.src_end, b * self.blockN + 1)) if not self.once else \
+                min(e, max(self.src_end, 1))
+        return e
 
     def _first_onset(self, b):
-        return (b + 1) * self.blockN + self.margin
+        return self._block_end(b) + self.margin
 
-    def _new_event(self, b, k, due, onset=None, reason=""):
-        e = dict(b=b, k=k, due=int(due), onset=None if onset is None else int(onset),
-                 reason=reason, gz=None, done=False, rule="-")
+    def _new_event(self, b, k, due, onset=None, reason="", legal=None):
+        e = dict(b=b, k=k, due=int(due), onset=None, nominal=None, reason=reason, gz=None,
+                 done=False, rule="-", sounded=0)
         self.events[(b, k)] = e
         if onset is not None:
-            self._log_event(e)
+            self._set_onset(e, int(onset), reason, legal)
         return e
+
+    def _set_onset(self, e, nominal, reason, legal=None):
+        """v0.9: the nominal onset, then the quantization layer, then the
+        legality check (an onset is never before its block is recorded,
+        nor - Responsive - before the release that authorised it)"""
+        e["reason"] = reason
+        L = self._first_onset(e["b"]) if legal is None else max(legal, self._first_onset(e["b"]))
+        if self.quant_on:
+            self._quantize(e, nominal, L)
+        else:
+            e["nominal"], e["onset"] = nominal, nominal
+            e.update(q=None, strength=0.0, grid=0.0, shift=0.0, qpolicy="")
+        e["end"] = e["onset"] + self._blen(e["b"])
+        self._log_event(e)
+
+    def _quantize(self, e, nominal, L):
+        """v0.9 repetition-onset quantization (sample-exact).  Grids live on
+        session time (0 = START offline and live, i.e. clock - margin).
+          q        = the grid position: Forward = the first at or after the
+                     nominal onset, Nearest = the nearer one (ties forward)
+          onset    = nominal + strength x (q - nominal)
+        If that onset lies before L (the earliest legal onset), the next
+        grid position whose attracted onset is >= L is taken instead: a
+        moved event only ever goes FORWARD in that case (policy 'forward
+        (legal onset)', counted and logged).  Duration, speed, material,
+        repetition identity, gains and routing are untouched."""
+        cfg = self.cfg
+        k = e["k"]
+        G, ph = self.gridN[k - 1], self.phaseN[k - 1]
+        s = float(nominal - self.margin)
+        a = cfg.q_strength(s / self.sr, k)
+        x = (s - ph) / G
+        qf = ph + math.ceil(x - 1e-9) * G
+        qb = ph + math.floor(x + 1e-9) * G
+        if cfg.quant_dir == "forward":
+            q = qf
+        else:
+            q = qb if (s - qb) < (qf - s) else qf
+        t = int(round(s + a * (q - s))) + self.margin
+        policy = ""
+        if t < L:
+            policy = "forward (legal onset)"
+            if a <= 1e-12:
+                t, q = L, s
+            else:
+                need = s + (L - self.margin - s) / a
+                q = ph + math.ceil((need - ph) / G - 1e-9) * G
+                t = int(round(s + a * (q - s))) + self.margin
+                if t < L:
+                    t = L                    # (rounding guard)
+            self.q_stats["resolved"] += 1
+        e.update(nominal=int(nominal), onset=int(t), q=q + self.margin, strength=a,
+                 grid=G / self.sr, shift=(t - nominal) / float(self.sr), qpolicy=policy)
+        st = self.q_stats
+        st["n"] += 1
+        st["moved"] += int(t != nominal)
+        st["sum_abs"] += abs(t - nominal)
+        st["max_post"] = max(st["max_post"], t - nominal)
+        st["max_adv"] = max(st["max_adv"], nominal - t)
 
     def _log_event(self, e):
         self.ev_count[e["reason"]] = self.ev_count.get(e["reason"], 0) + 1
         self.ev_log.append((e["b"] + 1, e["k"], e["b"] * self.blockN / float(self.sr),
                             e["due"] / float(self.sr), e["onset"] / float(self.sr), e["reason"]))
+        self.ev_dicts.append(e)
+        self.ev_lo = e["onset"] if self.ev_lo is None else min(self.ev_lo, e["onset"])
+        self.ev_hi = max(self.ev_hi, e["end"])
 
     def _plan_temporal(self, t_end):
         """Temporal Convergence: every return of block b is a complete event;
@@ -1881,10 +2231,15 @@ class Bolero:
             b = self.next_block_ev
             if self.once and b > 0:
                 return
+            if self.n_blocks is not None and b >= self.n_blocks:
+                return                        # v0.9: no events for blocks after the source
             o = self._first_onset(b)
             if o >= t_end + self.blockN:
                 return
             for k in range(1, cfg.reps + 1):
+                # v0.9: every successive NOMINAL onset is scheduled from the
+                # previous NOMINAL onset (never from a quantized one), so the
+                # quantization layer cannot accumulate a timing drift
                 self._new_event(b, k, o, o, "nominal")
                 # the trajectory runs on the recording clock (offline = live)
                 o += int(round(cfg.interval_at((o - self.margin) / float(self.sr)) * self.sr))
@@ -1916,7 +2271,14 @@ class Bolero:
         f = (tau - int(round(ACT_LAG_S * self.sr))) // self.hop - 1
         was = self.act_state
         if f >= 0:
-            if f >= self.act_next or f < self.act_base:
+            beyond = self.src_end is not None and self.src_done() and \
+                (f + 1) * self.hop > self.src_end and f >= self.act_next
+            if beyond:
+                # v0.9 offline: after the end of the source nobody plays any
+                # more - the activity is silence (not "not measured yet")
+                if (f - self.act_above) * self.hop >= ACT_HOLD_S * self.sr:
+                    self.act_state = 0
+            elif f >= self.act_next or f < self.act_base:
                 self.act_late += 1 if f >= self.act_next else 0
             else:
                 lv = self.act_db[f - self.act_base]
@@ -1952,15 +2314,24 @@ class Bolero:
         cfg = self.cfg
         gap = int(round(RESP_MIN_GAP_S * self.sr))
         mw = int(round(cfg.max_wait * self.sr))
+        lagN = int(round(ACT_LAG_S * self.sr))
         while self.tick_t < t_end:
             tau = self.tick_t
             while not (self.once and self.next_block_ev > 0):
                 b = self.next_block_ev
+                if self.n_blocks is not None and b >= self.n_blocks:
+                    break                     # v0.9: no blocks after the source
                 due = self._first_onset(b)
                 if due > tau:
                     break
                 self._new_event(b, 1, due)
                 self.next_block_ev += 1
+            # v0.9 END-OF-SOURCE POLICY (offline): once the source has ended
+            # and the activity lag has passed, no performer can act any more -
+            # a due return no longer waits: it is released at the next tick
+            # the release gap allows ('exhausted'); Maximum_wait_s still bounds
+            exhausted = self.src_end is not None and self.src_done() and \
+                tau - lagN >= self.src_end
             active, onset = self._activity_at(tau)
             if onset:
                 # a gesture keeps its claim for RESP_ARM_S (the minimum gap
@@ -1983,21 +2354,165 @@ class Bolero:
                 elif cfg.resp_strategy == "onset" and tau <= self.armed_until:
                     rel.append((e, "onset"))
                     self.armed_until = -1
+                elif exhausted:
+                    rel.append((e, "exhausted"))
             for e, why in rel:
-                e["onset"], e["reason"] = tau, why
-                self._log_event(e)
+                # v0.9: the release AUTHORISES the return at tau; quantization
+                # may only move it later (never before tau), and Rk+1 never
+                # sounds before Rk of the same block.  The next return of the
+                # block becomes due Interval_s after the AUTHORISATION (as in
+                # v0.8), so quantization does not accumulate along the chain
+                prev = self.events.get((e["b"], e["k"] - 1))
+                legal = tau if prev is None or prev["onset"] is None else max(tau, prev["onset"])
+                self._set_onset(e, tau, why, legal=legal)
                 self.last_release = tau
                 if e["k"] < cfg.reps:
                     self._new_event(e["b"], e["k"] + 1, tau + int(round(cfg.interval * self.sr)))
             self.tick_t += self.tick
 
+    # ---------------- v0.9 temporal articulation ----------------
+    def _peek(self, k, c1, t_rs, t_play):
+        """the decision for cell c1 of repetition k, taken t_rs (clock)
+        BEFORE it plays - only when it can no longer change: the cell is
+        forgotten (deterministic), or everything its rule is judged against
+        (its block / its window) has been recorded and analysed by t_rs.
+        Otherwise None: the release falls back to the v0.8 gate.  A cached
+        decision is the same one the cell gets when it plays."""
+        key = (k, c1)
+        if key in self.dec:
+            d = self.dec[key]
+            return None if d[1] == "pending" else d
+        if self.cfg.process == "forgetting" and k >= self.forget_from(c1):
+            return self.decide(k, c1, t_play)
+        cN = self.cellN
+        if self.block:
+            b1 = c1 // self.nbc
+            if self.once and b1 > 0:
+                return None
+            if self.n_blocks is not None and b1 >= self.n_blocks:
+                return None
+            if self._first_onset(b1) > t_rs:
+                return None
+            c_hi = self.nbc - 1 if self.once else (b1 + 1) * self.nbc - 1
+        else:
+            c_hi = (c1 * cN + self.voices[k - 1]["D"]) // cN - 1
+            if (c_hi + 1) * cN + self.margin > t_rs:
+                return None
+        if self.src_end is not None:
+            if c1 * cN >= self.src_end:
+                return None
+            c_hi = min(c_hi, (self.src_end - 1) // cN)
+        if self.next_cell <= c_hi:
+            return None
+        d = self.decide(k, c1, t_play)
+        return None if d[1] == "pending" else d
+
+    def _release_env(self, k, cells, tclk, off, last_cell):
+        """the cell release (Cell_release_ms > 15 ms) as a multiplier of the
+        gate: in the last cellRelN samples of a sounding cell whose
+        successor is held back / forgotten, a raised cosine 1 -> 0 that is
+        exactly 0 on the cell's last sample; in the held-back cell after it,
+        0 (the 15 ms gate tail would play rejected material).  Cell c plays
+        from clock c x cellN + off.  last_cell: the last cell of a CUT event
+        (its end belongs to Event_release_ms).  Decided once per cell, when
+        the clock reaches the release - block-size independent."""
+        np = self.np
+        cN, R = self.cellN, self.cellRelN
+        env = np.ones(len(cells))
+        t_end = int(tclk[-1]) + 1
+        for c in np.unique(cells):
+            c = int(c)
+            m = cells == c
+            d = self.dec.get((k, c))
+            if d is not None and d[0]:
+                if last_cell is not None and c == last_cell:
+                    continue
+                bnd = (c + 1) * cN + off             # clock of the boundary
+                t_rs = bnd - R
+                sh = self.shape.get((k, c))
+                if sh is None:
+                    if t_end <= t_rs:
+                        continue                     # the release has not begun yet
+                    d1 = self._peek(k, c + 1, t_rs, bnd)
+                    sh = d1 is not None and not d1[0]
+                    self.shape[(k, c)] = sh
+                    if d1 is None:
+                        self.rel_stats["unknown"] += 1
+                    elif sh:
+                        self.rel_stats["shaped"] += 1
+                if sh:
+                    r = (bnd - tclk[m]).astype(np.float64)   # samples left: cellN .. 1
+                    x = np.clip((r - 1.0) / max(1.0, R - 1.0), 0.0, 1.0)
+                    env[m] = np.where(r <= R, 0.5 - 0.5 * np.cos(np.pi * x), 1.0)
+            elif self.shape.get((k, c - 1)):
+                env[m] = 0.0
+        return env
+
+    def plan(self, t1):
+        """v0.9 the scheduler for clock < t1: Responsive releases, or the
+        fixed / Temporal spacing (Standard and Forgetting: interval_at is
+        the constant Interval_s)"""
+        if self.cfg.process == "responsive":
+            self._plan_responsive(t1)
+        else:
+            self._plan_temporal(t1)
+
+    def complete(self):
+        """v0.9 offline: every block of the source has been scheduled and
+        every return has been resolved (has an onset)"""
+        if not self.evmode or self.n_blocks is None:
+            return False
+        if self.next_block_ev < self.n_blocks:
+            return False
+        return all(e["onset"] is not None for e in self.events.values()) and \
+            all((b, self.cfg.reps) in self.events and self.events[(b, self.cfg.reps)]["onset"]
+                is not None for b in range(max(0, self.n_blocks - 1), self.n_blocks))
+
+    def natural_end(self):
+        """v0.9 offline: the clock at which the last scheduled return ends
+        (evmode, once complete()), or the end of the last fixed-distance
+        voice (the continuous delay); never before the source ends"""
+        if self.evmode:
+            return max(self.ev_hi, self.src_end or 0)
+        return (self.src_end or 0) + max(v["D"] for v in self.voices)
+
+    def plan_bounds(self, dry):
+        """(lead, end) of what is planned to sound: the first scheduled
+        onset (0 when the dry source is in the output) and the natural end"""
+        if self.evmode:
+            lead = self.ev_lo if self.ev_lo is not None else 0
+        else:
+            lead = min(v["D"] for v in self.voices)
+        if dry:
+            lead = 0
+        return lead, self.natural_end()
+
+    def sound_bounds(self, dry):
+        """v0.9 trimming boundaries from EVENT BOUNDARIES AND PROVENANCE (not
+        from amplitude): the span from the first onset to the last end of
+        the returns that really sounded (at least one cell passed by the
+        selection / memory), joined with the source itself when the dry
+        signal is part of the output.  Everything outside it is silence the
+        scheduler introduced; everything inside (pauses, quiet material,
+        decays, fades, the source's own silence) is kept."""
+        spans = []
+        if self.evmode:
+            if self.snd_lo is not None:
+                spans = [(self.snd_lo, self.snd_hi)]
+        else:
+            for v in self.voices:
+                if self.counts[v["k"] - 1][0] > 0:
+                    spans.append((v["D"], (self.src_end or 0) + v["D"]))
+        if dry and self.src_end:
+            spans.append((0, self.src_end))
+        if not spans:
+            return 0, 0
+        return min(a for a, _ in spans), max(b for _, b in spans)
+
     def _render_events(self, t, n, out, stems, P):
         np, ss = self.np, self.ss
         t0, t1 = int(t[0]), int(t[0]) + n
-        if self.cfg.process == "temporal":
-            self._plan_temporal(t1)
-        else:
-            self._plan_responsive(t1)
+        self.plan(t1)
         for v in self.voices:
             v["now_on"] = 0
         acc = {}
@@ -2010,6 +2525,7 @@ class Bolero:
             if o >= t1:
                 continue
             end = o + B
+            e["end"] = end                       # (live Block: known once recorded)
             i0, i1 = max(0, o - t0), min(n, end - t0)
             if i1 <= i0:
                 if end <= t0:
@@ -2020,9 +2536,10 @@ class Bolero:
                 prev = self.events.get((e["b"] - 1, e["k"]))
                 # an event that continues its predecessor exactly (same
                 # voice, next block, no gap) keeps its gate state: no fade
-                e["gz"] = list(prev["gz_end"]) if prev is not None and prev.get("gz_end") \
-                    and not prev.get("cut", True) and prev["onset"] + self._blen(prev["b"]) == o \
-                    else [0.0]
+                seam = prev is not None and prev.get("gz_end") and not prev.get("cut", True) \
+                    and prev["onset"] + self._blen(prev["b"]) == o
+                e["gz"] = list(prev["gz_end"]) if seam else [0.0]
+                e["bg_from"] = prev.get("bg_last") if seam else None
             p = e["b"] * self.blockN + (t[i0:i1] - o)
             cells = np.floor(p / self.cellN).astype(np.int64)
             target = np.zeros(i1 - i0)
@@ -2036,25 +2553,43 @@ class Bolero:
                     e["rule"] = d[1]
             g, e["gz"] = ss.lfilter(self.gate_b, self.gate_a, target, zi=e["gz"])
             g[g < 1e-9] = 0.0
-            if t0 + i1 > end - self.edgeN:
+            relE = min(self.relN, B)
+            if t0 + i1 > end - max(relE, self.cellRelN):
                 if "cut" not in e:
-                    # decided once, when the last 10 ms begin: does the next
-                    # block of this repetition follow seamlessly?  If not the
-                    # event is cut here - a 10 ms fade instead of a click
+                    # decided once, when the last 10 ms (v0.9: the release)
+                    # begin: does the next block of this repetition follow
+                    # seamlessly?  If not the event is cut here - a fade
+                    # (Event_release_ms) instead of a click
                     nxt = self.events.get((e["b"] + 1, e["k"]))
                     e["cut"] = nxt is None or nxt["onset"] != end
-                if e["cut"]:
-                    r = end - (t0 + np.arange(i0, i1))
-                    w = np.where(r <= self.edgeN,
-                                 0.5 - 0.5 * np.cos(np.pi * r / float(self.edgeN + 1)), 1.0)
-                    g = g * w
+            if self.cellRelN:
+                lastc = (e["b"] * self.blockN + B - 1) // self.cellN if e.get("cut", True) else None
+                off = o - e["b"] * self.blockN
+                g = g * self._release_env(e["k"], cells, t[i0:i1], off, lastc)
+            if t0 + i1 > end - relE and e.get("cut"):
+                r = end - (t0 + np.arange(i0, i1))
+                w = np.where(r <= relE, 0.5 - 0.5 * np.cos(np.pi * r / float(relE + 1)), 1.0)
+                g = g * w
             if t0 + i1 >= end:
                 e["gz_end"] = list(e["gz"])
                 e["done"] = True
+            if np.any(target) and not e["sounded"]:
+                e["sounded"] = 1                  # v0.9: it really sounded (trimming, display)
+                self.snd_lo = o if self.snd_lo is None else min(self.snd_lo, o)
+                self.snd_hi = max(self.snd_hi or 0, e["end"])
             bgv = 1.0
             if self.normed:
                 gb = self._block_gain(e["b"])
                 bgv = self.cur_gain if gb is None else gb
+                if self.smooth_seams:
+                    # v0.9: a seamless continuation glides from the previous
+                    # block's gain over 50 ms (no gain step inside the sound)
+                    if e.get("bgz") is None:
+                        g0 = e.get("bg_from")
+                        e["bgz"] = [(1.0 - self.bg_b[0]) * float(bgv if g0 is None else g0)]
+                    bgv, e["bgz"] = ss.lfilter(self.bg_b, self.bg_a, np.full(i1 - i0, bgv),
+                                               zi=e["bgz"])
+                    e["bg_last"] = float(bgv[-1])
             x = np.zeros(n)
             if np.any(g):
                 x[i0:i1] = self.read(p) * g * (bgv * v["gain"])
@@ -2233,6 +2768,12 @@ class Bolero:
                       ("lane%d_pass" % k, self.counts[k - 1][0]),
                       ("lane%d_block" % k, self.counts[k - 1][1]),
                       ("lane%d_forgot" % k, self.counts[k - 1][2])]
+            if self.evmode:
+                e, est = self.lane_event(k)
+                pairs += [("lane%d_state" % k, est),
+                          ("lane%d_shift" % k, fnum(e.get("shift", 0.0), 2) if e is not None and
+                           e.get("onset") is not None else ""),
+                          ("lane%d_grid" % k, fnum(cfg.grids[k - 1], 3) if self.quant_on else "")]
         return pairs
 
     def _next_in(self, v, now):
@@ -2245,10 +2786,59 @@ class Bolero:
                (e["onset"] is None or e["onset"] > t)]
         return max(0.0, (min(nxt) - t) / float(self.sr)) if nxt else 0.0
 
+    def lane_event(self, k):
+        """v0.9: the return of repetition k that matters now - the one
+        sounding, else the next one (released or still waiting) - and its
+        state: active / scheduled (onset known, in the future) / waiting
+        (due, not yet released) / idle"""
+        now = self.rendered - self.latency
+        best, state = None, "idle"
+        for e in self.events.values():
+            if e["k"] != k:
+                continue
+            if e["onset"] is not None and e["onset"] <= now < e.get("end", e["onset"]):
+                if state != "active" or e["onset"] > best["onset"]:
+                    best, state = e, "active"
+        if best is None:
+            for e in self.events.values():
+                if e["k"] != k:
+                    continue
+                t = e["onset"] if e["onset"] is not None else e["due"]
+                if e["onset"] is None and e["due"] > now:
+                    continue
+                if (e["onset"] is None or e["onset"] > now) and (best is None or t < bt):
+                    best, bt = e, t
+                    state = "waiting" if e["onset"] is None else "scheduled"
+        return best, state
+
+    def quant_pairs(self):
+        cfg = self.cfg
+        if not self.quant_on:
+            return [("quant", "off")]
+        now_s = max(0, self.rendered - self.latency - self.margin) / float(self.sr)
+        st = self.q_stats
+        return [("quant", cfg.quant), ("quant_dir", cfg.quant_dir), ("q_traj", cfg.q_traj),
+                ("grid_phase", cfg.grid_phase),
+                ("grids", ",".join("%.3f" % g for g in cfg.grids)),
+                ("strength_now", ",".join("%.0f" % (100 * cfg.q_strength(now_s, k))
+                                          for k in range(1, cfg.reps + 1))),
+                ("q_progress", fnum(100 * clamp(now_s / cfg.q_transition, 0, 1), 0)
+                 if cfg.q_traj != "static" else "-"),
+                ("q_events", st["n"]), ("q_moved", st["moved"]), ("q_resolved", st["resolved"]),
+                ("q_mean_shift_s", fnum(st["sum_abs"] / float(max(1, st["n"])) / self.sr, 3)),
+                ("q_max_post_s", fnum(st["max_post"] / float(self.sr), 3)),
+                ("q_max_adv_s", fnum(st["max_adv"] / float(self.sr), 3))]
+
     def process_pairs(self):
         """v0.8 status of the compositional process / routing"""
         cfg = self.cfg
         pr = [("process", cfg.process), ("routing", cfg.routing), ("channels", self.nch)]
+        pr += self.quant_pairs()
+        pr += [("event_release_ms", fnum(1000.0 * self.relN / self.sr, 1)),
+               ("cell_release_ms", fnum(1000.0 * (self.cellRelN or GATE_RAMP_S * self.sr) / self.sr, 1)),
+               ("cell_release_limited", int(self.cell_rel_clamped)),
+               ("cell_releases_shaped", self.rel_stats["shaped"]),
+               ("cell_releases_gate", self.rel_stats["unknown"])]
         if cfg.process == "forgetting":
             pr += [("retention", fnum(100 * cfg.retention, 0)), ("forget_rate", fnum(cfg.forget_rate, 2)),
                    ("forgotten_cells", self.forgotten_cells),
@@ -2324,7 +2914,83 @@ def render_array(x, sr, cfg, block=1024, keep_log=True, stems=False, sink=None):
     """Offline render.  Without sink: returns (output, processor) as arrays.
     v0.8.1 with sink(mix_block, stems_block or None): nothing is kept in
     memory - every block goes to sink as soon as it exists (limiter latency
-    compensated, stems aligned with it), and (None, processor) returns."""
+    compensated, stems aligned with it), and (None, processor) returns.
+    v0.9: out_mode 'legacy' = the v0.8.1 renderer (zero-padded to a fixed
+    length, sample for sample as before); every other mode renders the
+    source duration-aware until the memory is exhausted (Natural
+    Completion) - the trimming / fitting happens in offline_compose."""
+    if cfg.out_mode != "legacy":
+        return _render_natural(x, sr, cfg, block, keep_log, stems, sink)
+    return _render_legacy(x, sr, cfg, block, keep_log, stems, sink)
+
+
+def _render_natural(x, sr, cfg, block, keep_log, stems, sink):
+    """v0.9 duration-aware offline rendering.  The source is recorded until
+    it ends - then nothing more is recorded (no zero blocks); a final block
+    shorter than Range_s is a valid block (its returns play its real
+    length; it is complete - so R1 may start - when the source ends).
+    Loop / Block are played as scheduled events (the same samples, gains
+    and decisions as the fixed-distance voices).  The render runs until
+    every return has been resolved and has finished; the output is exactly
+    as long as that (Natural Completion), limiter latency compensated."""
+    np = import_dsp()
+    n_in = len(x)
+    proc = Bolero(sr, cfg, np, block_len=min(n_in, int(round(cfg.range_s * sr))), src_end=n_in,
+                  events=True)
+    proc.keep_log = keep_log
+    proc.capture_stems = bool(stems)
+    lat = proc.latency
+    cap = n_in + proc.Dmax + int(round(cfg.reps * (cfg.max_wait + 1.0) * sr)) + 10 * sr
+    out, st = [], []
+    sfifo = np.zeros((0, cfg.reps)) if stems else None
+    skip = lat
+    end = None
+    i = 0
+    delivered = 0
+    while True:
+        if end is None and (not proc.evmode or proc.complete()):
+            end = proc.natural_end()
+        if end is not None and i >= end + lat:
+            break
+        if i >= cap + lat:
+            raise RuntimeError("the scheduler did not resolve every return within %.0f s - "
+                               "please report this" % (cap / float(sr)))
+        n = block if end is None else min(block, end + lat - i)
+        seg = x[i:i + n] if i < n_in else np.zeros(0)
+        if len(seg) < n:
+            seg = np.concatenate([seg, np.zeros(n - len(seg))])
+        proc.write(seg)                      # stops by itself at the end of the source
+        proc.dry_block = seg
+        y = proc.render(n)
+        if stems:
+            sfifo = np.concatenate([sfifo, proc.last_stems])
+        i += n
+        if skip:
+            d = min(skip, len(y))
+            y = y[d:]
+            skip -= d
+        if len(y):
+            sb = None
+            if stems:
+                sb, sfifo = sfifo[:len(y)], sfifo[len(y):]
+            if sink is not None:
+                sink(y, sb)
+            else:
+                out.append(y)
+                if stems:
+                    st.append(sb)
+            delivered += len(y)
+    proc.out_len = delivered
+    if sink is not None:
+        return None, proc
+    y = np.concatenate(out) if out else np.zeros((0, proc.nch))
+    if stems:
+        proc.stems_all = np.concatenate(st) if st else np.zeros((0, cfg.reps))
+    return y, proc
+
+
+def _render_legacy(x, sr, cfg, block, keep_log, stems, sink):
+    """the v0.8.1 offline renderer, unchanged"""
     np = import_dsp()
     n_in = len(x)
     # block (once): the block is the first Range_s of the input (or all of it);
@@ -2399,18 +3065,523 @@ def _render_stream(x, n_in, proc, total, lat, block, stems, sink, np):
     return None, proc
 
 
-def cmd_render(args):
+# ============================================================
+# v0.9 offline composition: planning, process timing, output duration
+# ============================================================
+def plan_pass(x, sr, cfg, chunk_s=1.0):
+    """the scheduler alone over the whole source (no analysis, no audio):
+    the same events, onsets and ends the renderer will produce"""
+    np = import_dsp()
+    n_in = len(x)
+    p = Bolero(sr, cfg, np, block_len=min(n_in, int(round(cfg.range_s * sr))), src_end=n_in,
+               events=True, plan_only=True)
+    if not p.evmode:
+        return p
+    ch = max(1024, int(chunk_s * sr))
+    cap = n_in + p.Dmax + int(round(cfg.reps * (cfg.max_wait + 1.0) * sr)) + 10 * sr
+    i = 0
+    while not p.complete():
+        if i > cap:
+            raise RuntimeError("planning did not resolve every return")
+        p.write(x[i:i + ch] if i < n_in else np.zeros(0))
+        p.analyse()
+        p.plan(i + ch)
+        i += ch
+    return p
+
+
+def _active_transitions(cfg):
+    act = []
+    if cfg.process == "temporal":
+        act.append(("temporal", cfg.transition_abs))
+    if cfg.quant != "off" and cfg.q_traj != "static":
+        act.append(("quant", cfg.q_transition_abs))
+    return act
+
+
+def _set_transitions(cfg, ref_s):
+    """Process timing: Absolute = the transition durations as given.
+    Relative (to the source / to the planned output): the LONGEST active
+    trajectory lasts Process_duration_percent of the reference; every other
+    active trajectory keeps its proportion to it (Temporal Morphogenesis:
+    360 s and 240 s -> 100 % and 66.7 %).  Range_s, Cell_s, the
+    Undercurrent period and Forgetting are never scaled."""
+    act = _active_transitions(cfg)
+    cfg.transition, cfg.q_transition = cfg.transition_abs, cfg.q_transition_abs
+    if cfg.proc_timing == "absolute" or not act or ref_s is None:
+        return None
+    f = cfg.proc_pct / 100.0 * ref_s / max(T for _, T in act)
+    for name, T in act:
+        if name == "temporal":
+            cfg.transition = max(1.0, T * f)
+        else:
+            cfg.q_transition = max(1.0, T * f)
+    return f
+
+
+def _plan_with_timing(x, sr, cfg, dry):
+    """one planned composition with the effective transitions; Relative to
+    Planned Output is a bounded fixed-point search (the trajectory length
+    and the planned output depend on each other).  Returns (D, lead, end,
+    proc, timing-info)"""
+    n_in = len(x)
+    info = dict(ref_s=None, iterations=0, converged=1, delta_s=0.0)
+
+    def once(ref):
+        _set_transitions(cfg, ref)
+        p = plan_pass(x, sr, cfg)
+        lead, end = p.plan_bounds(dry)
+        lead_eff = lead if cfg.trim_lead else 0
+        return (end - lead_eff) / float(sr), lead_eff, end, p
+    if cfg.proc_timing != "output" or not _active_transitions(cfg):
+        ref = n_in / float(sr) if cfg.proc_timing == "source" else None
+        D, lead, end, p = once(ref)
+        info["ref_s"] = ref
+        return D, lead, end, p, info
+    # the fixed point ref = D(ref) is searched by bisection on g = D(ref) -
+    # ref over a bracket (a plain iteration can oscillate: a shorter
+    # trajectory changes the spacing, which changes the output again).
+    # Bounded: at most PLAN_ITER evaluations after the bracket is found.
+    cache = {}
+
+    def g(ref):
+        if ref not in cache:
+            cache[ref] = once(ref)
+        return cache[ref][0] - ref
+    a = max(1.0, 0.25 * n_in / float(sr))
+    b = max(2.0 * a, 2.0 * (once(n_in / float(sr))[0]))
+    it = 0
+    while g(a) < 0 and it < 6:
+        a *= 0.5
+        it += 1
+    while g(b) > 0 and it < 12:
+        b *= 2.0
+        it += 1
+    best = min(((abs(g(r)), r) for r in (a, b)))
+    if g(a) >= 0 >= g(b):
+        for _ in range(PLAN_ITER):
+            m = 0.5 * (a + b)
+            gm = g(m)
+            it += 1
+            best = min(best, (abs(gm), m))
+            if abs(gm) < PLAN_CONV_S:
+                break
+            if gm > 0:
+                a = m
+            else:
+                b = m
+    ref = best[1]
+    D, lead, end, p = once(ref)
+    info.update(iterations=len(cache), delta_s=abs(D - ref), converged=int(abs(D - ref) < PLAN_CONV_S),
+                ref_s=ref)
+    return D, lead, end, p, info
+
+
+def plan_offline(x, sr, cfg):
+    """v0.9: everything that is decided before the render - the effective
+    transitions, the spacing scale (Match Source / Fit to Target), the
+    planned output and memory tail, a Fixed Duration conflict.  cfg is left
+    holding the effective values.  Returns a dict for the summary / Praat."""
+    n_in = len(x)
+    S = n_in / float(sr)
+    dry = cfg.dry_db > -60
+    pl = dict(mode=cfg.out_mode, source_s=S)
+    if cfg.out_mode == "legacy":
+        cfg.proc_timing = "absolute"
+        _set_transitions(cfg, None)
+        pl.update(status="legacy (v0.8 zero-padded length)", kind="fixed by the v0.8 rule")
+        return pl
+    I0, T0 = cfg.interval_user, cfg.target_user
+
+    def set_scale(s):
+        cfg.interval = I0 * s
+        if cfg.process == "temporal":
+            cfg.target = T0 * s
+    want = None
+    if cfg.out_mode == "match":
+        want = S
+    elif cfg.out_mode == "fit":
+        want = cfg.target_out
+    scale, fit_status, constraint = 1.0, "", ""
+    if want is not None:
+        if cfg.structure in ("block", "loop"):
+            lo_I, hi_I = 0.5, 4.0 * cfg.range_s
+        else:
+            lo_I, hi_I = 0.5, cfg.range_s / cfg.reps
+        s_lo, s_hi = lo_I / I0, hi_I / I0
+        if cfg.process == "temporal":
+            s_lo = max(s_lo, TARGET_MIN_S / T0)
+            s_hi = min(s_hi, 4.0 * cfg.range_s / T0)
+        cache = {}
+
+        def D_of(s):
+            if s not in cache:
+                set_scale(s)
+                cache[s] = _plan_with_timing(x, sr, cfg, dry)[0]
+            return cache[s]
+        if s_lo > s_hi:
+            scale, constraint = 1.0, "no admissible spacing scale"
+        else:
+            d_lo, d_hi = D_of(s_lo), D_of(s_hi)
+            if want <= d_lo + FIT_TOL_S:
+                scale = s_lo
+                if want < d_lo - FIT_TOL_S:
+                    constraint = ("the shortest achievable output is %.2f s: Interval_s cannot go "
+                                  "below %.2f s, and every block returns WHOLE, the first return "
+                                  "only after the block has been recorded" % (d_lo, I0 * s_lo))
+            elif want >= d_hi - FIT_TOL_S:
+                scale = s_hi
+                if want > d_hi + FIT_TOL_S:
+                    constraint = ("the longest achievable output is %.2f s: Interval_s cannot "
+                                  "exceed %.2f s" % (d_hi, I0 * s_hi))
+            else:
+                a, b = s_lo, s_hi
+                best = min((abs(d_lo - want), s_lo), (abs(d_hi - want), s_hi))
+                for _ in range(FIT_ITER):
+                    m = 0.5 * (a + b)
+                    dm = D_of(m)
+                    best = min(best, (abs(dm - want), m))
+                    if abs(dm - want) <= 0.5 * FIT_TOL_S:
+                        break
+                    if dm < want:
+                        a = m
+                    else:
+                        b = m
+                scale = best[1]
+                if best[0] > FIT_TOL_S:
+                    constraint = ("the planned length changes in steps (quantized onsets, the "
+                                  "%s): the nearest achievable is used" %
+                                  ("Responsive releases" if cfg.process == "responsive"
+                                   else "sample / grid positions"))
+    set_scale(scale)
+    D, lead, end, p, tinfo = _plan_with_timing(x, sr, cfg, dry)
+    if want is not None:
+        fit_status = "exact" if abs(D - want) <= FIT_TOL_S else "closest achievable"
+    pl.update(requested_s=want if want is not None else
+              (cfg.target_out if cfg.out_mode == "fixed" else None),
+              planned_s=D, lead_s=lead / float(sr), end_s=end / float(sr),
+              tail_s=max(0.0, end / float(sr) - S), scale=scale, fit_status=fit_status,
+              constraint=constraint, eff_interval=cfg.interval,
+              eff_target=cfg.target if cfg.process == "temporal" else None,
+              eff_transition=cfg.transition if cfg.process == "temporal" else None,
+              eff_q_transition=cfg.q_transition if (cfg.quant != "off" and
+                                                    cfg.q_traj != "static") else None,
+              timing=tinfo, events=len(p.ev_dicts) if p.evmode else 0,
+              blocks=p.n_blocks or 0, proc=p)
+    # how certain is the length?  the schedule is exact (deterministic);
+    # trimming may still remove returns that turn out entirely silent
+    if cfg.trim_trail or cfg.trim_lead:
+        pl["kind"] = ("exact schedule; the trimmed length is an upper bound (returns the "
+                      "selection or the memory leave silent are trimmed)")
+    else:
+        pl["kind"] = "exact"
+    if cfg.out_mode == "fixed":
+        T = cfg.target_out
+        pl["fixed_over"] = int(D > T + 0.5 / sr)
+        pl["fixed_over_s"] = max(0.0, D - T)
+        if pl["fixed_over"] and cfg.fixed_overrun == "ask":
+            pl["status"] = "conflict"
+            return pl
+        pl["status"] = ("events beyond the window: %s" % ("allowed to complete" if
+                                                          cfg.fixed_overrun == "complete"
+                                                          else "TRUNCATED at the boundary")
+                        if pl["fixed_over"] else "fits in the window")
+    else:
+        pl["status"] = fit_status or "natural completion"
+    return pl
+
+
+def plan_lines(pl, cfg, sr, n_in, src_name=""):
+    """the pre-render information, key=value (plan.txt / summary)"""
+    S = n_in / float(sr)
+    blockN = None
+    L = ["plan_version=" + VERSION, "source=" + src_name, "source_s=%.3f" % S,
+         "source_samples=%d" % n_in, "sr=%d" % sr, "out_mode=" + cfg.out_mode,
+         "plan_status=" + str(pl.get("status", ""))]
+    if cfg.structure in ("loop", "block"):
+        cellN = max(1, int(round(cfg.cell_s * sr)))
+        if cfg.structure == "loop":
+            blockN = max(1, int(round(cfg.range_s / cfg.cell_s))) * cellN
+            nfull, rem = n_in // blockN, n_in % blockN
+        else:
+            blockN = max(cellN, min(n_in, int(round(cfg.range_s * sr))))
+            nfull, rem = (1, 0) if n_in >= blockN else (0, n_in)
+        L += ["range_eff_s=%.3f" % (blockN / float(sr)), "blocks_complete=%d" % nfull,
+              "final_block_s=%.3f" % (rem / float(sr)),
+              "src_blocks=%d" % (nfull + (1 if rem else 0))]
+    else:
+        L += ["range_eff_s=%.3f" % cfg.range_s, "blocks_complete=0", "final_block_s=0", "src_blocks=0"]
+    L += ["reps=%d" % cfg.reps, "quant=" + cfg.quant,
+          "grids=" + ",".join("%.4f" % g for g in cfg.grids),
+          "phases=" + ",".join("%.4f" % p for p in cfg.phases),
+          "grid_phase=" + cfg.grid_phase, "quant_dir=" + cfg.quant_dir, "q_traj=" + cfg.q_traj,
+          "q_start=%.1f" % (100 * cfg.q_start), "q_target=%.1f" % (100 * cfg.q_target),
+          "process_timing=" + cfg.proc_timing, "process_pct=%.1f" % cfg.proc_pct,
+          "interval_user=%.4f" % cfg.interval_user, "interval_eff=%.4f" % cfg.interval]
+    if cfg.process == "temporal":
+        L += ["target_user=%.4f" % cfg.target_user, "target_eff=%.4f" % cfg.target,
+              "transition_user=%.3f" % cfg.transition_abs, "transition_eff=%.3f" % cfg.transition]
+    if cfg.quant != "off" and cfg.q_traj != "static":
+        L += ["q_transition_user=%.3f" % cfg.q_transition_abs,
+              "q_transition_eff=%.3f" % cfg.q_transition]
+    for k in ("requested_s", "planned_s", "lead_s", "end_s", "tail_s", "scale"):
+        v = pl.get(k)
+        if v is not None:
+            L.append("%s=%.4f" % ("plan_" + k, v))
+    for k in ("fit_status", "constraint", "kind"):
+        if pl.get(k):
+            L.append("plan_%s=%s" % (k, pl[k]))
+    if pl.get("timing"):
+        t = pl["timing"]
+        L += ["timing_ref_s=%s" % ("" if t.get("ref_s") is None else "%.3f" % t["ref_s"]),
+              "timing_iterations=%d" % t.get("iterations", 0),
+              "timing_converged=%d" % t.get("converged", 1),
+              "timing_delta_s=%.4f" % t.get("delta_s", 0.0)]
+    if cfg.out_mode == "fixed":
+        L += ["fixed_target_s=%.3f" % cfg.target_out, "fixed_over=%d" % pl.get("fixed_over", 0),
+              "fixed_over_s=%.3f" % pl.get("fixed_over_s", 0.0), "fixed_overrun=" + cfg.fixed_overrun]
+    L.append("plan_events=%d" % pl.get("events", 0))
+    return L
+
+
+def offline_compose(x, sr, cfg, out_path, stems_wanted=False, rec=None, keep_log=True, pl=None):
+    """v0.9: plan, render (Natural Completion, into temporary files), then
+    cut the output window - the SAME sample boundaries for the result, the
+    saved mix and the saved repetitions - and finally apply Fixed Duration.
+    Returns (proc, plan, finish-info)."""
     import soundfile as sf
     np = import_dsp()
+    if pl is None:                           # (else: cfg already holds the planned values)
+        pl = plan_offline(x, sr, cfg)
+    if pl.get("status") == "conflict":
+        return None, pl, None
+    pl.pop("proc", None)
+    tmp_mix = out_path + ".untrimmed.wav"
+    tmp_st = out_path + ".untrimmed_stems.wav"
+    fh = sf.SoundFile(tmp_mix, "w", samplerate=sr, channels=cfg.nch, subtype="FLOAT", format="WAV")
+    fs = sf.SoundFile(tmp_st, "w", samplerate=sr, channels=cfg.reps, subtype="FLOAT",
+                      format="WAV") if stems_wanted else None
+
+    def sink(y, sb):
+        fh.write(y.astype(np.float32))
+        if fs is not None:
+            fs.write(sb.astype(np.float32))
+    try:
+        _, proc = render_array(x, sr, cfg, stems=stems_wanted, sink=sink, keep_log=keep_log)
+    finally:
+        fh.close()
+        if fs is not None:
+            fs.close()
+    n_all = sf.info(tmp_mix).frames
+    dry = cfg.dry_db > -60
+    fin = dict(untrimmed=n_all)
+    if cfg.out_mode == "legacy":
+        lead, end = 0, n_all
+    else:
+        s0, s1 = proc.sound_bounds(dry)
+        if s1 <= s0:
+            s0, s1 = 0, n_all
+            fin["note"] = "nothing sounded - not trimmed"
+        lead = s0 if cfg.trim_lead else 0
+        end = min(n_all, s1) if cfg.trim_trail else n_all
+    fin.update(lead=lead, trail_removed=n_all - end)
+    pad, fade_at = 0, None
+    if cfg.out_mode == "fixed":
+        T = int(round(cfg.target_out * sr))
+        if end - lead > T:
+            if cfg.fixed_overrun == "truncate":
+                fin["truncated"] = end - lead - T
+                end = lead + T
+                fade_at = end
+            else:
+                fin["completed_beyond"] = end - lead - T
+        elif end - lead < T:
+            pad = T - (end - lead)
+    fin.update(end=end, pad=pad, out_len=end - lead + pad)
+    # stream the window into the result (and the recorder), block by block
+    fo = sf.SoundFile(out_path, "w", samplerate=sr, channels=cfg.nch, subtype="FLOAT", format="WAV")
+    fe = max(1, int(round(cfg.event_release * sr)))    # (default 10 ms = OUT_FADE_S)
+    try:
+        with sf.SoundFile(tmp_mix) as fm:
+            fst = sf.SoundFile(tmp_st) if stems_wanted else None
+            try:
+                fm.seek(lead)
+                if fst is not None:
+                    fst.seek(lead)
+                pos = lead
+                while pos < end:
+                    n = min(65536, end - pos)
+                    y = fm.read(n, dtype="float64", always_2d=True)
+                    sb = fst.read(n, dtype="float64", always_2d=True) if fst is not None else None
+                    if fade_at is not None and pos + n > fade_at - fe:
+                        # explicit Truncate: the existing 10 ms fade at the boundary
+                        r = fade_at - 1 - (pos + np.arange(len(y)))   # 0 at the last sample
+                        w = np.where(r <= fe, 0.5 - 0.5 * np.cos(np.pi * np.clip(r, 0, fe) / fe), 1.0)
+                        y = y * w[:, None]
+                        if sb is not None:
+                            sb = sb * w[:, None]
+                    fo.write(y.astype(np.float32))
+                    if rec is not None:
+                        _rec_push_wait(rec, y, sb)
+                    pos += n
+                while pad > 0:
+                    n = min(65536, pad)
+                    z = np.zeros((n, cfg.nch))
+                    fo.write(z.astype(np.float32))
+                    if rec is not None:
+                        _rec_push_wait(rec, z, np.zeros((n, cfg.reps)) if stems_wanted else None)
+                    pad -= n
+            finally:
+                if fst is not None:
+                    fst.close()
+    finally:
+        fo.close()
+        for t_ in (tmp_mix, tmp_st):
+            try:
+                os.remove(t_)
+            except OSError:
+                pass
+    return proc, pl, fin
+
+
+def _rec_push_wait(rec, y, sb):
+    while rec.q.qsize() >= rec.q.maxsize - 1 and not rec.error:
+        time.sleep(0.002)                    # offline: wait for the disk, lose nothing
+    rec.push(y, sb)
+
+
+def write_traj(proc, cfg, path, sr, lead, out_len, points=400):
+    """v0.9: the long-term trajectories on the OUTPUT timeline, for the
+    figure: source activity, the Temporal spacing and the quantization
+    strength of every repetition layer (as used for a nominal onset then)"""
+    n_in = proc.src_end or 0
+    T = max(1, out_len)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("time_s\tsource\tinterval_s\t" + "\t".join("strength%d" % k for k in
+                                                         range(1, cfg.reps + 1)) + "\n")
+        for j in range(points + 1):
+            t = T * j / float(points)
+            s = (t + lead - proc.margin) / float(sr)
+            src = 1 if t + lead < n_in else 0
+            iv = cfg.interval_at(max(0.0, s))
+            st = ["%.2f" % (100 * cfg.q_strength(max(0.0, s), k)) for k in range(1, cfg.reps + 1)]
+            fh.write("%.4f\t%d\t%.4f\t%s\n" % (t / float(sr), src, iv, "\t".join(st)))
+
+
+def _cmd_render_v09(args, x, sr, cfg, info, np, sf):
+    t0 = time.perf_counter()
+    want_stems = cfg.save_mode in ("stems", "both")
+    rec, rec_lines = None, []
+    # the plan first: a Fixed Duration conflict stops here, before any render
+    try:
+        pl0 = plan_offline(x, sr, cfg)
+    except Exception as ex:                                  # noqa: BLE001
+        if args.summary:
+            write_text_atomic(args.summary, "error=planning failed: %s\nend=1\n" % ex)
+        return 2
+    if pl0.get("status") == "conflict":
+        if args.summary:
+            L = plan_lines(pl0, cfg, sr, len(x), os.path.basename(args.input))
+            write_text_atomic(args.summary, "\n".join(
+                L + ["error=Fixed Duration: the returns end %.2f s after the %.2f s window "
+                     "(planned %.2f s) - choose Allow completion or Truncate"
+                     % (pl0["fixed_over_s"], cfg.target_out, pl0["planned_s"]),
+                     "fixed_conflict=1", "end=1"]) + "\n")
+        return 3
+    if cfg.save_mode != "off":
+        try:
+            rec = Recorder(sr, cfg.save_mode, cfg.save_dir or ".", cfg.nch, cfg.reps,
+                           meta=dict(mode="offline render", source=os.path.basename(args.input),
+                                     structure=cfg.structure, reps=cfg.reps, process=cfg.process,
+                                     routing=cfg.routing, selection=cfg.selection, seed=cfg.seed,
+                                     quantization=cfg.quant, output_duration_mode=cfg.out_mode,
+                                     preset=getattr(args, "preset_name", "")))
+        except Exception as ex:                              # noqa: BLE001
+            rec_lines = ["save_error=%s" % ex]
+    proc, pl, fin = offline_compose(x, sr, cfg, args.output, stems_wanted=want_stems and
+                                    rec is not None, rec=rec, keep_log=bool(args.log), pl=pl0)
+    lead = fin["lead"]
+    if rec is not None:
+        ev = None
+        if proc.evmode:
+            ev = os.path.join(rec.folder, rec.base + "_events.csv")
+            write_events_csv(proc, ev, lead)
+        rec.close(extra_meta=dict(events_csv=ev or "", trimmed_leading_s=lead / float(sr),
+                                  timeline="sample 0 = the first sample of the trimmed result"))
+        rec_lines = rec.summary()
+    if args.log:
+        if proc.evmode:
+            write_events_csv(proc, os.path.splitext(args.log)[0] + "_events.tsv", lead)
+        write_traj(proc, cfg, os.path.splitext(args.log)[0] + "_traj.tsv", sr, lead, fin["out_len"])
+        with open(args.log, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("lane\tcell\tt_src\tt_out0\tt_out1\tpassed\tlevel_db\trule\tostinato\n")
+            ld = lead / float(sr)
+            for r in sorted(proc.log, key=lambda r: (r[0], r[1])):
+                if r[4] - ld <= 0:
+                    continue                 # (before the trimmed start: never sounded)
+                r = r[:3] + (max(0.0, r[3] - ld), r[4] - ld) + r[5:]
+                fh.write("%d\t%d\t%.4f\t%.4f\t%.4f\t%d\t%.2f\t%s\t%d\n" % r)
+    if args.summary:
+        n_out = fin["out_len"]
+        L = proc.summary_lines() + plan_lines(pl, cfg, sr, len(x), os.path.basename(args.input))
+        L += ["channels_in=%d" % info.channels,
+              "duration_in=%.3f" % (len(x) / float(sr)),
+              "duration_out=%.3f" % (n_out / float(sr)),
+              "untrimmed_s=%.3f" % (fin["untrimmed"] / float(sr)),
+              "trim_leading_s=%.3f" % (lead / float(sr)),
+              "trim_trailing_s=%.3f" % (fin["trail_removed"] / float(sr)),
+              "lead_s=%.4f" % (lead / float(sr)),
+              "memory_tail_s=%.3f" % max(0.0, (fin["end"] - len(x)) / float(sr)),
+              "fixed_truncated_s=%.3f" % (fin.get("truncated", 0) / float(sr)),
+              "fixed_completed_beyond_s=%.3f" % (fin.get("completed_beyond", 0) / float(sr)),
+              "fixed_padded_s=%.3f" % (fin["pad"] / float(sr)),
+              "output_note=" + fin.get("note", ""),
+              "seconds=%.2f" % (time.perf_counter() - t0)] + rec_lines + ["end=1"]
+        write_text_atomic(args.summary, "\n".join(L) + "\n")
+    return 0
+
+
+def cmd_plan(args):
+    """v0.9: the pre-render information only (plan.txt), nothing rendered"""
+    import soundfile as sf
+    info = sf.info(args.input)
     x, sr = sf.read(args.input, dtype="float64", always_2d=True)
     x = x.mean(axis=1)
     cfg = Config(args)
     errs = cfg.errors()
+    if not errs and len(x) == 0:
+        errs = ["the source is empty"]
+    if errs:
+        write_text_atomic(args.out, "error=" + "; ".join(errs) + "\nend=1\n")
+        return 2
+    try:
+        pl = plan_offline(x, sr, cfg)
+    except Exception as ex:                                  # noqa: BLE001
+        write_text_atomic(args.out, "error=planning failed: %s\nend=1\n" % ex)
+        return 2
+    L = plan_lines(pl, cfg, sr, len(x), os.path.basename(args.input)) + \
+        ["channels_in=%d" % info.channels, "end=1"]
+    write_text_atomic(args.out, "\n".join(L) + "\n")
+    return 0
+
+
+def cmd_render(args):
+    import soundfile as sf
+    np = import_dsp()
+    info = sf.info(args.input)
+    x, sr = sf.read(args.input, dtype="float64", always_2d=True)
+    x = x.mean(axis=1)
+    cfg = Config(args)
+    errs = cfg.errors()
+    if not errs and len(x) == 0:
+        errs = ["the source is empty"]
     if errs:
         if args.summary:
             write_text_atomic(args.summary, "error=" + "; ".join(errs) + "\nend=1\n")
         sys.stderr.write("; ".join(errs) + "\n")
         return 2
+    if cfg.out_mode != "legacy":
+        return _cmd_render_v09(args, x, sr, cfg, info, np, sf)
     t0 = time.perf_counter()
     # v0.8.1: streamed - the result file and the saved performance are
     # written block by block; a long render never sits in memory whole
@@ -3268,13 +4439,25 @@ class Live:
         return 0 if state != "error" else 1
 
 
-def write_events_csv(proc, path):
+def write_events_csv(proc, path, lead=0):
     """v0.8: every scheduled return - capture time of its block, the time it
-    became due, the time it actually began, and why"""
+    became due, the time it actually began, and why.  v0.9 adds the
+    nominal onset (before quantization), the end, the displacement, the
+    quantization strength / grid used and whether it really sounded.
+    captured_s is source time; every other time is on the OUTPUT timeline
+    (offline: minus the trimmed leading silence, lead samples)."""
+    sr = float(proc.sr)
+    ld = lead / sr
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("block\trepetition\tcaptured_s\tdue_s\tonset_s\treason\n")
-        for r in proc.ev_log:
-            fh.write("%d\t%d\t%.3f\t%.3f\t%.3f\t%s\n" % r)
+        fh.write("block\trepetition\tcaptured_s\tdue_s\tonset_s\treason\tnominal_s\tend_s\t"
+                 "shift_s\tstrength_pct\tgrid_s\tgrid_pos_s\tsounded\tq_policy\n")
+        for r, e in zip(proc.ev_log, proc.ev_dicts):
+            qp = e.get("q")
+            fh.write("%d\t%d\t%.3f\t%.3f\t%.3f\t%s\t%.4f\t%.4f\t%.4f\t%.1f\t%.4f\t%s\t%d\t%s\n" % (
+                r[0], r[1], r[2], r[3] - ld, r[4] - ld, r[5], e["nominal"] / sr - ld,
+                e["end"] / sr - ld, e.get("shift", 0.0), 100.0 * e.get("strength", 0.0),
+                e.get("grid", 0.0), "%.4f" % (qp / sr - ld) if qp is not None else "-",
+                int(e.get("sounded", 0)), (e.get("qpolicy") or "-").replace(" ", "_")))
 
 
 def cmd_serve(args):
@@ -3644,7 +4827,9 @@ class _A:
     def __init__(self, **kw):
         d = dict(normalize=0, structure="delay", range=60.0, reps=6, interval=10.0, cell=0.5, selection="none",
                  orchestration="plain", crescendo=18.0, dry_db=-100.0, wet_db=0.0, period=12.0,
-                 seed=7, limiter=1, first_db=-4.0, density=0.0)
+                 seed=7, limiter=1, first_db=-4.0, density=0.0,
+                 out_mode="legacy", process_timing="absolute", trim_lead=0, trim_trail=0)
+        # (v0.9: the v0.1-v0.8 self-tests run the v0.8 offline renderer)
         d.update(kw)
         self.__dict__.update(d)
 
@@ -4197,6 +5382,7 @@ def _tests_v08(np, sr, check):
         _tests_v08_responsive(np, sr, check, xm, faithful)
         _tests_v08_routing(np, sr, check, xm, faithful, tmp)
         _tests_v081(np, sr, check, xm, faithful, tmp, sf)
+        _tests_v09(np, sr, check, xm, faithful, tmp, sf)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -4354,6 +5540,519 @@ def _tests_v08_record(np, sr, check, xm, faithful, tmp, sf):
           r1.base != r2.base and os.path.exists(r1.files[0]["path"]) and
           os.path.exists(r2.files[0]["path"]),
           "%s / %s" % (r1.base, r2.base))
+
+
+# ============================================================
+# v0.9 self-tests: quantization, duration-aware offline rendering
+# ============================================================
+def _v09cfg(**kw):
+    d = dict(structure="loop", range=6.0, reps=6, interval=2.3, selection="none", normalize=0,
+             crescendo=0.0, density=0.0, dry_db=-100.0, out_mode="natural",
+             process_timing="absolute", trim_lead=1, trim_trail=1, seed=11, limiter=1)
+    d.update(kw)
+    c = Config(_A(**d))
+    return c
+
+
+def _same_samples(np, sr, p, x, ev):
+    """each return = its block, original samples and speed (its own stem,
+    away from where another return of the same repetition overlaps)"""
+    errs = []
+    for e in ev:
+        k, o, L = e["k"], e["onset"], p._blen(e["b"])
+        a0, b0 = o + int(0.2 * sr), o + L - int(0.02 * sr)
+        for q in ev:
+            if q is not e and q["k"] == k and q["onset"] < b0 and q["end"] > a0:
+                if q["onset"] < o:
+                    a0 = max(a0, q["end"] + int(0.02 * sr))
+                else:
+                    b0 = min(b0, q["onset"] - int(0.02 * sr))
+        if b0 - a0 >= int(0.5 * sr):
+            src = x[e["b"] * p.blockN + (a0 - o):e["b"] * p.blockN + (b0 - o)]
+            errs.append(float(np.max(np.abs(p.stems_all[a0:b0, k - 1] - src))))
+    return errs
+
+
+def _tests_v09(np, sr, check, xm, faithful, tmp, sf):
+    _tests_v09_quant(np, sr, check, xm)
+    _tests_v09_duration(np, sr, check, tmp, sf)
+    _tests_v09_artic(np, sr, check, xm)
+
+
+def _tests_v09_artic(np, sr, check, xm):
+    """v0.9 temporal articulation: Event_release_ms / Cell_release_ms"""
+    x = np.concatenate([xm] * 3)                                 # 36 s
+    w_of = lambda r, R: np.where(r <= R, 0.5 - 0.5 * np.cos(np.pi * r / float(R + 1)), 1.0)
+    # E1 event release: only the last R of a CUT return changes, by the fade
+    kt = dict(process="temporal", trajectory="converge", target=0.9, transition=24.0,
+              quant="independent", grid=0.47, grid_ratio=1.3, q_start=80.0)
+    y0, p0 = render_array(x, sr, _v09cfg(**kt), stems=True)
+    y1, p1 = render_array(x, sr, _v09cfg(event_release_ms=150.0, **kt), stems=True)
+    R = int(round(0.150 * sr))
+    mask = np.zeros(p0.stems_all.shape, dtype=bool)
+    worst = 0.0
+    for e in p1.ev_dicts:
+        if e.get("cut"):
+            a, b = max(e["onset"], e["end"] - R), min(e["end"], len(mask))
+            mask[a:b, e["k"] - 1] = True
+            r = e["end"] - np.arange(a, b)
+            ref = p0.stems_all[a:b, e["k"] - 1] * w_of(r, R) / np.where(
+                w_of(r, p0.edgeN) > 0, w_of(r, p0.edgeN), 1.0)
+            # (only one return of this repetition sounding here: no overlap)
+            if not any(q is not e and q["k"] == e["k"] and q["onset"] < b and q["end"] > a
+                       for q in p1.ev_dicts):
+                worst = max(worst, float(np.max(np.abs(p1.stems_all[a:b, e["k"] - 1] - ref))))
+    same = float(np.max(np.abs(np.where(mask, 0.0, p1.stems_all - p0.stems_all))))
+    ncut = sum(1 for e in p1.ev_dicts if e.get("cut"))
+    check("Event_release 150 ms: only the end of a cut return changes, by the fade",
+          same == 0.0 and worst < 1e-9 and ncut > 0,
+          "%d cut returns faded over 150 ms; everything else identical; seamless joins untouched"
+          % ncut)
+    # E2 cell release: the same decisions, nothing held back leaks, the fade inside the cell
+    for proc_kw in (dict(selection="chance", seed=9), dict(process="forgetting", retention=20.0,
+                                                           selection="none", seed=9)):
+        y0, p0 = render_array(x, sr, _v09cfg(**proc_kw), stems=True)
+        y1, p1 = render_array(x, sr, _v09cfg(cell_release_ms=150.0, **proc_kw), stems=True)
+        R = int(round(0.150 * sr))
+        leak0, leak1, fade_err, n = 0.0, 0.0, 0.0, 0
+        for e in p1.ev_dicts:
+            k, o, base = e["k"], e["onset"], e["b"] * p1.blockN
+            for c in range(e["b"] * p1.nbc, e["b"] * p1.nbc + p1.nbc - 1):
+                if p1.shape.get((k, c)):
+                    bnd = o + (c + 1) * p1.cellN - base
+                    hb = slice(bnd, bnd + p1.cellN)
+                    leak0 = max(leak0, float(np.max(np.abs(p0.stems_all[hb, k - 1]))))
+                    leak1 = max(leak1, float(np.max(np.abs(p1.stems_all[hb, k - 1]))))
+                    r = np.arange(R, 0, -1).astype(float)
+                    w = 0.5 - 0.5 * np.cos(np.pi * np.clip((r - 1) / (R - 1), 0, 1))
+                    seg = slice(bnd - R, bnd)
+                    fade_err = max(fade_err, float(np.max(np.abs(
+                        p1.stems_all[seg, k - 1] - p0.stems_all[seg, k - 1] * w))))
+                    n += 1
+        check("Cell_release 150 ms (%s): same decisions, no leak, fade inside the cell" %
+              ("chance" if "seed" in proc_kw and "process" not in proc_kw else "forgetting"),
+              p0.dec == p1.dec and n > 0 and leak1 == 0.0 and fade_err < 1e-9,
+              "%d releases shaped (%d by the gate); held-back cell after it: 0 (15 ms gate: "
+              "peak %.3f); fade error %.1e" % (n, p1.rel_stats["unknown"], leak0, fade_err))
+    # E3 block-size independence and live = offline with long releases
+    ka = dict(selection="rules", cell_release_ms=300.0, event_release_ms=500.0, process="temporal",
+              target=1.2, transition=20.0, quant="shared", grid=0.5, q_start=70.0)
+    ya, _ = render_array(x, sr, _v09cfg(**ka), block=512)
+    yb, _ = render_array(x, sr, _v09cfg(**ka), block=2048)
+    check("articulation: block-size independent (512 / 2048)",
+          ya.shape == yb.shape and float(np.max(np.abs(ya - yb))) == 0.0)
+    yo, _ = render_array(x, sr, _v09cfg(**ka))
+    lv = Live(_A(**dict(_v09cfg_kw(**ka), sr=sr, gate_mode="off", calib_burst=0, simulate="",
+                        wait_start=0)), session=None, console=False)
+    pl_ = lv.proc
+    ys = []
+    for i0 in range(0, len(yo) + pl_.margin + pl_.latency, 1024):
+        pl_.write(x[i0:i0 + 1024] if i0 < len(x) else np.zeros(1024))
+        ys.append(pl_.render(1024))
+    yl = np.concatenate(ys)
+    sh = pl_.margin + pl_.latency
+    lim = len(x) - 2 * pl_.blockN
+    dmax = float(np.max(np.abs(yl[sh:sh + lim] - yo[:lim])))
+    check("articulation live = offline", dmax < 1e-9, "max difference %.1e" % dmax)
+    # E4 limits: longer than a cell -> one cell (reported); out of range refused
+    c = _v09cfg(cell=0.47, cell_release_ms=500.0)
+    pc = Bolero(sr, c, np)
+    bad = [Config(_A(event_release_ms=5.0)).errors(), Config(_A(cell_release_ms=10.0)).errors(),
+           Config(_A(event_release_ms=2500.0)).errors()]
+    check("articulation limits: a release longer than the cell is one cell; out of range refused",
+          pc.cell_rel_clamped and pc.cellRelN == pc.cellN and all(len(b) == 1 for b in bad),
+          "500 ms with 0.47 s cells -> %.0f ms; %s" % (1000.0 * pc.cellRelN / sr, bad[0][0][:50]))
+
+
+def _tests_v09_quant(np, sr, check, xm):
+    x = np.concatenate([xm] * 3)                                 # 36 s
+    # Q1 0 % strength = quantization off, sample for sample
+    y0, p0 = render_array(x, sr, _v09cfg())
+    y1, p1 = render_array(x, sr, _v09cfg(quant="shared", grid=0.5, q_start=0.0))
+    check("quantization 0 %: identical to Off", y0.shape == y1.shape and
+          float(np.max(np.abs(y0 - y1))) == 0.0 and p1.q_stats["moved"] == 0,
+          "%d returns, none moved, max difference %.1e" % (p1.q_stats["n"],
+                                                           float(np.max(np.abs(y0 - y1)))))
+    # Q2 100 %: every onset on its grid (Shared, Independent, Custom)
+    res = []
+    for kw in (dict(quant="shared", grid=0.5), dict(quant="independent", grid=0.37, grid_ratio=1.3),
+               dict(quant="custom", custom_grids="0.37,0.53,0.79,1.13,1.67,2.31")):
+        yq, pq = render_array(x, sr, _v09cfg(q_start=100.0, **kw), stems=True)
+        off = max(abs(((e["onset"] - pq.margin - pq.phaseN[e["k"] - 1]) / pq.gridN[e["k"] - 1]) -
+                      round((e["onset"] - pq.margin - pq.phaseN[e["k"] - 1]) /
+                            pq.gridN[e["k"] - 1])) * pq.gridN[e["k"] - 1] for e in pq.ev_dicts)
+        fwd = all(e["onset"] >= e["nominal"] for e in pq.ev_dicts)
+        errs = _same_samples(np, sr, pq, x, list(pq.ev_dicts))
+        res.append((kw["quant"], off, fwd, max(errs), len(errs)))
+    check("quantization 100 %: every onset on its grid, forward, same samples",
+          all(r[1] <= 0.5 and r[2] and r[3] < 1e-6 for r in res),
+          "; ".join("%s: off-grid <= %.2f smp, max error %.1e (%d returns)" % (r[0], r[1], r[3], r[4])
+                    for r in res))
+    # Q3 partial strength: onset = nominal + a (q - nominal), to the sample
+    yp, pp = render_array(x, sr, _v09cfg(quant="independent", grid=0.41, grid_ratio=1.31,
+                                         q_start=37.0, quant_dir="nearest"))
+    dev = max(abs(e["onset"] - (e["nominal"] + 0.37 * (e["q"] - e["nominal"])))
+              for e in pp.ev_dicts if not e["qpolicy"])
+    check("quantization 37 %, Nearest: onset = t + a (q - t), sample-exact", dev <= 0.5,
+          "max deviation %.2f samples over %d returns (%d resolved forward)"
+          % (dev, pp.q_stats["n"], pp.q_stats["resolved"]))
+    # Q4 grid phase: aligned 0, distributed G(k)(k-1)/n, seeded reproducible
+    ca = _v09cfg(quant="independent", grid=0.5, grid_ratio=1.3)
+    cd = _v09cfg(quant="independent", grid=0.5, grid_ratio=1.3, grid_phase="distributed")
+    cs1 = _v09cfg(quant="independent", grid=0.5, grid_ratio=1.3, grid_phase="seeded", seed=5)
+    cs2 = _v09cfg(quant="independent", grid=0.5, grid_ratio=1.3, grid_phase="seeded", seed=5)
+    cs3 = _v09cfg(quant="independent", grid=0.5, grid_ratio=1.3, grid_phase="seeded", seed=6)
+    check("grid phase: aligned / distributed / seeded (reproducible, seed-dependent)",
+          ca.phases == [0.0] * 6 and all(abs(cd.phases[k] - cd.grids[k] * k / 6.0) < 1e-12
+                                         for k in range(6)) and cs1.phases == cs2.phases and
+          cs1.phases != cs3.phases and all(0 <= cs1.phases[k] < cs1.grids[k] for k in range(6)),
+          "grids " + " ".join("%.3f" % g for g in ca.grids) + " | distributed " +
+          " ".join("%.3f" % q for q in cd.phases))
+    # Q5 Forward never earlier; Nearest within half a grid, never before L
+    yn, pn = render_array(x, sr, _v09cfg(quant="shared", grid=0.83, q_start=100.0,
+                                         quant_dir="nearest"))
+    G = 0.83 * sr
+    near_ok = all(abs(e["shift"]) * sr <= G / 2 + 1 or e["qpolicy"] for e in pn.ev_dicts)
+    legal = all(e["onset"] >= pn._first_onset(e["b"]) for e in pn.ev_dicts)
+    back = sum(1 for e in pn.ev_dicts if e["onset"] < e["nominal"])
+    check("Nearest: within half a grid, never before the block is recorded",
+          near_ok and legal and back > 0,
+          "%d returns moved earlier, %d resolved forward (earliest legal onset), none illegal"
+          % (back, pn.q_stats["resolved"]))
+    # Q6 dynamic trajectories: the strength of each return = the path at its
+    # nominal time; a scheduled onset never moves afterwards
+    for traj, a, b in (("crystallize", 0, 100), ("dissolve", 100, 0), ("arch", 0, 100),
+                       ("competing", 0, 100)):
+        c = _v09cfg(quant="independent", grid=0.53, grid_ratio=1.43, q_traj=traj, q_start=a,
+                    q_target=b, q_transition=24.0)
+        p = Bolero(sr, c, np, src_end=len(x), events=True)
+        first = {}
+        for i in range(0, len(x) + 30 * sr, 1024):
+            p.write(x[i:i + 1024] if i < len(x) else np.zeros(0))
+            p.render(1024)
+            for e in p.ev_dicts:
+                first.setdefault((e["b"], e["k"]), e["onset"])
+            if p.complete() and i > p.natural_end():
+                break
+        dev = max(abs(e["strength"] - c.q_strength((e["nominal"] - p.margin) / float(sr), e["k"]))
+                  for e in p.ev_dicts)
+        stable = all(first[(e["b"], e["k"])] == e["onset"] for e in p.ev_dicts)
+        st = [100 * c.q_strength(t, 1) for t in (0, 6, 12, 18, 24)]
+        st2 = [100 * c.q_strength(t, 2) for t in (0, 12, 24)]
+        check("trajectory %s: strength at the nominal time, onsets stable" % traj,
+              dev < 1e-12 and stable,
+              "R1 strength 0/6/12/18/24 s: %s %%%s" % (" ".join("%.0f" % v for v in st),
+                                                       "; R2 " + " ".join("%.0f" % v for v in st2)
+                                                       if traj == "competing" else ""))
+    # Q7 seeded renders reproduce, another seed differs
+    ka = dict(quant="independent", grid=0.5, grid_ratio=1.37, grid_phase="seeded", q_start=75.0)
+    r1, _ = render_array(x, sr, _v09cfg(seed=13, **ka))
+    r2, _ = render_array(x, sr, _v09cfg(seed=13, **ka))
+    r3, _ = render_array(x, sr, _v09cfg(seed=14, **ka))
+    check("quantization: a fixed seed reproduces, another seed differs",
+          r1.shape == r2.shape and float(np.max(np.abs(r1 - r2))) == 0.0 and
+          (r1.shape != r3.shape or float(np.max(np.abs(r1 - r3))) > 1e-3))
+    # Q8 simultaneous events of different layers are not merged
+    ys, ps = render_array(x, sr, _v09cfg(quant="shared", grid=2.3, q_start=100.0, interval=2.3),
+                          stems=True)
+    ons = collections.Counter(e["onset"] for e in ps.ev_dicts)
+    shared = sum(1 for o, c in ons.items() if c > 1)
+    errs = _same_samples(np, sr, ps, x, list(ps.ev_dicts))
+    nb = int(math.ceil(len(x) / float(ps.blockN)))
+    check("simultaneous returns of different layers: all kept (no merging)",
+          len(ps.ev_dicts) == nb * 6 and max(errs) < 1e-6,
+          "%d returns, %d grid positions shared by several layers; each stem exact (%.1e)"
+          % (len(ps.ev_dicts), shared, max(errs)))
+    # Q9 two returns of ONE layer overlapping: both play whole (polyphony)
+    kov = dict(quant="independent", grid=4.5, grid_ratio=1.0, q_start=100.0, reps=2, interval=1.0)
+    yo, po = render_array(x, sr, _v09cfg(**kov), stems=True)
+    pairs = [(a, b) for a in po.ev_dicts for b in po.ev_dicts if a["k"] == b["k"] and
+             a["b"] < b["b"] and b["onset"] < a["end"]]
+    errs = []
+    for a, b in pairs[:4]:
+        s0, s1 = b["onset"] + int(0.2 * sr), min(a["end"], b["end"]) - int(0.05 * sr)
+        if s1 - s0 > sr // 4:
+            ref = x[a["b"] * po.blockN + (s0 - a["onset"]):a["b"] * po.blockN + (s1 - a["onset"])] \
+                + x[b["b"] * po.blockN + (s0 - b["onset"]):b["b"] * po.blockN + (s1 - b["onset"])]
+            errs.append(float(np.max(np.abs(po.stems_all[s0:s1, a["k"] - 1] /
+                                            po.voices[0]["gain"] - ref))))
+    check("overlapping returns of ONE repetition: both sound, summed",
+          len(pairs) > 0 and errs and max(errs) < 1e-5,
+          "%d overlapping pairs; overlap = the sum of both blocks (max error %.1e)"
+          % (len(pairs), max(errs) if errs else -1))
+    # (density compensation counts the concurrent returns, not the layers)
+    yo0, po0 = render_array(x, sr, _v09cfg(quant="off", reps=2, interval=1.0, density=1.0))
+    _, po = render_array(x, sr, _v09cfg(density=1.0, **kov))
+    check("density compensation counts concurrent returns (same layer too)",
+          po.dens_min < po0.dens_min - 0.05 and po.peak <= LIMIT_CEILING + 1e-9,
+          "lowest density gain %.1f dB with same-layer overlaps, %.1f dB without; peak %.3f"
+          % (20 * math.log10(po.dens_min), 20 * math.log10(po0.dens_min), po.peak))
+    # Q10 + Forgetting: the same cells forgotten, the same decisions
+    kf = dict(process="forgetting", retention=25.0, selection="chance", seed=5)
+    yf0, pf0 = render_array(x, sr, _v09cfg(**kf))
+    yf1, pf1 = render_array(x, sr, _v09cfg(quant="independent", grid=0.6, grid_ratio=1.25,
+                                           q_start=100.0, **kf))
+    d0 = {k_: v for k_, v in pf0.dec.items()}
+    d1 = {k_: v for k_, v in pf1.dec.items()}
+    check("quantization + Forgetting: identical memory decisions",
+          d0 == d1 and pf1.forgotten_cells == pf0.forgotten_cells and pf1.q_stats["moved"] > 0,
+          "%d (repetition, cell) decisions, %d cells forgotten in both; %d returns moved"
+          % (len(d0), pf0.forgotten_cells, pf1.q_stats["moved"]))
+    # Q11 + Temporal: nominal onsets = the unquantized Temporal onsets (no drift)
+    kt = dict(process="temporal", trajectory="converge", target=0.9, transition=24.0)
+    _, pt0 = render_array(x, sr, _v09cfg(**kt))
+    _, pt1 = render_array(x, sr, _v09cfg(quant="shared", grid=0.61, q_start=100.0, **kt))
+    o0 = sorted((e["b"], e["k"], e["onset"]) for e in pt0.ev_dicts)
+    n1 = sorted((e["b"], e["k"], e["nominal"]) for e in pt1.ev_dicts)
+    check("quantization + Temporal: nominal chain from nominal onsets (no drift)",
+          o0 == n1 and pt1.q_stats["moved"] > 0,
+          "%d nominal onsets identical to the unquantized Temporal schedule; max shift %.3f s"
+          % (len(n1), pt1.q_stats["max_post"] / float(sr)))
+    # Q12 + Responsive: never before the release, Rk before Rk+1, bounded
+    plan = [(0.0, 3.0), (5.0, 1.0), (8.0, 2.5), (13.0, 1.0), (16.0, 3.5), (22.0, 1.0),
+            (25.0, 1.5), (30.0, 1.0)]
+    xg = _gesture_input(np, sr, plan)
+    for strat in ("onset", "silence"):
+        _, pr = render_array(xg, sr, _v09cfg(process="responsive", resp_strategy=strat,
+                                             max_wait=4.0, resp_threshold=-45.0, reps=3,
+                                             range=3.0, interval=2.0, quant="independent",
+                                             grid=0.37, grid_ratio=1.29, q_start=70.0))
+        ev = list(pr.ev_dicts)
+        auth = all(e["onset"] >= e["nominal"] for e in ev)
+        order = all(e["onset"] >= pr_e["onset"] for e in ev for pr_e in ev
+                    if pr_e["b"] == e["b"] and pr_e["k"] == e["k"] - 1)
+        post = max(e["onset"] - e["nominal"] for e in ev) / float(sr)
+        wait = max(e["nominal"] - e["due"] for e in ev) / float(sr)
+        check("quantization + Responsive (%s): never before the release, order kept" % strat,
+              auth and order and post <= 3 * max(pr.cfg.grids) + 1e-9 and wait <= 4.0 + TICK_S,
+              "%d returns; longest wait %.2f s (bound 4.0), longest quantization delay %.3f s "
+              "(bound %.3f); end-of-source releases %d" % (len(ev), wait, post,
+                                                          3 * max(pr.cfg.grids),
+                                                          pr.ev_count.get("exhausted", 0)))
+    # Q13 refused combinations: clear messages, nothing converted
+    bad = [Config(_A(structure="delay", quant="shared")).errors(),
+           Config(_A(structure="loop", quant="shared", grid_phase="seeded")).errors(),
+           Config(_A(structure="loop", quant="custom", custom_grids="0.4,0.5")).errors(),
+           Config(_A(structure="loop", quant="custom", custom_grids="0.4,x,1,1,1,1")).errors(),
+           Config(_A(structure="loop", quant="shared", q_traj="crystallize", q_start=80,
+                     q_target=20)).errors(),
+           Config(_A(structure="loop", quant="independent", grid=0.001)).errors()]
+    check("quantization: unsupported settings refused with a reason",
+          all(len(b) == 1 for b in bad) and "Loop or Block" in bad[0][0] and
+          "2 value(s) given for 6" in bad[2][0],
+          " | ".join(b[0][:38] for b in bad[:3]))
+    # Q14 live = offline (the live processor with its margin), quantized
+    kq = dict(quant="independent", grid=0.47, grid_ratio=1.37, grid_phase="distributed",
+              q_start=75.0, process="temporal", target=1.2, transition=20.0)
+    yo, _ = render_array(x, sr, _v09cfg(**kq))
+    lv = Live(_A(**dict(_v09cfg_kw(**kq), sr=sr, gate_mode="off", calib_burst=0, simulate="",
+                        wait_start=0)), session=None, console=False)
+    pl_ = lv.proc
+    ys = []
+    for i0 in range(0, len(yo) + pl_.margin + pl_.latency, 1024):
+        pl_.write(x[i0:i0 + 1024] if i0 < len(x) else np.zeros(1024))
+        ys.append(pl_.render(1024))
+    yl = np.concatenate(ys)
+    sh = pl_.margin + pl_.latency
+    lim = len(x) - 2 * pl_.blockN               # (the offline final block differs: it ends)
+    dmax = float(np.max(np.abs(yl[sh:sh + lim] - yo[:lim])))
+    check("quantization live = offline (grids on the session clock)", dmax < 1e-9 and
+          pl_.quant_on, "max difference %.1e over %.0f s" % (dmax, lim / float(sr)))
+
+
+def _v09cfg_kw(**kw):
+    d = dict(structure="loop", range=6.0, reps=6, interval=2.3, selection="none", normalize=0,
+             crescendo=0.0, density=0.0, dry_db=-100.0, seed=11, limiter=1)
+    d.update(kw)
+    return d
+
+
+def _tests_v09_duration(np, sr, check, tmp, sf):
+    srcs = {}
+    for name, kind, dur in (("3s", "speech", 3.0), ("15s", "instrument", 15.0),
+                            ("47s", "singing", 47.0), ("120s", "speech", 120.0),
+                            ("600s", "instrument", 600.0)):
+        m, _ = make_material(kind, sr, ((0.0, dur),), seed=31)
+        srcs[name] = m[:int(dur * sr)]
+    # D1 every duration: natural completion, the final partial block kept,
+    # no events for blocks after the source, nothing sounding trimmed
+    rows, ok = [], True
+    for name, xs in srcs.items():
+        c = _v09cfg(range=47.0, reps=4, interval=11.0, selection="rules", normalize=1,
+                    crescendo=6.0, density=0.5, cell=0.5)
+        y, p = render_array(xs, sr, c)
+        n_in = len(xs)
+        nb = int(math.ceil(n_in / float(p.blockN)))
+        rem = n_in - (nb - 1) * p.blockN
+        evb = sorted(set(e["b"] for e in p.ev_dicts))
+        last_len = {p._blen(e["b"]) for e in p.ev_dicts if e["b"] == nb - 1}
+        s0, s1 = p.sound_bounds(False)
+        zero_out = float(np.max(np.abs(np.concatenate([y[:s0].ravel(), y[s1:].ravel()])))) \
+            if (s0 > 0 or s1 < len(y)) else 0.0
+        good = evb == list(range(nb)) and last_len == {rem} and len(y) == p.natural_end() and \
+            zero_out == 0.0 and p.written == n_in and len(p.ev_dicts) == nb * 4
+        ok &= good
+        rows.append("%s: %d block(s), last %.2f s, out %.1f s" % (name, nb, rem / float(sr),
+                                                                 len(y) / float(sr)))
+    check("durations 3 / 15 / 47 / 120 / 600 s: natural completion, final block kept",
+          ok, "; ".join(rows))
+    # D2 / D3 shorter than Range_s, exactly Range_s
+    xs = srcs["15s"]
+    _, pa = render_array(xs, sr, _v09cfg(range=20.0, reps=3, interval=4.0))
+    xe = srcs["47s"][:int(round(47.0 / 0.5)) * int(0.5 * sr)]
+    _, pb = render_array(xe, sr, _v09cfg(range=47.0, reps=3, interval=4.0, cell=0.5))
+    r1a = min(e["onset"] for e in pa.ev_dicts)
+    check("shorter than Range_s: one valid block, R1 when the source ends; = Range_s: one",
+          pa.n_blocks == 1 and r1a == len(xs) and pb.n_blocks == 1 and
+          {e["b"] for e in pb.ev_dicts} == {0} and min(e["onset"] for e in pb.ev_dicts) == len(xe),
+          "15 s source, Range 20 s: R1 at %.2f s; 47 s source, Range 47 s: %d block"
+          % (r1a / float(sr), pb.n_blocks))
+    # D4 ending inside a cell: the last partial cell is analysed and decided
+    xc = srcs["15s"][:int(14.73 * sr)]
+    _, pc = render_array(xc, sr, _v09cfg(range=6.0, reps=3, interval=2.0, selection="rules",
+                                         cell=0.5))
+    lastc = (len(xc) - 1) // pc.cellN
+    check("source ending inside a block and a cell: the final partial cell decided",
+          lastc in pc.cells and all((k, lastc) in pc.dec for k in range(1, 4)) and
+          max(pc.cells) == lastc,
+          "last cell %d (%.2f s of %.2f s) analysed, decided for R1..R3; no cell after it"
+          % (lastc, (len(xc) - lastc * pc.cellN) / float(sr), pc.cellN / float(sr)))
+    # D5 / D6 / D7 leading / trailing / internal silence and very quiet material
+    sil = np.zeros(int(5.0 * sr))
+    quiet = srcs["15s"] * 10 ** (-45 / 20.0)                     # about -70 dBFS RMS
+    xs5 = np.concatenate([sil, srcs["15s"][:8 * sr], np.zeros(3 * sr), quiet[:6 * sr], sil])
+    outp = os.path.join(tmp, "sil.wav")
+    for dry in (0.0, -100.0):
+        c = _v09cfg(range=9.0, reps=3, interval=3.0, dry_db=dry)
+        proc, pl, fin = offline_compose(xs5, sr, c, outp)
+        y, _ = sf.read(outp, dtype="float64", always_2d=True)
+        yu, pu = render_array(xs5, sr, _v09cfg(range=9.0, reps=3, interval=3.0, dry_db=dry))
+        same = float(np.max(np.abs(yu[fin["lead"]:fin["end"]] - y)))
+        removed = np.concatenate([yu[:fin["lead"]].ravel(), yu[fin["end"]:].ravel()])
+        if dry == 0.0:
+            d_ok = fin["lead"] == 0 and fin["end"] == len(yu)
+            msg = "dry: kept from 0 (5 s of source silence)"
+        else:
+            r1 = min(e["onset"] for e in pu.ev_dicts)
+            d_ok = fin["lead"] == r1 and fin["end"] == pu.natural_end()
+            msg = "no dry: starts at R1 (%.1f s), whose own 5 s of silence are kept" % (r1 / float(sr))
+        check("silence: source silence, pauses, -70 dBFS material and decays kept (%s)" %
+              ("dry" if dry == 0.0 else "no dry"),
+              d_ok and same < 1e-6 and (len(removed) == 0 or float(np.max(np.abs(removed))) == 0.0),
+              "%s; %.2f s trimmed in all, every removed sample exactly 0" %
+              (msg, (fin["lead"] + fin["trail_removed"]) / float(sr)))
+    # D8 Responsive after the source is exhausted: resolved, finite
+    xr = _gesture_input(np, sr, [(0.0, 3.0), (5.0, 1.0), (8.0, 2.5)])
+    _, pr = render_array(xr, sr, _v09cfg(process="responsive", resp_strategy="onset",
+                                         max_wait=6.0, reps=4, range=3.0, interval=1.5))
+    after = [e for e in pr.ev_dicts if e["nominal"] > len(xr) + ACT_LAG_S * sr]
+    check("Responsive after the end of the source: every return resolved, finitely",
+          pr.complete() and after and all(e["reason"] in ("exhausted", "silence", "forced")
+                                          for e in after) and
+          max(e["nominal"] - e["due"] for e in pr.ev_dicts) <= 6.0 * sr + pr.tick,
+          "%d returns after the source; reasons %s; last ends %.1f s after the source"
+          % (len(after), sorted(collections.Counter(e["reason"] for e in after).items()),
+             (pr.natural_end() - len(xr)) / float(sr)))
+    # D9 plan = render (every onset), Temporal + quantization and Responsive
+    for kw in (dict(process="temporal", target=0.9, transition=24.0, quant="independent",
+                    grid=0.41, grid_ratio=1.31, grid_phase="distributed", q_traj="arch",
+                    q_start=0.0, q_target=90.0, q_transition=16.0),
+               dict(process="responsive", resp_strategy="silence", max_wait=4.0, reps=3,
+                    range=3.0, interval=2.0, quant="shared", grid=0.5, q_start=60.0)):
+        xx = xr if kw["process"] == "responsive" else srcs["47s"]
+        c = _v09cfg(**kw)
+        pp = plan_pass(xx, sr, c)
+        _, pr2 = render_array(xx, sr, _v09cfg(**kw))
+        a = sorted((e["b"], e["k"], e["onset"], e["end"]) for e in pp.ev_dicts)
+        b = sorted((e["b"], e["k"], e["onset"], e["end"]) for e in pr2.ev_dicts)
+        check("plan = render (%s): every planned onset and end" % kw["process"], a == b,
+              "%d returns" % len(a))
+    # D10 process timing: absolute / source / planned output (bounded)
+    x47 = srcs["47s"]
+    kk = dict(process="temporal", trajectory="arch", target=1.3, interval=6.0, transition=360.0,
+              quant="independent", grid=0.41, grid_ratio=1.31, q_traj="arch", q_start=0.0,
+              q_target=90.0, q_transition=240.0, range=9.0)
+    ca = _v09cfg(process_timing="absolute", **kk)
+    plan_offline(x47, sr, ca)
+    cs = _v09cfg(process_timing="source", process_pct=50.0, **kk)
+    plan_offline(x47, sr, cs)
+    co = _v09cfg(process_timing="output", **kk)
+    po = plan_offline(x47, sr, co)
+    check("process timing: absolute / relative to source / planned output (66.7 % kept)",
+          ca.transition == 360.0 and ca.q_transition == 240.0 and
+          abs(cs.transition - 23.5) < 1e-9 and abs(cs.q_transition / cs.transition - 2 / 3.) < 1e-9
+          and po["timing"]["converged"] == 1 and
+          abs(co.transition - po["timing"]["ref_s"]) < 1e-9,
+          "source 50 %%: %.1f / %.1f s; planned output: %.1f / %.1f s after %d step(s) "
+          "(planned %.1f s)" % (cs.transition, cs.q_transition, co.transition, co.q_transition,
+                                po["timing"]["iterations"], po["planned_s"]))
+    # D11 Fit / Match / Fixed through the whole renderer (cmd_render)
+    wav = os.path.join(tmp, "src120.wav")
+    sf.write(wav, srcs["120s"].astype("float32"), sr, subtype="FLOAT")
+
+    def rend(name, *extra):
+        o, s_, lg = (os.path.join(tmp, name + x_) for x_ in (".wav", ".txt", ".tsv"))
+        a = build_parser().parse_args(["render", "--input", wav, "--output", o, "--summary", s_,
+                                       "--log", lg, "--structure", "loop", "--range", "20",
+                                       "--reps", "6", "--interval", "5", "--selection", "none",
+                                       "--normalize", "1", "--crescendo", "6", "--density",
+                                       "0.4", "--dry-db", "-100", "--seed", "3"] + list(extra))
+        rc = cmd_render(a)
+        sm = read_kv(s_)
+        n = sf.info(o).frames if os.path.exists(o) and rc == 0 else 0
+        return rc, sm, n / float(sr), o
+    rc, sm, d, _ = rend("fit", "--out-mode", "fit", "--target-out", "150")
+    check("Fit to Target 150 s: the rendered result is 150 s", rc == 0 and abs(d - 150.0) <= 0.01
+          and sm.get("plan_fit_status") == "exact",
+          "%.3f s, Interval %s -> %s s" % (d, sm.get("interval_user"), sm.get("interval_eff")))
+    rc, sm, d, _ = rend("match", "--out-mode", "match")
+    check("Match Source (impossible here): closest achievable, the reason reported",
+          rc == 0 and sm.get("plan_fit_status") == "closest achievable" and
+          "shortest achievable" in sm.get("plan_constraint", "") and d > 120.0,
+          "%.2f s for a 120 s source: %s" % (d, sm.get("plan_constraint", "")[:70]))
+    rc, sm, d, o = rend("fixa", "--out-mode", "fixed", "--target-out", "100")
+    check("Fixed Duration overrun, no choice made: nothing rendered, conflict reported",
+          rc == 3 and sm.get("fixed_conflict") == "1" and not os.path.exists(o),
+          sm.get("error", "")[:80])
+    rc, sm, d, o = rend("fixt", "--out-mode", "fixed", "--target-out", "100", "--fixed-overrun",
+                        "truncate")
+    yt, _ = sf.read(o, dtype="float64", always_2d=True)
+    rc2, sm2, d2, _ = rend("fixc", "--out-mode", "fixed", "--target-out", "100",
+                          "--fixed-overrun", "complete")
+    rc3, sm3, d3, o3 = rend("fixp", "--out-mode", "fixed", "--target-out", "180")
+    yp, _ = sf.read(o3, dtype="float64", always_2d=True)
+    check("Fixed Duration: truncate (10 ms fade) / complete / pad - each explicit",
+          rc == 0 and abs(d - 100.0) < 1e-9 and float(np.max(np.abs(yt[-1]))) < 1e-6 and
+          rc2 == 0 and abs(d2 - 145.0) < 0.01 and rc3 == 0 and abs(d3 - 180.0) < 1e-9 and
+          float(np.max(np.abs(yp[-int(35 * sr):]))) == 0.0,
+          "truncated %s s; completed %.1f s (%s s beyond); padded %s s" %
+          (sm.get("fixed_truncated_s"), d2, sm2.get("fixed_completed_beyond_s"),
+           sm3.get("fixed_padded_s")))
+    # D12 mix and stems: identical trimming boundaries
+    sd = os.path.join(tmp, "save09")
+    rc, sm, d, o = rend("both", "--save-mode", "both", "--save-dir", sd, "--routing", "stereo",
+                        "--density", "0", "--normalize", "0")
+    mixp = sm.get("saved_mix", "").split("|")[0]
+    stp = sm.get("saved_repetitions", "").split("|")[0]
+    yr, _ = sf.read(o, dtype="float64", always_2d=True)
+    ym, _ = sf.read(mixp, dtype="float64", always_2d=True)
+    ysx, _ = sf.read(stp, dtype="float64", always_2d=True)
+    pl = np.array([math.cos((-1.0 + 2.0 * k / 5.0 + 1.0) * math.pi / 4.0) for k in range(6)])
+    e_mix = float(np.max(np.abs(yr - ym)))
+    e_sum = float(np.max(np.abs(yr[:, 0] - ysx @ pl)))
+    check("trimmed result, saved mix and saved repetitions: one timeline",
+          float(sm.get("trim_leading_s", 0)) > 0 and len(yr) == len(ym) == len(ysx) and
+          e_mix < 1e-6 and e_sum < 1e-5,
+          "%.2f s trimmed at the start; %d frames in all three; mix = result (%.1e); "
+          "result L = sum of panned stems (%.1e)" % (float(sm["trim_leading_s"]), len(yr),
+                                                     e_mix, e_sum))
+    # D13 Session_minutes does not shorten or pad an offline render
+    y1, _ = render_array(srcs["15s"], sr, _v09cfg(range=6.0, reps=3, interval=2.0))
+    y2, _ = render_array(srcs["15s"], sr, _v09cfg(range=6.0, reps=3, interval=2.0,
+                                                  session_minutes=0.05))
+    check("Session_minutes is live only: no effect offline",
+          y1.shape == y2.shape and float(np.max(np.abs(y1 - y2))) == 0.0,
+          "%.2f s either way" % (len(y1) / float(sr)))
 
 
 def _tests_v081(np, sr, check, xm, faithful, tmp, sf):
@@ -5223,6 +6922,44 @@ def add_cfg(p):
                         "channel per repetition), both")
     p.add_argument("--save-dir", dest="save_dir", default="",
                    help="folder for saved performances (outside the session folder)")
+    # ---- v0.9 temporal organisation (repetition-onset quantization) ----
+    p.add_argument("--quant", default="off", choices=list(QUANT_MODES),
+                   help="quantization of the repetition onsets (Loop / Block): off, shared "
+                        "(one grid), independent (G(k) = grid x ratio^(k-1)), custom")
+    p.add_argument("--grid", type=float, default=0.5, help="(base) grid interval, s")
+    p.add_argument("--grid-ratio", dest="grid_ratio", type=float, default=1.3)
+    p.add_argument("--custom-grids", dest="custom_grids", default="",
+                   help="custom: one interval per repetition, e.g. '0.37,0.53,0.79,1.13,1.67,2.31'")
+    p.add_argument("--grid-phase", dest="grid_phase", default="aligned", choices=list(GRID_PHASES))
+    p.add_argument("--quant-dir", dest="quant_dir", default="forward", choices=list(QUANT_DIRS))
+    p.add_argument("--q-traj", dest="q_traj", default="static", choices=list(QUANT_TRAJ))
+    p.add_argument("--q-start", dest="q_start", type=float, default=65.0, help="strength %%")
+    p.add_argument("--q-target", dest="q_target", type=float, default=100.0, help="strength %%")
+    p.add_argument("--q-transition", dest="q_transition", type=float, default=300.0,
+                   help="duration of the strength trajectory, s")
+    # ---- v0.9 offline composition (render / plan) ----
+    p.add_argument("--out-mode", dest="out_mode", default="natural", choices=list(OUT_MODES),
+                   help="offline output duration: natural (default), match (the source), fit "
+                        "(--target-out), fixed (--target-out), legacy (v0.8 zero-padded length)")
+    p.add_argument("--target-out", dest="target_out", type=float, default=0.0)
+    p.add_argument("--fixed-overrun", dest="fixed_overrun", default="ask",
+                   choices=["ask", "complete", "truncate"],
+                   help="fixed: returns beyond the window - ask (report, render nothing), "
+                        "complete (allow), truncate (cut with a 10 ms fade)")
+    p.add_argument("--process-timing", dest="process_timing", default="source",
+                   choices=list(PROC_TIMINGS),
+                   help="offline: the long-term trajectories in absolute seconds, relative to "
+                        "the source, or relative to the planned output")
+    p.add_argument("--process-pct", dest="process_pct", type=float, default=100.0)
+    p.add_argument("--trim-lead", dest="trim_lead", type=int, default=1)
+    p.add_argument("--trim-trail", dest="trim_trail", type=int, default=1)
+    # ---- v0.9 temporal articulation ----
+    p.add_argument("--event-release-ms", dest="event_release_ms", type=float, default=10.0,
+                   help="fade at the end of a return that is cut (10 = anti-click; 50 soft, "
+                        "150 smooth, 500 organic); also the Fixed-Duration truncation fade")
+    p.add_argument("--cell-release-ms", dest="cell_release_ms", type=float, default=15.0,
+                   help="release of a sounding cell when the next is held back / forgotten "
+                        "(15 = the v0.8 gate; longer = a fade inside the cell, at most one cell)")
 
 
 def np_copy(x):
@@ -5265,6 +7002,11 @@ def build_parser():
     p.add_argument("--summary", default="")
     p.add_argument("--preset-name", dest="preset_name", default="")
     add_cfg(p)
+    p = sub.add_parser("plan", help="v0.9: the offline plan only (pre-render information)")
+    p.add_argument("--input", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--preset-name", dest="preset_name", default="")
+    add_cfg(p)
     p = sub.add_parser("serve")
     p.add_argument("--session", required=True)
     p.add_argument("--preset-name", dest="preset_name", default="")
@@ -5292,7 +7034,7 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     fn = {"probe": cmd_probe, "devices": cmd_devices, "render": cmd_render, "serve": cmd_serve,
-          "run": cmd_run, "check": cmd_check, "cleanup": cmd_cleanup, "cleanup-stale": cmd_cleanup_stale,
+          "run": cmd_run, "check": cmd_check, "plan": cmd_plan, "cleanup": cmd_cleanup, "cleanup-stale": cmd_cleanup_stale,
           "self-test": cmd_self_test}[args.cmd]
     return fn(args)
 
