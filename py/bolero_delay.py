@@ -159,7 +159,7 @@ import threading
 import time
 
 T_PROCESS_START = time.perf_counter()
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 SESSION_PREFIX = "AudioTools_BD_"
 HEARTBEAT_TIMEOUT_S = 20.0
 SHIFT_WINDOW_S = 0.06          # margins only (v0.1 uses the phase vocoder)
@@ -302,8 +302,11 @@ class Config:
             # overlap (Interval < Range) or leave gaps (Interval > Range)
             self.interval = clamp(self.interval_req, 0.5, 4.0 * self.range_s)
         else:
-            # continuous delay: k x Interval must fit into the memory
-            self.interval = clamp(self.interval_req, 0.5, self.range_s / self.reps)
+            # continuous delay.  v0.10: the delays are musical decisions, the
+            # memory a technical requirement - Interval_s is no longer reduced
+            # to Range_s / Repetitions; the memory is allocated for the
+            # longest delay (see memory_errors).  Only the 0.5 s floor stays.
+            self.interval = max(0.5, self.interval_req)
         self.interval_clamped = abs(self.interval - self.interval_req) > 1e-9
         # ---- v0.8 compositional process / routing / saving ----
         g = lambda name, d: getattr(a, name, d)                     # noqa: E731
@@ -346,6 +349,57 @@ class Config:
         # the next one is held back / forgotten (15 ms = the v0.8 gate).
         self.event_release = float(g("event_release_ms", 1000.0 * EDGE_S)) / 1000.0
         self.cell_release = float(g("cell_release_ms", 1000.0 * GATE_RAMP_S)) / 1000.0
+        # ---- v0.10 continuous-delay architecture ----
+        self.cd_arch = str(g("cd_arch", "classic"))
+        self.delay_dist = str(g("delay_dist", "equal"))
+        self.delay_base = float(g("delay_base", 10.0))
+        self.delay_ratio = float(g("delay_ratio", 2.0))
+        self.delay_gap = float(g("delay_gap", 15.0))
+        self.delay_gap_step = float(g("delay_gap_step", 5.0))
+        self.delay_list = str(g("delay_list", "") or "")
+        self.delay_rmin = float(g("delay_rand_min", 5.0))
+        self.delay_rmax = float(g("delay_rand_max", 120.0))
+        self.dyn_mode = str(g("dyn_mode", "off"))
+        self.dyn_shape = str(g("dyn_shape", "crescendo"))
+        self.dyn_shapes = str(g("dyn_shapes", "") or "")
+        self.dyn_start_db = float(g("dyn_start_db", 0.0))
+        self.dyn_target_db = float(g("dyn_target_db", -30.0))
+        self.dyn_starts = str(g("dyn_starts", "") or "")
+        self.dyn_targets = str(g("dyn_targets", "") or "")
+        self.dyn_t0 = float(g("dyn_t0", 0.0))
+        self.dyn_dur = float(g("dyn_dur", 100.0))
+        self.dyn_t0s = str(g("dyn_t0s", "") or "")
+        self.dyn_durs = str(g("dyn_durs", "") or "")
+        self.dyn_peak = float(g("dyn_peak", 50.0))
+        self.dyn_peaks = str(g("dyn_peaks", "") or "")
+        self.dyn_groups = str(g("dyn_groups", "") or "")
+        self.sp_mode = str(g("sp_mode", "fixed"))
+        self.sp_shape = str(g("sp_shape", "smooth"))
+        self.sp_shapes = str(g("sp_shapes", "") or "")
+        self.sp_starts = str(g("sp_starts", "") or "")
+        self.sp_targets = str(g("sp_targets", "") or "")
+        self.sp_t0 = float(g("sp_t0", 0.0))
+        self.sp_dur = float(g("sp_dur", 100.0))
+        self.sp_t0s = str(g("sp_t0s", "") or "")
+        self.sp_durs = str(g("sp_durs", "") or "")
+        self.life_mode = str(g("life_mode", "off"))
+        self.life_in_first = float(g("life_in_first", 0.0))
+        self.life_in_step = float(g("life_in_step", 10.0))
+        self.life_in_fade = float(g("life_in_fade", 5.0))
+        self.life_out_first = float(g("life_out_first", 50.0))
+        self.life_out_step = float(g("life_out_step", 10.0))
+        self.life_out_fade = float(g("life_out_fade", 10.0))
+        self.life_entry = str(g("life_entry", "") or "")
+        self.life_entry_fade = str(g("life_entry_fade", "") or "")
+        self.life_exit = str(g("life_exit", "") or "")
+        self.life_exit_fade = str(g("life_exit_fade", "") or "")
+        self.formal_ref = str(g("formal_ref", "memory"))
+        self.live_source_s = float(g("live_source_s", 600.0))
+        self.session_min = float(g("session_minutes", 0.0) or 0.0)
+        self.delay_error = ""
+        self.delays = self._make_delays() if self.structure == "delay" else []
+        self.formal = None               # set by prepare_formal (Process Counterpoint)
+        self.layers = None
         # the transitions as the user gave them; the offline planner may
         # replace self.transition / self.q_transition by effective values
         self.transition_abs = self.transition
@@ -353,6 +407,99 @@ class Config:
         self.interval_user, self.target_user = self.interval, self.target
         self.grid_error = ""
         self.grids, self.phases = self._make_grids()
+
+    # ---------------- v0.10 delays ----------------
+    def _make_delays(self):
+        """the fixed delay of every repetition layer (seconds, layer order).
+        Classic, and the Equal distribution: D_k = k x Interval_s.
+        Geometric: D_k = base x ratio^(k-1).  Fibonacci: D_k = base x F(k+1)
+        with F = 1, 1, 2, 3, 5, 8 ... (base x 1, 2, 3, 5, 8 ...).
+        Expanding: D_1 = base, D_k = D_(k-1) + gap + (k-2) x step.
+        Contracting: D_1 = base, D_k = D_(k-1) + gap - (k-2) x step (every
+        gap must stay > 0).  Seeded Random: D_k = min + u_k (max - min), u_k
+        from the seed (rng [seed, 31337, k]), rounded to 1 ms, NOT sorted.
+        Custom: exactly one value per repetition, order kept (not sorted)."""
+        R = self.reps
+        dist = "equal" if self.cd_arch == "classic" else self.delay_dist
+        if dist == "equal":
+            return [k * self.interval for k in range(1, R + 1)]
+        if dist == "geometric":
+            return [self.delay_base * self.delay_ratio ** (k - 1) for k in range(1, R + 1)]
+        if dist == "fibonacci":
+            F = [1, 1]
+            while len(F) < R + 2:
+                F.append(F[-1] + F[-2])
+            return [self.delay_base * F[k] for k in range(1, R + 1)]
+        if dist in ("expanding", "contracting"):
+            D, sgn = [self.delay_base], (1.0 if dist == "expanding" else -1.0)
+            for k in range(2, R + 1):
+                gap = self.delay_gap + sgn * (k - 2) * self.delay_gap_step
+                if gap <= 0:
+                    self.delay_error = ("Contracting Intervals: the gap before R%d would be %.3f s "
+                                        "(gap %.3f s - %d x step %.3f s); every gap must stay "
+                                        "positive" % (k, gap, self.delay_gap, k - 2,
+                                                      self.delay_gap_step))
+                    return []
+                D.append(D[-1] + gap)
+            return D
+        if dist == "random":
+            import numpy as np
+            return [round(self.delay_rmin + float(np.random.default_rng([self.seed, 31337, k])
+                                                  .random()) * (self.delay_rmax - self.delay_rmin), 3)
+                    for k in range(1, R + 1)]
+        if dist == "custom":
+            vals, err = parse_list(self.delay_list, R, "Custom_delays_s")
+            if err:
+                self.delay_error = err
+                return []
+            return vals
+        self.delay_error = "unknown delay distribution '%s'" % dist
+        return []
+
+    def cd_errors(self):
+        """v0.10: the continuous-delay architecture - refused with a reason,
+        never replaced silently"""
+        e = []
+        if self.cd_arch not in CD_ARCHS:
+            return ["unknown continuous-delay architecture '%s'" % self.cd_arch]
+        if self.structure != "delay":
+            if self.cd_arch != "classic":
+                e.append("Continuous_delay_architecture applies to Structure = Continuous delay "
+                         "only (here %s)" % self.structure)
+            return e
+        if self.delay_error:
+            return [self.delay_error]
+        if self.cd_arch != "classic":
+            if self.delay_dist not in DELAY_DISTS:
+                e.append("unknown delay distribution '%s'" % self.delay_dist)
+            name = "Independent Delays" if self.cd_arch == "independent" else "Process Counterpoint"
+            bad = []
+            if self.process != "standard":
+                bad.append("Compositional process %s -> Standard" % self.process)
+            if self.selection != "none":
+                bad.append("Selection %s -> No selection" % self.selection)
+            if self.quant != "off":
+                bad.append("Quantization %s -> Off" % self.quant)
+            if bad:
+                e.append(name + " reads complete continuous streams: it needs Standard process, "
+                         "No selection and Quantization Off (" + "; ".join(bad) + ")")
+            if self.cd_arch == "independent" and (self.dyn_mode != "off" or self.sp_mode != "fixed"
+                                                  or self.life_mode != "off"):
+                e.append("Independent Delays has no dynamic, spatial or lifecycle trajectories - "
+                         "choose Process Counterpoint for those (or set them Off / Fixed)")
+        for k, d in enumerate(self.delays, 1):
+            if not d >= DELAY_MIN_S - 1e-9:
+                e.append("the delay of R%d is %.3f s; the shortest delay is %.1f s"
+                         % (k, d, DELAY_MIN_S))
+                break
+        if self.cd_arch == "counterpoint":
+            for nm, v, ok in (("dynamic", self.dyn_mode, DYN_MODES),
+                              ("spatial", self.sp_mode, SP_MODES),
+                              ("lifecycle", self.life_mode, LIFE_MODES),
+                              ("formal time reference", self.formal_ref, FORMAL_REFS)):
+                if v not in ok:
+                    e.append("unknown %s mode '%s'" % (nm, v))
+        return e
 
     # ---------------- v0.9 grids ----------------
     def _make_grids(self):
@@ -440,6 +587,7 @@ class Config:
             e.append("unknown response strategy '%s'" % self.resp_strategy)
         e += self.quant_errors()
         e += self.offline_errors()
+        e += self.cd_errors()
         if not (EDGE_S - 1e-9 <= self.event_release <= RELEASE_MAX_S + 1e-9):
             e.append("Event_release_ms must lie between %.0f and %.0f ms (%.0f ms = the anti-click "
                      "edge)" % (1000 * EDGE_S, 1000 * RELEASE_MAX_S, 1000 * EDGE_S))
@@ -539,6 +687,350 @@ def raised_cosine(n, rising=True):
         return np.zeros(0, np.float32)
     w = 0.5 - 0.5 * np.cos(np.pi * (np.arange(n) + 0.5) / n)
     return (w if rising else w[::-1]).astype(np.float32)
+
+
+# ======================= v0.10 continuous process counterpoint =======================
+def parse_list(text, n, name, kind=float, allow_empty=False):
+    """one value per repetition; returns (values, error).  Empty -> ([], '')
+    when allow_empty (the shared value is used), else an error."""
+    t = str(text or "").replace(";", ",")
+    if kind is not str:
+        t = t.replace(" ", ",")         # (numbers may be separated by spaces too)
+    items = [w for w in t.split(",") if w.strip() != ""]
+    if not items:
+        return ([], "") if allow_empty else ([], "%s: no values given" % name)
+    if len(items) != n:
+        return [], ("%s: exactly one value per repetition is needed (%d given, %d repetitions)"
+                    % (name, len(items), n))
+    out = []
+    for w in items:
+        try:
+            out.append(kind(w.strip()))
+        except ValueError:
+            return [], "%s: '%s' is not a valid value" % (name, w.strip())
+    if kind is float:
+        import math
+        if any(not math.isfinite(v) for v in out):
+            return [], "%s: values must be finite" % name
+    return out, ""
+
+
+def _rc(u):
+    """raised cosine 0 -> 1 on u in [0, 1] (clipped)"""
+    import numpy as np
+    u = np.clip(u, 0.0, 1.0)
+    return 0.5 - 0.5 * np.cos(np.pi * u)
+
+
+def shape_curve(shape, u, peak=0.5):
+    """the normalised path f(u) in [0, 1] of a dynamic / spatial shape,
+    u = progress in [0, 1] (the caller holds the end values outside the
+    window).  0 = the 'low' end, 1 = the 'high' end (see dyn_db)."""
+    import numpy as np
+    u = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    p = min(max(float(peak), 0.01), 0.99)
+    if shape in ("constant", "fixed"):
+        return np.zeros_like(u)
+    if shape in ("crescendo", "decrescendo", "linear_up"):
+        return _rc(u)
+    if shape == "linear":
+        return u.copy()
+    if shape in ("smooth",):
+        return _rc(u)
+    if shape in ("arch", "inverse_arch"):
+        return np.where(u <= p, _rc(u / p), _rc((1.0 - u) / (1.0 - p)))
+    if shape in ("delayed_crescendo", "delayed_decrescendo"):
+        return np.where(u <= p, 0.0, _rc((u - p) / (1.0 - p)))
+    if shape == "double_arch":
+        a = np.where(u <= 0.25, _rc(u / 0.25), _rc((0.5 - u) / 0.25))
+        b = np.where(u <= 0.75, _rc((u - 0.5) / 0.25), _rc((1.0 - u) / 0.25))
+        return np.where(u <= 0.5, a, b)
+    raise ValueError("unknown shape " + str(shape))
+
+
+def dyn_db(shape, start_db, target_db, tf, t0, dur, peak):
+    """dynamic level (dB) at formal times tf (s).  Level-pair semantics: the
+    shape decides the direction between the two levels -
+    lo = min(start, target), hi = max(start, target):
+      constant              start level throughout
+      crescendo             lo -> hi             decrescendo          hi -> lo
+      arch                  lo -> hi (peak) -> lo
+      inverse arch          hi -> lo (trough) -> hi
+      delayed crescendo     lo held until peak position, then lo -> hi
+      delayed decrescendo   hi held until peak position, then hi -> lo
+      double arch           lo -> hi -> lo -> hi -> lo (two arches, halves)
+    raised-cosine segments; before t0 / after t0 + dur the end values hold."""
+    import numpy as np
+    tf = np.asarray(tf, dtype=np.float64)
+    if shape == "constant":
+        return np.full(tf.shape, float(start_db))
+    lo, hi = min(start_db, target_db), max(start_db, target_db)
+    u = (tf - t0) / max(dur, 1e-9)
+    f = shape_curve(shape, u, peak)
+    if shape in ("decrescendo", "inverse_arch", "delayed_decrescendo"):
+        return hi - (hi - lo) * f
+    return lo + (hi - lo) * f
+
+
+def pan_pos(shape, start, target, tf, t0, dur):
+    """spatial position in [-1, 1] at formal times tf: fixed = start; linear /
+    smooth move start -> target; arch goes start -> target -> start;
+    inverse arch goes target -> start -> target.  End values hold."""
+    import numpy as np
+    tf = np.asarray(tf, dtype=np.float64)
+    if shape == "fixed":
+        return np.full(tf.shape, float(start))
+    u = (tf - t0) / max(dur, 1e-9)
+    if shape == "inverse_arch":
+        return target + (start - target) * shape_curve("arch", u)
+    f = shape_curve(shape, u)
+    return np.clip(start + (target - start) * f, -1.0, 1.0)
+
+
+def life_gain(L, tf):
+    """structural lifecycle envelope (0..1) of one layer at formal times tf:
+    raised-cosine fade-in starting at entry, raised-cosine fade-out starting
+    at exit.  entry None = present from the start, exit None = never leaves."""
+    import numpy as np
+    tf = np.asarray(tf, dtype=np.float64)
+    g = np.ones(tf.shape)
+    if L.get("entry") is not None:
+        g = g * _rc((tf - L["entry"]) / max(L["entry_fade"], 1e-9))
+    if L.get("exit") is not None:
+        g = g * (1.0 - _rc((tf - L["exit"]) / max(L["exit_fade"], 1e-9)))
+    return g
+
+
+def _alt_spread(R, spread=1.0):
+    """default positions -1 .. +1 across the layers (the classic spread)"""
+    return [(-1.0 + 2.0 * (k - 1) / (R - 1)) * spread if R > 1 else 0.0 for k in range(1, R + 1)]
+
+
+def formal_window(cfg, source_s=None, live=False):
+    """(origin_s, length_s, label) of the formal clock in delay-processor
+    time (t = 0 is the first input sample / START).  Errors as a string."""
+    D = cfg.delays
+    Dmin, Dmax = min(D), max(D)
+    ref = cfg.formal_ref
+    if ref == "absolute":
+        return 0.0, None, "Absolute seconds (from the first source sample / START)", ""
+    if ref == "session":
+        if not live:
+            return 0.0, None, "", ("Relative to Planned Session is a live reference; offline use "
+                                   "Relative to Memory Span, Source or Planned Output")
+        if not cfg.session_min > 0:
+            return 0.0, None, "", ("Relative to Planned Session needs Session_minutes > 0")
+        return 0.0, 60.0 * cfg.session_min, "Planned session %.1f min" % cfg.session_min, ""
+    if live and ref in ("source", "output"):
+        return 0.0, None, "", ("Relative to %s is not available live: the source length is unknown "
+                               "before STOP.  Choose Absolute Seconds, Relative to Planned Session, "
+                               "or Relative to Memory Span with an explicit prospective duration"
+                               % ("Source" if ref == "source" else "Planned Output"))
+    T = float(cfg.live_source_s) if live else float(source_s)
+    if live and not T > 0:
+        return 0.0, None, "", "the prospective live duration must be > 0 s"
+    if ref == "source":
+        return 0.0, T, "Source %.2f s" % T, ""
+    if ref == "output":
+        return 0.0, T + Dmax, "Planned output %.2f s (before trimming)" % (T + Dmax), ""
+    # memory span: first delayed sample .. natural end of the last delayed stream
+    lab = ("Memory span %.2f .. %.2f s" % (Dmin, T + Dmax) if not live else
+           "Memory span (live planning reference, prospective input %.1f s): %.2f .. %.2f s"
+           % (T, Dmin, T + Dmax))
+    return Dmin, T + Dmax - Dmin, lab, ""
+
+
+def prepare_formal(cfg, sr, source_s=None, live=False):
+    """v0.10: resolve every per-layer trajectory into seconds of processor
+    time.  Sets cfg.layers (one dict per layer) and cfg.formal; returns a
+    list of errors (nothing is replaced silently)."""
+    cfg.layers, cfg.formal = None, None
+    if cfg.structure != "delay" or cfg.cd_arch == "classic" or not cfg.delays:
+        return []
+    R, e = cfg.reps, []
+    if cfg.cd_arch == "independent":
+        cfg.layers = [dict(k=k, D=cfg.delays[k - 1], dyn=None, sp=None, life=None)
+                      for k in range(1, R + 1)]
+        return []
+    org, length, lab, err = formal_window(cfg, source_s, live)
+    if err:
+        return [err]
+    pct = cfg.formal_ref != "absolute"
+    if pct and not (length and length > 0):
+        return ["the formal reference has no length"]
+    unit = "%" if pct else "s"
+
+    def tm(v):          # formal value -> processor seconds
+        return org + (v / 100.0 * length if pct else v)
+
+    def dur(v):
+        return v / 100.0 * length if pct else v
+
+    def lst(text, name, kind=float):
+        vals, er = parse_list(text, R, name, kind, allow_empty=True)
+        if er:
+            e.append(er)
+        return vals
+
+    L = [dict(k=k, D=cfg.delays[k - 1], dyn=None, sp=None, life=None) for k in range(1, R + 1)]
+    # ---------------- dynamic ----------------
+    dm = cfg.dyn_mode
+    if dm != "off":
+        shapes = [cfg.dyn_shape] * R
+        if dm in ("independent", "custom"):
+            sh = lst(cfg.dyn_shapes, "Dynamic shapes", str)
+            if sh:
+                shapes = [w.strip().lower().replace(" ", "_") for w in sh]
+            elif dm == "independent":
+                e.append("Independent dynamics: one shape per layer is needed (Dynamic shapes)")
+        starts = [cfg.dyn_start_db] * R
+        targets = [cfg.dyn_target_db] * R
+        t0s = [cfg.dyn_t0] * R
+        durs = [cfg.dyn_dur] * R
+        peaks = [cfg.dyn_peak] * R
+        if dm == "custom":
+            starts = lst(cfg.dyn_starts, "Start levels dB") or starts
+            targets = lst(cfg.dyn_targets, "Target levels dB") or targets
+            t0s = lst(cfg.dyn_t0s, "Dynamic start times") or t0s
+            durs = lst(cfg.dyn_durs, "Dynamic durations") or durs
+            peaks = lst(cfg.dyn_peaks, "Peak positions %") or peaks
+        groups = ["A" if k % 2 == 1 else "B" for k in range(1, R + 1)]
+        if dm == "competing":
+            g = lst(cfg.dyn_groups, "Competing groups", str)
+            if g:
+                groups = [w.strip().upper() for w in g]
+                if any(w not in ("A", "B") for w in groups):
+                    e.append("Competing groups: use A or B for every layer")
+        mirror = {"crescendo": "decrescendo", "decrescendo": "crescendo", "arch": "inverse_arch",
+                  "inverse_arch": "arch", "delayed_crescendo": "delayed_decrescendo",
+                  "delayed_decrescendo": "delayed_crescendo", "double_arch": "double_arch",
+                  "constant": "constant"}
+        for i in range(R):
+            sh = shapes[i]
+            if dm == "competing" and groups[i] == "B":
+                sh = mirror.get(sh, sh)
+            if sh not in DYN_SHAPES:
+                e.append("R%d: unknown dynamic shape '%s'" % (i + 1, sh))
+                continue
+            for nm, v in (("start", starts[i]), ("target", targets[i])):
+                if not DYN_DB_MIN <= v <= DYN_DB_MAX:
+                    e.append("R%d: dynamic %s level %.1f dB is outside %.0f .. +%.0f dB"
+                             % (i + 1, nm, v, DYN_DB_MIN, DYN_DB_MAX))
+            if not durs[i] > 0:
+                e.append("R%d: the dynamic duration must be > 0" % (i + 1))
+            if not 1.0 <= peaks[i] <= 99.0:
+                e.append("R%d: Peak_position_percent must be 1 .. 99" % (i + 1))
+            L[i]["dyn"] = dict(shape=sh, start_db=starts[i], target_db=targets[i],
+                               t0=tm(t0s[i]), dur=dur(durs[i]), peak=peaks[i] / 100.0,
+                               group=groups[i] if dm == "competing" else "",
+                               f_t0=t0s[i], f_dur=durs[i])
+    # ---------------- spatial ----------------
+    sm = cfg.sp_mode
+    if sm != "fixed":
+        spread = _alt_spread(R)
+        shapes = [cfg.sp_shape] * R
+        sl = lst(cfg.sp_shapes, "Spatial shapes", str)
+        if sl:
+            shapes = [w.strip().lower().replace(" ", "_") for w in sl]
+        st_l = lst(cfg.sp_starts, "Start positions")
+        tg_l = lst(cfg.sp_targets, "Target positions")
+        if sm == "convergence":
+            st, tg = st_l or spread, tg_l or [0.0] * R
+        elif sm == "divergence":
+            st, tg = st_l or [0.0] * R, tg_l or spread
+        elif sm == "opposing":
+            st = st_l or [(-1.0 if k % 2 == 1 else 1.0) * (1.0 - 0.5 * ((k - 1) // 2) / max(1, (R - 1) // 2))
+                          for k in range(1, R + 1)]
+            tg = tg_l or [-v for v in st]
+        elif sm == "exchange":
+            st = st_l or spread
+            tg = list(st)
+            for i in range(0, R - 1, 2):
+                tg[i], tg[i + 1] = st[i + 1], st[i]
+            if tg_l:
+                tg = tg_l
+        else:   # independent / custom
+            st, tg = st_l, tg_l
+            if not st or not tg:
+                e.append("%s spatial paths need start and target positions for every layer"
+                         % ("Independent" if sm == "independent" else "Custom"))
+                st, tg = st or spread, tg or spread
+        t0s, durs = [cfg.sp_t0] * R, [cfg.sp_dur] * R
+        if sm == "custom":
+            t0s = lst(cfg.sp_t0s, "Spatial start times") or t0s
+            durs = lst(cfg.sp_durs, "Spatial durations") or durs
+        for i in range(R):
+            if shapes[i] not in SP_SHAPES:
+                e.append("R%d: unknown spatial shape '%s'" % (i + 1, shapes[i]))
+                continue
+            if not (-1.0 <= st[i] <= 1.0 and -1.0 <= tg[i] <= 1.0):
+                e.append("R%d: positions must lie in -1 .. +1" % (i + 1))
+            if not durs[i] > 0:
+                e.append("R%d: the spatial duration must be > 0" % (i + 1))
+            L[i]["sp"] = dict(shape=shapes[i], start=st[i], target=tg[i], t0=tm(t0s[i]),
+                              dur=dur(durs[i]), f_t0=t0s[i], f_dur=durs[i])
+    # ---------------- lifecycle ----------------
+    lm = cfg.life_mode
+    if lm != "off":
+        ent = [None] * R
+        efd = [cfg.life_in_fade] * R
+        ext = [None] * R
+        xfd = [cfg.life_out_fade] * R
+        if lm in ("emergence", "both"):
+            ent = [cfg.life_in_first + (k - 1) * cfg.life_in_step for k in range(1, R + 1)]
+        if lm in ("dissolution", "both"):
+            ext = [cfg.life_out_first + (k - 1) * cfg.life_out_step for k in range(1, R + 1)]
+        if lm == "custom":
+            a = lst(cfg.life_entry, "Entry times")
+            b = lst(cfg.life_entry_fade, "Entry fades")
+            c = lst(cfg.life_exit, "Exit times")
+            d = lst(cfg.life_exit_fade, "Exit fades")
+            if not a and not c:
+                e.append("Custom lifecycle: give entry times and / or exit times")
+            # a negative value in a custom list = no entry / no exit for that layer
+            ent = [None if v < 0 else v for v in a] if a else ent
+            ext = [None if v < 0 else v for v in c] if c else ext
+            efd = b or efd
+            xfd = d or xfd
+        for i in range(R):
+            lf = dict(entry=None, entry_fade=0.0, exit=None, exit_fade=0.0,
+                      f_entry=ent[i], f_entry_fade=efd[i], f_exit=ext[i], f_exit_fade=xfd[i])
+            if ent[i] is not None:
+                lf["entry"], lf["entry_fade"] = tm(ent[i]), dur(efd[i])
+                if lf["entry_fade"] < LIFE_FADE_MIN_S:
+                    e.append("R%d: the entry fade is %.3f s; at least %.2f s"
+                             % (i + 1, lf["entry_fade"], LIFE_FADE_MIN_S))
+            if ext[i] is not None:
+                lf["exit"], lf["exit_fade"] = tm(ext[i]), dur(xfd[i])
+                if lf["exit_fade"] < LIFE_FADE_MIN_S:
+                    e.append("R%d: the exit fade is %.3f s; at least %.2f s"
+                             % (i + 1, lf["exit_fade"], LIFE_FADE_MIN_S))
+                if pct and ext[i] + xfd[i] > 100.0 + 1e-9:
+                    e.append("R%d: exit %.1f %s + fade %.1f %s ends after 100 %%"
+                             % (i + 1, ext[i], unit, xfd[i], unit))
+            if lf["entry"] is not None and lf["exit"] is not None and \
+                    lf["entry"] + lf["entry_fade"] > lf["exit"] + 1e-9:
+                e.append("R%d: the entry (%.2f + fade %.2f) must be complete before the exit (%.2f)"
+                         % (i + 1, ent[i], efd[i], ext[i]))
+            if lf["entry"] is not None or lf["exit"] is not None:
+                L[i]["life"] = lf
+    cfg.layers = L
+    cfg.formal = dict(origin=org, length=length, label=lab, pct=pct, ref=cfg.formal_ref,
+                      live=live)
+    return e
+
+
+def memory_report(cfg, sr):
+    """(required_s, mb, error) of the ring buffer for the continuous delay"""
+    if cfg.structure != "delay" or not cfg.delays:
+        return 0.0, 0.0, ""
+    req = max(cfg.delays)
+    mb = (req + MEM_GUARD_S) * sr * 4.0 / 1e6
+    if mb > MEM_MAX_MB:
+        return req, mb, ("the longest delay (%.2f s) needs %.0f MB of memory at %d Hz; the limit is "
+                         "%.0f MB - the delays are not shortened: reduce the longest delay"
+                         % (req, mb, sr, MEM_MAX_MB))
+    return req, mb, ""
 
 
 class Ring:
@@ -1325,6 +1817,21 @@ PLAN_ITER = 14                  # bisection steps of 'Relative to Planned Output
 PLAN_CONV_S = 0.05              # ... converged when the estimate moves less than this
 OUT_FADE_S = 0.010              # Fixed Duration, explicit Truncate: the existing 10 ms fade
 RELEASE_MAX_S = 2.0             # v0.9 articulation: longest cell / event release
+# ---- v0.10 continuous-delay architectures (Structure = Continuous delay) ----
+CD_ARCHS = ("classic", "independent", "counterpoint")
+DELAY_DISTS = ("equal", "custom", "geometric", "fibonacci", "expanding", "contracting", "random")
+DYN_MODES = ("off", "shared", "independent", "competing", "custom")
+DYN_SHAPES = ("constant", "crescendo", "decrescendo", "arch", "inverse_arch",
+              "delayed_crescendo", "delayed_decrescendo", "double_arch")
+SP_MODES = ("fixed", "convergence", "divergence", "opposing", "exchange", "independent", "custom")
+SP_SHAPES = ("fixed", "linear", "smooth", "arch", "inverse_arch")
+LIFE_MODES = ("off", "emergence", "dissolution", "both", "custom")
+FORMAL_REFS = ("absolute", "source", "output", "memory", "session")
+DELAY_MIN_S = 0.5               # the shortest delay (as the classic Interval_s floor)
+MEM_MAX_MB = 1024.0             # the largest memory allocated for the delays (float32)
+MEM_GUARD_S = 2.0               # the ring holds Dmax + 2 s (+ read guards), as before
+DYN_DB_MIN, DYN_DB_MAX = -90.0, 12.0
+LIFE_FADE_MIN_S = 0.01
 TARGET_MIN_S = 0.1              # v0.8 Temporal: the closest spacing allowed
 EDGE_S = 0.010                  # v0.8 event edge fade (only where an event is cut)
 TICK_S = 0.010                  # v0.8 scheduler tick (sample-exact onsets on it)
@@ -1428,8 +1935,11 @@ class Bolero:
             self.ncells = int(math.ceil(cfg.range_s / cfg.cell_s))
         self.W = int(round(SHIFT_WINDOW_S * self.sr))
         Ds = [(self.margin + self.blockN + int(round((k - 1) * cfg.interval * self.sr)))
-              if self.block else int(round(k * cfg.interval * self.sr))
+              if self.block else int(round(cfg.delays[k - 1] * self.sr))
               for k in range(1, cfg.reps + 1)]
+        # v0.10: the delays come from the continuous-delay architecture
+        # (Classic: k x Interval_s as before, no longer limited by Range_s)
+        self.cp = (not self.block) and cfg.cd_arch == "counterpoint" and bool(cfg.layers)
         # v0.8: the memory must hold a block until its LATEST possible return
         # (Temporal: the longest spacing; Responsive: + the waiting bound)
         # v0.9: quantization (and the offline duration-aware renderer) play
@@ -1501,7 +2011,9 @@ class Bolero:
                 D=Ds[k - 1], cres_db=cres, gain=BASE_GAIN * 10 ** ((cres + cfg.wet_db) / 20.0),
                 pan=pan, pl=math.cos((pan + 1.0) * math.pi / 4.0),
                 pr=math.sin((pan + 1.0) * math.pi / 4.0), gz=[0.0], bgz=None, level_db=-120.0,
-                rule="-", now_on=0))
+                rule="-", now_on=0,
+                L=(cfg.layers[k - 1] if self.cp else None), dyn_now=0.0, pan_now=pan,
+                life_now=1.0))
         self.nch = cfg.nch                   # v0.8: 2 (stereo) or reps (discrete)
         self.limiter = Limiter(self.sr, np, channels=self.nch) if cfg.limiter else None
         # v0.8 memory policy (Forgetting): cell -> first repetition that has
@@ -1537,6 +2049,7 @@ class Bolero:
             if self.cellRelN > self.cellN:
                 self.cellRelN, self.cell_rel_clamped = self.cellN, True
         self.shape = {}                  # (k, c) -> the release of cell c was shaped
+        self.live_once_rel = False       # v0.10: set by Live for Block (voices path)
         self.rel_stats = dict(shaped=0, unknown=0)
         self.tick_t = 0
         self.next_block_ev = 0
@@ -2082,6 +2595,7 @@ class Bolero:
             p = t - v["D"]
             cells = np.floor(p / self.cellN).astype(np.int64)
             target = np.zeros(n)
+            mm = np.zeros(n)
             for c in np.unique(cells):
                 if c < 0:
                     continue
@@ -2089,14 +2603,31 @@ class Bolero:
                 if d[0]:
                     target[cells == c] = 1.0
                     if self.material(v["k"], int(c)):
-                        P[cells == c] += v["gain"] ** 2
+                        mm[cells == c] = 1.0
                 if d[1] != "silent" or v["rule"] == "-":
                     v["rule"] = d[1]
             g, v["gz"] = ss.lfilter(self.gate_b, self.gate_a, target, zi=v["gz"])
             # the gate: a closed
             # gate feeds exact zeros, so skipping it is block-size independent
             g[g < 1e-9] = 0.0
-            if self.cellRelN:
+            if self.live_once_rel:
+                # v0.10 fix: live Block (Standard / Forgetting, Quantization
+                # Off) - the return of the single block ends with the same
+                # Event_release_ms fade (and last-cell release) as the
+                # offline event path; before, the live return ended with a
+                # cut at the block end.  Live only: the offline legacy
+                # renderer (v0.8.1 regression) is unchanged.
+                B = self._blen(0)
+                end = v["D"] + B
+                if self.cellRelN:
+                    g = g * self._release_env(v["k"], cells, t, v["D"], (B - 1) // self.cellN)
+                relE = min(self.relN, B)
+                if t[-1] >= end - relE and self.written >= B:
+                    r = end - t
+                    w = np.where(r <= relE, 0.5 - 0.5 * np.cos(np.pi * np.clip(r, 0, None)
+                                                              / float(relE + 1)), 1.0)
+                    g = g * w
+            elif self.cellRelN:
                 g = g * self._release_env(v["k"], cells, t, v["D"], None)
             # block gain: computed and smoothed whether the voice sounds or
             # not, so its state never depends on where render blocks begin
@@ -2117,12 +2648,55 @@ class Bolero:
             else:
                 x = self._voice_signal(v, p) * (g * bg)
             x = x * v["gain"]
+            pan_t = None
+            if self.cp:
+                # v0.10 Process Counterpoint: Layer_k(t) = x(t - D_k) x static
+                # gain x DynamicGain(t) x LifecycleGain(t).  The read position
+                # p = t - D_k never depends on any gain (a silent layer keeps
+                # advancing, it is never restarted).
+                G, pan_t = self._cp_gain(v, t, n)
+                if G is not None:
+                    x = x * G
+                    mm = mm * G * G          # density counts the audible power
+            P += (v["gain"] ** 2) * mm
             r = float(np.sqrt(np.mean(x * x)))
             v["level_db"] = 20 * math.log10(r + 1e-9)
             v["now_on"] = int(target[-1] > 0)
-            self._route(out, v, x)
+            if pan_t is not None and self.nch == 2 and self.cfg.routing != "discrete":
+                # equal-power position that moves in time (stereo only;
+                # discrete routing keeps one channel per layer)
+                ang = (pan_t + 1.0) * (math.pi / 4.0)
+                out[:, 0] += np.cos(ang) * x
+                out[:, 1] += np.sin(ang) * x
+            else:
+                self._route(out, v, x)
             if stems is not None:
-                stems[:, v["k"] - 1] = x
+                stems[:, v["k"] - 1] = x       # stems: before spatial positioning
+
+    def _cp_gain(self, v, t, n):
+        """v0.10: the dynamic x lifecycle gain (linear) and the pan path of a
+        layer at processor samples t; (None, None) for a static layer"""
+        np = self.np
+        L = v["L"]
+        if L is None:
+            return None, None
+        tf = t / float(self.sr)
+        G = None
+        if L["dyn"] is not None:
+            d = L["dyn"]
+            db = dyn_db(d["shape"], d["start_db"], d["target_db"], tf, d["t0"], d["dur"], d["peak"])
+            G = 10.0 ** (db / 20.0)
+            v["dyn_now"] = float(db[-1]) if n else v["dyn_now"]
+        if L["life"] is not None:
+            lg = life_gain(L["life"], tf)
+            G = lg if G is None else G * lg
+            v["life_now"] = float(lg[-1]) if n else v["life_now"]
+        pan_t = None
+        if L["sp"] is not None:
+            sp = L["sp"]
+            pan_t = pan_pos(sp["shape"], sp["start"], sp["target"], tf, sp["t0"], sp["dur"])
+            v["pan_now"] = float(pan_t[-1]) if n else v["pan_now"]
+        return G, pan_t
 
     # ---------------- v0.8 scheduler: events ----------------
     def _blen(self, b):
@@ -2476,13 +3050,30 @@ class Bolero:
             return max(self.ev_hi, self.src_end or 0)
         return (self.src_end or 0) + max(v["D"] for v in self.voices)
 
+    def layer_span(self, v, src_end=None):
+        """v0.10: (a, b) samples in which layer v can be heard - its natural
+        availability [D_k, T + D_k] intersected with its structural
+        lifecycle (entry fade start .. exit fade end); None = never audible"""
+        T = self.src_end if src_end is None else src_end
+        a, b = v["D"], (T or 0) + v["D"]
+        L = v.get("L")
+        if L is not None and L.get("life") is not None:
+            lf = L["life"]
+            if lf["entry"] is not None:
+                a = max(a, int(math.floor(lf["entry"] * self.sr)))
+            if lf["exit"] is not None:
+                b = min(b, int(math.ceil((lf["exit"] + lf["exit_fade"]) * self.sr)))
+        return (a, b) if b > a else None
+
     def plan_bounds(self, dry):
         """(lead, end) of what is planned to sound: the first scheduled
         onset (0 when the dry source is in the output) and the natural end"""
         if self.evmode:
             lead = self.ev_lo if self.ev_lo is not None else 0
         else:
-            lead = min(v["D"] for v in self.voices)
+            sp = [self.layer_span(v) for v in self.voices]
+            sp = [x for x in sp if x is not None]
+            lead = min(a for a, _ in sp) if sp else min(v["D"] for v in self.voices)
         if dry:
             lead = 0
         return lead, self.natural_end()
@@ -2502,7 +3093,9 @@ class Bolero:
         else:
             for v in self.voices:
                 if self.counts[v["k"] - 1][0] > 0:
-                    spans.append((v["D"], (self.src_end or 0) + v["D"]))
+                    sp = self.layer_span(v)
+                    if sp is not None:
+                        spans.append(sp)
         if dry and self.src_end:
             spans.append((0, self.src_end))
         if not spans:
@@ -2774,6 +3367,21 @@ class Bolero:
                           ("lane%d_shift" % k, fnum(e.get("shift", 0.0), 2) if e is not None and
                            e.get("onset") is not None else ""),
                           ("lane%d_grid" % k, fnum(cfg.grids[k - 1], 3) if self.quant_on else "")]
+            if not self.block:
+                # v0.10: the actual delay and the counterpoint state of the layer
+                pairs += [("lane%d_D" % k, fnum(v["D"] / float(self.sr), 3)),
+                          ("lane%d_avail" % k, int(self.written >= v["D"] and self.written > 0)),
+                          ("lane%d_dyn_db" % k, fnum(v["dyn_now"], 1) if v["L"] is not None and
+                           v["L"]["dyn"] is not None else ""),
+                          ("lane%d_panpos" % k, fnum(v["pan_now"], 2)),
+                          ("lane%d_life" % k, fnum(v["life_now"], 3) if v["L"] is not None and
+                           v["L"]["life"] is not None else "")]
+        if not self.block:
+            pairs += [("cd_arch", cfg.cd_arch), ("cd_dmax", fnum(max(cfg.delays), 3)),
+                      ("formal_s", fnum(self.rendered / float(self.sr) -
+                                        (cfg.formal["origin"] if cfg.formal else 0.0), 2)),
+                      ("formal_len", fnum(cfg.formal["length"], 2) if cfg.formal and
+                       cfg.formal["length"] else "")]
         return pairs
 
     def _next_in(self, v, now):
@@ -2919,9 +3527,22 @@ def render_array(x, sr, cfg, block=1024, keep_log=True, stems=False, sink=None):
     length, sample for sample as before); every other mode renders the
     source duration-aware until the memory is exhausted (Natural
     Completion) - the trimming / fitting happens in offline_compose."""
+    if cfg.layers is None and cfg.structure == "delay" and cfg.cd_arch != "classic":
+        errs = cd_offline_errors(cfg, sr, len(x))
+        if errs:
+            raise ValueError("; ".join(errs))
     if cfg.out_mode != "legacy":
         return _render_natural(x, sr, cfg, block, keep_log, stems, sink)
     return _render_legacy(x, sr, cfg, block, keep_log, stems, sink)
+
+
+def cd_offline_errors(cfg, sr, n_in):
+    """v0.10 offline: the memory allocation (never shortened, refused above
+    the limit) and the formal clock of the counterpoint trajectories"""
+    _, _, err = memory_report(cfg, sr)
+    if err:
+        return [err]
+    return prepare_formal(cfg, sr, source_s=n_in / float(sr), live=False)
 
 
 def _render_natural(x, sr, cfg, block, keep_log, stems, sink):
@@ -3192,6 +3813,27 @@ def plan_offline(x, sr, cfg):
         pl.update(status="legacy (v0.8 zero-padded length)", kind="fixed by the v0.8 rule")
         return pl
     I0, T0 = cfg.interval_user, cfg.target_user
+    if cfg.structure == "delay" and cfg.cd_arch != "classic" and cfg.out_mode in ("match", "fit"):
+        # v0.10: the delays are compositional decisions - Match Source / Fit
+        # to Target never scale them.  Report the conflict instead.
+        want = S if cfg.out_mode == "match" else cfg.target_out
+        D, lead, end, p, tinfo = _plan_with_timing(x, sr, cfg, dry)
+        pl.update(requested_s=want, planned_s=D, lead_s=lead / float(sr), end_s=end / float(sr),
+                  tail_s=max(0.0, end / float(sr) - S), scale=1.0, fit_status="", constraint="",
+                  eff_interval=cfg.interval, eff_target=None, eff_transition=None,
+                  eff_q_transition=None, timing="", events=0, blocks=0, proc=p,
+                  kind="exact schedule")
+        if abs(D - want) <= FIT_TOL_S:
+            pl["status"] = "natural length equals the requested length (no scaling needed)"
+            return pl
+        pl["status"] = "duration_conflict"
+        pl["conflict_msg"] = ("%s: the independent delays are not scaled.  The natural "
+                              "completion is %.2f s, the requested length %.2f s.  Choose "
+                              "Natural Completion, or an explicitly authorised Fixed Duration "
+                              "(%s)" % ("Match Source" if cfg.out_mode == "match"
+                                         else "Fit to Target", D, want,
+                                         "complete or truncate"))
+        return pl
 
     def set_scale(s):
         cfg.interval = I0 * s
@@ -3207,7 +3849,10 @@ def plan_offline(x, sr, cfg):
         if cfg.structure in ("block", "loop"):
             lo_I, hi_I = 0.5, 4.0 * cfg.range_s
         else:
-            lo_I, hi_I = 0.5, cfg.range_s / cfg.reps
+            # v0.10: the memory follows the delays - the longest Interval is
+            # the one whose memory stays under the allocation limit
+            mem_s = MEM_MAX_MB * 1e6 / (4.0 * sr) - MEM_GUARD_S
+            lo_I, hi_I = 0.5, max(cfg.range_s / cfg.reps, mem_s / cfg.reps)
         s_lo, s_hi = lo_I / I0, hi_I / I0
         if cfg.process == "temporal":
             s_lo = max(s_lo, TARGET_MIN_S / T0)
@@ -3341,6 +3986,95 @@ def plan_lines(pl, cfg, sr, n_in, src_name=""):
         L += ["fixed_target_s=%.3f" % cfg.target_out, "fixed_over=%d" % pl.get("fixed_over", 0),
               "fixed_over_s=%.3f" % pl.get("fixed_over_s", 0.0), "fixed_overrun=" + cfg.fixed_overrun]
     L.append("plan_events=%d" % pl.get("events", 0))
+    if pl.get("conflict_msg"):
+        L.append("duration_conflict_msg=" + pl["conflict_msg"])
+    return L + cd_lines(cfg, sr, S)
+
+
+def _fmt_f(v, pct):
+    return "-" if v is None else ("%.1f%%" % v if pct else "%.2fs" % v)
+
+
+def cd_lines(cfg, sr, source_s=None, live=False):
+    """v0.10: the continuous-delay architecture, key=value - memory, the
+    formal clock and one line per layer (Praat review table / score)"""
+    if cfg.structure != "delay" or not cfg.delays:
+        return []
+    req, mb, merr = memory_report(cfg, sr)
+    R = cfg.reps
+    L = ["cd_arch=" + cfg.cd_arch,
+         "cd_dist=" + ("equal" if cfg.cd_arch == "classic" else cfg.delay_dist),
+         "cd_delays_req=" + ",".join("%.3f" % d for d in cfg.delays),
+         "cd_delays_eff=" + ",".join("%.3f" % (round(d * sr) / float(sr)) for d in cfg.delays),
+         "cd_interval_req=%.3f" % cfg.interval_req, "cd_interval_eff=%.3f" % cfg.interval,
+         "cd_mem_required_s=%.3f" % req, "cd_mem_mb=%.1f" % mb,
+         "cd_mem_limit_mb=%.0f" % MEM_MAX_MB, "cd_mem_ok=%d" % (0 if merr else 1),
+         "cd_shortened=0"]
+    F = cfg.formal
+    if F:
+        L += ["cd_formal_ref=" + F["ref"], "cd_formal_label=" + F["label"],
+              "cd_formal_origin_s=%.3f" % F["origin"],
+              "cd_formal_len_s=%s" % ("" if F["length"] is None else "%.3f" % F["length"]),
+              "cd_formal_live=%d" % int(bool(F["live"]))]
+    T = source_s if not live else (cfg.live_source_s if cfg.formal_ref == "memory" else None)
+    if T is not None:
+        L.append("cd_natural_end_s=%.3f" % (T + max(cfg.delays)))
+    lays = cfg.layers or [dict(k=k, D=cfg.delays[k - 1], dyn=None, sp=None, life=None)
+                          for k in range(1, R + 1)]
+    pans = _alt_spread(R)
+    audible = []
+    for i, Ly in enumerate(lays):
+        k, D = i + 1, Ly["D"]
+        pct = bool(F and F["pct"])
+        d = Ly.get("dyn")
+        dyn = ("off" if d is None else "%s %s dB @%s+%s" % (
+            d["shape"], ("%+.0f" % d["start_db"]) if d["shape"] == "constant" else
+            "%+.0f..%+.0f" % (min(d["start_db"], d["target_db"]), max(d["start_db"], d["target_db"])),
+            _fmt_f(d["f_t0"], pct),
+            _fmt_f(d["f_dur"], pct)) + (" [%s]" % d["group"] if d["group"] else ""))
+        sp = Ly.get("sp")
+        spt = ("fixed %+.2f" % pans[i] if sp is None else "%s %+.2f>%+.2f @%s+%s" % (
+            sp["shape"], sp["start"], sp["target"], _fmt_f(sp["f_t0"], pct), _fmt_f(sp["f_dur"], pct)))
+        lf = Ly.get("life")
+        ent = ("-" if lf is None or lf["entry"] is None else "%s (%.2fs) fade %s" % (
+            _fmt_f(lf["f_entry"], pct), lf["entry"], _fmt_f(lf["f_entry_fade"], pct)))
+        ext = ("-" if lf is None or lf["exit"] is None else "%s (%.2fs) fade %s" % (
+            _fmt_f(lf["f_exit"], pct), lf["exit"], _fmt_f(lf["f_exit_fade"], pct)))
+        avail = "%.2f..%s" % (D, "open" if T is None else "%.2f" % (T + D))
+        a, b = D, (None if T is None else T + D)
+        if lf is not None:
+            if lf["entry"] is not None:
+                a = max(a, lf["entry"])
+            if lf["exit"] is not None:
+                b = lf["exit"] + lf["exit_fade"] if b is None else min(b, lf["exit"] + lf["exit_fade"])
+        aud = (b is None) or (b > a)
+        audible.append(int(aud))
+        notes = []
+        if lf is not None and T is not None:
+            if lf["entry"] is not None and lf["entry"] >= T + D:
+                notes.append("entry after its stream has ended")
+            if lf["exit"] is not None and lf["exit"] + lf["exit_fade"] <= D:
+                notes.append("exit before its first sample is available")
+            elif lf["exit"] is not None and lf["exit"] >= T + D:
+                notes.append("exit after its material has ended (no audible effect)")
+            elif lf["exit"] is not None and lf["exit"] + lf["exit_fade"] > T + D:
+                notes.append("exit fade cut by the end of its material")
+            if lf["entry"] is not None and lf["entry"] + lf["entry_fade"] <= D:
+                notes.append("structural entry complete before the material is available "
+                             "(the layer begins with its material at D)")
+            elif lf["entry"] is not None and lf["entry"] < D:
+                notes.append("entry fade partly before the material is available")
+        if d is not None and T is not None and (d["t0"] >= T + D or d["t0"] + d["dur"] <= D):
+            notes.append("dynamic window outside the available audio")
+        if sp is not None and T is not None and (sp["t0"] >= T + D or sp["t0"] + sp["dur"] <= D):
+            notes.append("spatial window outside the available audio")
+        if not aud:
+            notes.append("NEVER AUDIBLE")
+        L.append("cd_layer%d=%.3f|%s|%s|%s|%s|%s|%s|%s" % (
+            k, D, dyn, spt, ent, ext, avail,
+            ("%.2f..%s" % (a, "open" if b is None else "%.2f" % b)) if aud else "none",
+            "; ".join(n for n in notes if n)))
+    L.append("cd_audible=" + ",".join(str(v) for v in audible))
     return L
 
 
@@ -3479,6 +4213,12 @@ def _cmd_render_v09(args, x, sr, cfg, info, np, sf):
         if args.summary:
             write_text_atomic(args.summary, "error=planning failed: %s\nend=1\n" % ex)
         return 2
+    if pl0.get("status") == "duration_conflict":
+        if args.summary:
+            L = plan_lines(pl0, cfg, sr, len(x), os.path.basename(args.input))
+            write_text_atomic(args.summary, "\n".join(
+                L + ["error=" + pl0["conflict_msg"], "duration_conflict=1", "end=1"]) + "\n")
+        return 3
     if pl0.get("status") == "conflict":
         if args.summary:
             L = plan_lines(pl0, cfg, sr, len(x), os.path.basename(args.input))
@@ -3513,6 +4253,8 @@ def _cmd_render_v09(args, x, sr, cfg, info, np, sf):
         if proc.evmode:
             write_events_csv(proc, os.path.splitext(args.log)[0] + "_events.tsv", lead)
         write_traj(proc, cfg, os.path.splitext(args.log)[0] + "_traj.tsv", sr, lead, fin["out_len"])
+        write_process(cfg, sr, os.path.splitext(args.log)[0] + "_process.tsv", len(x), lead,
+                      fin["out_len"])
         with open(args.log, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("lane\tcell\tt_src\tt_out0\tt_out1\tpassed\tlevel_db\trule\tostinato\n")
             ld = lead / float(sr)
@@ -3541,6 +4283,71 @@ def _cmd_render_v09(args, x, sr, cfg, info, np, sf):
     return 0
 
 
+def cmd_review(args):
+    """v0.10: the per-layer review of the continuous-delay architecture
+    without a source (live: the formal clock as a planning reference)"""
+    cfg = Config(args)
+    sr = int(args.sr)
+    live = bool(args.live)
+    errs = cfg.errors()
+    if not errs:
+        _, _, merr = memory_report(cfg, sr)
+        errs = [merr] if merr else prepare_formal(
+            cfg, sr, source_s=(args.source_s if args.source_s > 0 else None), live=live)
+    L = ["review_version=" + VERSION, "live=%d" % int(live)]
+    if errs:
+        L.append("error=" + "; ".join(errs))
+    L += cd_lines(cfg, sr, source_s=(None if live or not args.source_s > 0 else args.source_s),
+                  live=live)
+    write_text_atomic(args.out, "\n".join(L + ["end=1"]) + "\n")
+    return 2 if errs else 0
+
+
+def write_process(cfg, sr, path, n_in, lead, out_len, points=600):
+    """v0.10: the Continuous Process Score data on the OUTPUT timeline (time
+    0 = the first sample of the trimmed result): per layer availability
+    (0/1), read position in the source (s, -1 = nothing yet / exhausted),
+    dynamic dB, pan, lifecycle gain and the combined gain"""
+    if cfg.structure != "delay" or not cfg.delays:
+        return
+    R = cfg.reps
+    T = max(1, out_len)
+    lays = cfg.layers or [dict(k=k, D=cfg.delays[k - 1], dyn=None, sp=None, life=None)
+                          for k in range(1, R + 1)]
+    pans = _alt_spread(R)
+    import numpy as np
+    tt = np.array([T * j / float(points) for j in range(points + 1)])
+    tp = (tt + lead) / float(sr)                      # processor seconds
+    Ts = n_in / float(sr)
+    cols = []
+    for i, Ly in enumerate(lays):
+        D = Ly["D"]
+        rp = tp - D
+        av = ((rp >= 0) & (rp < Ts)).astype(int)
+        d = Ly.get("dyn")
+        db = (dyn_db(d["shape"], d["start_db"], d["target_db"], tp, d["t0"], d["dur"], d["peak"])
+              if d is not None else np.zeros(len(tp)))
+        sp = Ly.get("sp")
+        pn = (pan_pos(sp["shape"], sp["start"], sp["target"], tp, sp["t0"], sp["dur"])
+              if sp is not None else np.full(len(tp), pans[i]))
+        lf = Ly.get("life")
+        lg = life_gain(lf, tp) if lf is not None else np.ones(len(tp))
+        comb = av * lg * 10 ** (db / 20.0)
+        cols.append((av, np.where(av > 0, rp, -1.0), db, pn, lg, comb))
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        hdr = ["time_s", "source"]
+        for k in range(1, R + 1):
+            hdr += ["avail%d" % k, "read%d" % k, "dyn%d" % k, "pan%d" % k, "life%d" % k,
+                    "gain%d" % k]
+        fh.write("\t".join(hdr) + "\n")
+        for j in range(len(tt)):
+            row = ["%.4f" % (tt[j] / float(sr)), "1" if tt[j] + lead < n_in else "0"]
+            for c in cols:
+                row += ["%d" % c[0][j], "%.3f" % c[1][j], "%.2f" % c[2][j], "%.3f" % c[3][j],
+                        "%.4f" % c[4][j], "%.4f" % c[5][j]]
+            fh.write("\t".join(row) + "\n")
+
+
 def cmd_plan(args):
     """v0.9: the pre-render information only (plan.txt), nothing rendered"""
     import soundfile as sf
@@ -3551,8 +4358,11 @@ def cmd_plan(args):
     errs = cfg.errors()
     if not errs and len(x) == 0:
         errs = ["the source is empty"]
+    if not errs:
+        errs = cd_offline_errors(cfg, sr, len(x))
     if errs:
-        write_text_atomic(args.out, "error=" + "; ".join(errs) + "\nend=1\n")
+        write_text_atomic(args.out, "error=" + "; ".join(errs) + "\n" +
+                          "\n".join(cd_lines(cfg, sr)) + "\nend=1\n")
         return 2
     try:
         pl = plan_offline(x, sr, cfg)
@@ -3575,6 +4385,8 @@ def cmd_render(args):
     errs = cfg.errors()
     if not errs and len(x) == 0:
         errs = ["the source is empty"]
+    if not errs:
+        errs = cd_offline_errors(cfg, sr, len(x))
     if errs:
         if args.summary:
             write_text_atomic(args.summary, "error=" + "; ".join(errs) + "\nend=1\n")
@@ -3903,6 +4715,19 @@ class Live:
         self.cfg = Config(a)
         self.cfg.dry_db = -100.0          # the performer is acoustically present
         self.sr = int(a.sr)
+        # v0.10: the memory and the formal clock are checked BEFORE anything
+        # is allocated (a refused delay set never allocates its memory)
+        self.pre_error = "; ".join(self.cfg.errors())
+        if not self.pre_error and self.cfg.structure == "delay":
+            _, _, merr = memory_report(self.cfg, self.sr)
+            self.pre_error = merr or "; ".join(prepare_formal(self.cfg, self.sr, live=True))
+        if self.pre_error and self.cfg.structure == "delay":
+            # nothing will run: a minimal stand-in processor for the status only
+            self.cfg.delays = [min(1.0, max(DELAY_MIN_S, d)) for d in (self.cfg.delays or
+                                                                     [1.0] * self.cfg.reps)]
+            self.cfg.layers = None
+            if len(self.cfg.delays) != self.cfg.reps:
+                self.cfg.delays = [1.0] * self.cfg.reps
         self.proc = self._new_proc()
         self.state, self.message = "starting", ""
         self.errors = 0
@@ -3943,7 +4768,7 @@ class Live:
         self.in_rms_db = -120.0
         # v0.8 checks that are rejected explicitly - never worked around
         self.rec = None
-        self.cfg_error = "; ".join(self.cfg.errors())
+        self.cfg_error = self.pre_error or "; ".join(self.cfg.errors())
         sim = bool(getattr(a, "simulate", ""))
         if not self.cfg_error and self.cfg.routing == "discrete" and self.protect is not None \
                 and not sim:
@@ -4002,6 +4827,7 @@ class Live:
         p = Bolero(self.sr, self.cfg, self.np,
                    margin=int(0.5 * self.sr) if self.cfg.structure in ("block", "loop") else 0)
         p.analyse_in_render = getattr(self, "analyse_in_render", True)
+        p.live_once_rel = bool(p.once and not p.evmode)
         return p
 
     def _start_recording(self):
@@ -4849,6 +5675,48 @@ PRESETS = [("Faithful Playback", ("none", 0, 0.0, 0.0, 0.0, 0.0)),
            ("Undercurrent", ("undercurrent", 0, 0.0, 0.0, 0.0, 0.0))]
 
 
+# v0.10 Continuous Process Counterpoint presets (mirror of the Praat table;
+# Structure = Continuous delay, Standard, No selection, Quantization Off,
+# normalisation off, density 0, crescendo 0; the formal clock = Memory Span)
+_CP_BASE = dict(structure="delay", cd_arch="counterpoint", delay_dist="custom", process="standard",
+                selection="none", quant="off", normalize=0, density=0.0, crescendo=0.0,
+                wet_db=0.0, formal_ref="memory")
+CP_PRESETS = [
+    ("Asymmetric Canon", dict(_CP_BASE, reps=5, delay_list="17,43,71,113,179")),
+    ("Polytemporal Accumulation", dict(_CP_BASE, reps=6, delay_list="11,19,31,53,89,149",
+                                       dyn_mode="shared", dyn_shape="constant", dyn_start_db=0.0,
+                                       life_mode="custom", life_entry="0,10,20,30,40,50",
+                                       life_entry_fade="5,7,9,11,13,15",
+                                       life_exit="-1,-1,-1,-1,-1,-1")),
+    ("Competing Directions", dict(_CP_BASE, reps=6, delay_list="13,29,47,71,107,157",
+                                  dyn_mode="competing", dyn_shape="decrescendo",
+                                  dyn_start_db=0.0, dyn_target_db=-30.0, dyn_t0=0.0,
+                                  dyn_dur=100.0)),
+    ("Spatial Counterpoint", dict(_CP_BASE, reps=5, delay_list="19,37,67,109,173",
+                                  sp_mode="custom", sp_shape="smooth",
+                                  sp_starts="-1,1,-0.5,0.5,0", sp_targets="1,-1,0.5,-0.5,0",
+                                  sp_t0=0.0, sp_dur=100.0)),
+    ("Vanishing Memory", dict(_CP_BASE, reps=6, delay_list="17,31,53,79,113,167",
+                              dyn_mode="shared", dyn_shape="constant", dyn_start_db=0.0,
+                              life_mode="custom", life_entry="-1,-1,-1,-1,-1,-1",
+                              life_exit="45,55,65,75,85,90", life_exit_fade="10,10,10,10,10,10")),
+    ("Continuous Morphogenesis", dict(_CP_BASE, reps=6, delay_list="13,31,59,97,149,211",
+                                      dyn_mode="custom",
+                                      dyn_shapes="decrescendo,crescendo,arch,inverse_arch,"
+                                                 "delayed_crescendo,double_arch",
+                                      dyn_start_db=0.0, dyn_target_db=-30.0, dyn_t0=0.0,
+                                      dyn_dur=100.0, dyn_peak=50.0,
+                                      sp_mode="independent", sp_shape="smooth",
+                                      sp_starts="-1,0.8,-0.4,0.3,-0.8,1",
+                                      sp_targets="0.6,-0.7,1,-1,-0.1,0.2", sp_t0=0.0,
+                                      sp_dur=100.0, life_mode="custom",
+                                      life_entry="0,5,10,15,20,25",
+                                      life_entry_fade="5,6,7,8,9,10",
+                                      life_exit="55,65,75,85,90,95",
+                                      life_exit_fade="10,10,10,10,10,5")),
+]
+
+
 def preset_kw(row):
     sel, nrm, fdb, cres, dens, wet = row
     return dict(selection=sel, normalize=int(nrm), first_db=float(fdb), crescendo=float(cres),
@@ -4973,9 +5841,14 @@ def cmd_self_test(args):
           "peak %.3f, limiter %.1f dB, clipped %d" % (ph.peak, 20 * math.log10(ph.limiter.min_gain),
                                                      ph.clipped))
 
-    # 7 interval clamp
+    # 7 v0.10: the continuous delay is no longer clamped to Range / Repetitions
+    #   (before: 15 s -> 10 s); the memory follows the delays
     cf = Config(_A(range=60.0, reps=6, interval=15.0))
-    check("interval clamped to Range / Repetitions", cf.interval == 10.0 and cf.interval_clamped)
+    mreq, mmb, merr = memory_report(cf, sr)
+    check("v0.10: Interval kept (no Range / Repetitions clamp), memory follows",
+          cf.interval == 15.0 and not cf.interval_clamped and
+          cf.delays == [15.0 * k for k in range(1, 7)] and mreq == 90.0 and not merr,
+          "D = %s s, memory %.0f s = %.1f MB" % (",".join("%g" % d for d in cf.delays), mreq, mmb))
 
     # 8 block: 2 s block, 3 repetitions every 0.7 s, plain, no selection,
     #   no crescendo: every repetition = the WHOLE block, at (block + (k-1) x 0.7)
@@ -5308,7 +6181,10 @@ def cmd_self_test(args):
     dmax = []
     for name, row in PRESETS:
         kw = dict(iso, interval=1.5, **preset_kw(row))
-        yo, po = render_array(xm, sr, Config(_A(**kw)))
+        # v0.10: live Block now ends its return with Event_release_ms like the
+        # offline event renderer (Natural Completion, untrimmed); before, it
+        # matched the v0.8 legacy renderer, which cuts the return
+        yo, po = render_array(xm, sr, Config(_A(**dict(kw, out_mode="natural"))))
         la_ = _A(**dict(kw, sr=sr, gate_mode="off", calib_burst=0, simulate="", wait_start=0))
         lv = Live(la_, session=None, console=False)
         pl_ = lv.proc
@@ -5319,7 +6195,7 @@ def cmd_self_test(args):
             ys.append(pl_.render(1024))
         yl = np.concatenate(ys)[pl_.margin + pl_.latency:][:len(yo)]
         dmax.append(float(np.max(np.abs(yl - yo))))
-    check("live = offline, all five presets", max(dmax) < 1e-9,
+    check("live = offline (Natural Completion), all five presets", max(dmax) < 1e-9,
           "max difference " + " ".join("%.0e" % d for d in dmax))
 
     # 25 explicit overrides win over the preset values
@@ -5577,6 +6453,291 @@ def _tests_v09(np, sr, check, xm, faithful, tmp, sf):
     _tests_v09_quant(np, sr, check, xm)
     _tests_v09_duration(np, sr, check, tmp, sf)
     _tests_v09_artic(np, sr, check, xm)
+    _tests_v10(np, sr, check, tmp, sf)
+
+
+# ======================= v0.10 self-tests =======================
+def _cd_kw(**kw):
+    d = dict(structure="delay", range=6.0, reps=4, interval=1.0, selection="none", normalize=0,
+             crescendo=0.0, density=0.0, dry_db=-100.0, out_mode="natural", limiter=0,
+             process_timing="absolute", trim_lead=0, trim_trail=0, seed=11,
+             cd_arch="independent", delay_dist="custom", delay_list="1.5,0.5,2.75,1.0")
+    d.update(kw)
+    return d
+
+
+def _cd_cfg(**kw):
+    return Config(_A(**_cd_kw(**kw)))
+
+
+def _tests_v10(np, sr, check, tmp, sf):
+    """v0.10 Continuous Process Counterpoint"""
+    rng = np.random.default_rng(5)
+    n = int(6.0 * sr)
+    xs = rng.standard_normal(n) * 0.2 * (0.6 + 0.4 * np.sin(2 * np.pi * 0.7 * np.arange(n) / sr))
+    S = 0.5                                      # (settled gate: skip the first 0.5 s of a layer)
+
+    def shifted(D_s, m):
+        Dn = int(round(D_s * sr))
+        y = np.zeros(m)
+        y[Dn:Dn + n] = xs[:max(0, min(n, m - Dn))]
+        return y, Dn
+
+    # T1 distributions: the documented rules, exactly
+    c = lambda **k: _cd_cfg(**k).delays
+    ok = (c(delay_dist="equal", interval=2.5) == [2.5, 5.0, 7.5, 10.0] and
+          c(delay_dist="geometric", delay_base=3.0, delay_ratio=2.0) == [3.0, 6.0, 12.0, 24.0] and
+          c(delay_dist="fibonacci", delay_base=10.0, reps=5) == [10.0, 20.0, 30.0, 50.0, 80.0] and
+          c(delay_dist="expanding", delay_base=10.0, delay_gap=15.0, delay_gap_step=5.0, reps=5)
+          == [10.0, 25.0, 45.0, 70.0, 100.0] and
+          c(delay_dist="contracting", delay_base=20.0, delay_gap=40.0, delay_gap_step=10.0,
+            reps=5) == [20.0, 60.0, 90.0, 110.0, 120.0])
+    check("v0.10 delay distributions: Equal, Geometric, Fibonacci, Expanding, Contracting", ok,
+          "fib 10,20,30,50,80; expanding 10,25,45,70,100; contracting 20,60,90,110,120")
+    # T2 custom: order kept (non-monotonic), exact count; random: seeded, unsorted, once
+    d1 = c(delay_list="3,1,2,0.5")
+    r1, r2 = c(delay_dist="random", seed=4), c(delay_dist="random", seed=4)
+    r3 = c(delay_dist="random", seed=5)
+    bad = [_cd_cfg(delay_list="3,1,2").errors(), _cd_cfg(delay_list="3,1,x,2").errors(),
+           _cd_cfg(delay_list="3,1,0.2,2").errors(),
+           _cd_cfg(delay_dist="contracting", delay_base=5, delay_gap=10, delay_gap_step=6).errors()]
+    check("v0.10 custom order kept, seeded random reproducible, invalid lists refused",
+          d1 == [3.0, 1.0, 2.0, 0.5] and r1 == r2 and r1 != r3 and
+          all(5.0 <= v <= 120.0 for v in r1) and all(len(b) == 1 for b in bad),
+          "random seed 4: %s | %s" % (",".join("%.2f" % v for v in r1), bad[3][0][:50]))
+    # T3 source integrity: every layer = the source shifted by D_k, nothing else
+    y, p = render_array(xs, sr, _cd_cfg(), stems=True)
+    worst, onsets = 0.0, []
+    for k, D in enumerate([1.5, 0.5, 2.75, 1.0], 1):
+        ref, Dn = shifted(D, len(p.stems_all))
+        a = Dn + int(S * sr)
+        worst = max(worst, float(np.max(np.abs(p.stems_all[a:, k - 1] - ref[a:]))))
+        onsets.append(int(np.argmax(np.abs(p.stems_all[:, k - 1]) > 0)) == Dn)
+        worst = max(worst, float(np.max(np.abs(p.stems_all[:Dn, k - 1]))))
+    check("v0.10 Independent Delays: layer k = x(t - D_k), non-monotonic order, exact onsets",
+          worst < 1e-6 and all(onsets) and len(y) == n + int(round(2.75 * sr)),
+          "max error %.1e; output = T + Dmax = %.2f s" % (worst, len(y) / float(sr)))
+    # T4 memory: never shortened, allocated for the longest delay, refused above the limit
+    big = _cd_cfg(reps=2, delay_list="2.0,700.0")
+    pb = Bolero(sr, big, np)
+    huge = _cd_cfg(reps=2, delay_list="2.0,40000.0")
+    _, mb, merr = memory_report(huge, 44100)
+    lv = Live(_A(**dict(_cd_kw(reps=2, delay_list="2.0,40000.0"), sr=44100, gate_mode="off",
+                        calib_burst=0, simulate="", wait_start=0)), session=None, console=False)
+    check("v0.10 memory follows the delays (700 s allocated, 40000 s refused before allocation)",
+          pb.voices[1]["D"] == 700 * sr and pb.N >= 700 * sr and big.delays == [2.0, 700.0] and
+          bool(merr) and "not shortened" in merr and "not shortened" in lv.cfg_error and
+          lv.proc.N < 10 * 44100,
+          "700 s -> ring %.0f s; 40000 s at 44.1 kHz = %.0f MB refused" % (pb.N / sr, mb))
+    # T5 unsupported combinations refused with a reason (never silently changed)
+    e1 = _cd_cfg(process="forgetting").errors()
+    e2 = _cd_cfg(selection="rules").errors()
+    e3 = _cd_cfg(cd_arch="counterpoint", quant="shared").errors()
+    e4 = _cd_cfg(dyn_mode="shared").errors()
+    e5 = Config(_A(structure="loop", cd_arch="independent")).errors()
+    check("v0.10 unsupported combinations refused (process / selection / quantization)",
+          all(len(e) >= 1 for e in (e1, e2, e3, e4, e5)) and "Standard process" in e1[0] and
+          "No selection" in e2[0] and "Continuous delay only" in e5[0],
+          e1[0][:70] + "...")
+    # T6 dynamics: stem / shifted source = 10^(dyn_db / 20); read position unaffected
+    kd = dict(cd_arch="counterpoint", formal_ref="absolute", dyn_mode="custom",
+              dyn_shapes="crescendo,decrescendo,arch,double_arch",
+              dyn_starts="-30,0,-24,-20", dyn_targets="0,-30,0,-2",
+              dyn_t0s="1,0.5,2,1", dyn_durs="4,3,4,5", dyn_peaks="50,50,30,50")
+    cfg = _cd_cfg(**kd)
+    y, p = render_array(xs, sr, cfg, stems=True)
+    tf = np.arange(len(p.stems_all)) / float(sr)
+    worst = 0.0
+    for k, D in enumerate(cfg.delays, 1):
+        dd = cfg.layers[k - 1]["dyn"]
+        G = 10 ** (dyn_db(dd["shape"], dd["start_db"], dd["target_db"], tf, dd["t0"], dd["dur"],
+                          dd["peak"]) / 20.0)
+        ref, Dn = shifted(D, len(tf))
+        a = Dn + int(S * sr)
+        worst = max(worst, float(np.max(np.abs(p.stems_all[a:, k - 1] - ref[a:] * G[a:]))))
+    pk = dyn_db("arch", -24, 0, np.array([2.0 + 0.3 * 4]), 2.0, 4.0, 0.3)[0]
+    hold = dyn_db("crescendo", -30, 0, np.array([0.0, 99.0]), 1.0, 4.0, 0.5)
+    mid = dyn_db("crescendo", -30, 0, np.array([3.0]), 1.0, 4.0, 0.5)[0]
+    check("v0.10 dynamic trajectories: gain applied over formal time, holds its end values",
+          worst < 1e-6 and abs(pk) < 1e-9 and list(hold) == [-30.0, 0.0] and abs(mid + 15) < 1e-9,
+          "max error %.1e; arch peak at 30 %% = %.2f dB; crescendo mid = %.1f dB" % (worst, pk, mid))
+    # T7 competing: group B mirrors the shape
+    cc = _cd_cfg(cd_arch="counterpoint", formal_ref="absolute", dyn_mode="competing",
+                 dyn_shape="crescendo", dyn_start_db=0.0, dyn_target_db=-30.0)
+    prepare_formal(cc, sr, source_s=6.0)
+    check("v0.10 competing dynamics: groups A / B opposed (crescendo vs decrescendo)",
+          [L["dyn"]["shape"] for L in cc.layers] ==
+          ["crescendo", "decrescendo", "crescendo", "decrescendo"], "A,B,A,B")
+    # T8 spatial: equal power, the path, stems before panning; discrete unaffected
+    ks = dict(cd_arch="counterpoint", formal_ref="absolute", sp_mode="custom",
+              sp_shapes="linear,smooth,arch,inverse_arch", sp_starts="-1,1,-0.5,0.5",
+              sp_targets="1,-1,0.5,-0.5", sp_t0s="0,1,1,2", sp_durs="6,4,5,3")
+    cfg = _cd_cfg(**ks)
+    y, p = render_array(xs, sr, cfg, stems=True)
+    m = min(len(y), len(p.stems_all))
+    ssum = np.sum(p.stems_all[:m], axis=1)
+    # (one layer at a time is not isolated here: check power per layer separately)
+    errp = 0.0
+    for k in range(1, 5):
+        c1 = _cd_cfg(**dict(ks, delay_list="1.5,0.5,2.75,1.0"))
+        prepare_formal(c1, sr, source_s=6.0)
+        L = c1.layers[k - 1]["sp"]
+        pan = pan_pos(L["shape"], L["start"], L["target"], np.arange(m) / float(sr), L["t0"],
+                      L["dur"])
+        ang = (pan + 1.0) * np.pi / 4.0
+        errp = max(errp, float(np.max(np.abs((np.cos(ang) ** 2 + np.sin(ang) ** 2) - 1.0))))
+    Lr = sum(np.cos((pan_pos(c1.layers[k]["sp"]["shape"], c1.layers[k]["sp"]["start"],
+                             c1.layers[k]["sp"]["target"], np.arange(m) / float(sr),
+                             c1.layers[k]["sp"]["t0"], c1.layers[k]["sp"]["dur"]) + 1) * np.pi / 4)
+             * p.stems_all[:m, k] for k in range(4))
+    errL = float(np.max(np.abs(y[:m, 0] - Lr)))
+    yd, pd_ = render_array(xs, sr, _cd_cfg(routing="discrete", **ks), stems=True)
+    errd = float(np.max(np.abs(yd[:len(pd_.stems_all)] - pd_.stems_all[:len(yd)])))
+    ends = pan_pos("arch", -0.5, 0.5, np.array([0.0, 3.5, 9.0]), 1.0, 5.0)
+    check("v0.10 spatial paths: equal power, stems before panning, discrete = one channel per layer",
+          errp < 1e-12 and errL < 1e-9 and errd < 1e-12 and
+          abs(ends[0] + 0.5) < 1e-12 and abs(ends[1] - 0.5) < 1e-12 and abs(ends[2] + 0.5) < 1e-12,
+          "L channel = sum cos(theta) x stem: %.1e; discrete: %.1e" % (errL, errd))
+    # T9 lifecycle: silence before entry, raised-cosine fades, no restart, never before D
+    kl = dict(cd_arch="counterpoint", formal_ref="absolute", life_mode="custom",
+              life_entry="0.2,2.0,3.0,-1", life_entry_fade="0.5,1.0,0.25,0.5",
+              life_exit="4.0,5.0,-1,3.0", life_exit_fade="0.5,1.5,0.5,0.75")
+    cfg = _cd_cfg(**kl)
+    y, p = render_array(xs, sr, cfg, stems=True)
+    tf = np.arange(len(p.stems_all)) / float(sr)
+    worst, before = 0.0, 0.0
+    for k, D in enumerate(cfg.delays, 1):
+        Lf = cfg.layers[k - 1]["life"]
+        lg = life_gain(Lf, tf) if Lf else np.ones(len(tf))
+        ref, Dn = shifted(D, len(tf))
+        a = Dn + int(S * sr)
+        worst = max(worst, float(np.max(np.abs(p.stems_all[a:, k - 1] - ref[a:] * lg[a:]))))
+        before = max(before, float(np.max(np.abs(p.stems_all[:Dn, k - 1]))))
+    # layer 1 enters at 0.2 s (before D = 1.5 s): nothing before D; layer 2 exits at 5 s:
+    # silent afterwards although its stream continues - and its read position never restarts
+    after = float(np.max(np.abs(p.stems_all[int(6.5 * sr):, 1])))
+    e_bad = _cd_cfg(**dict(kl, life_entry="0,3,0,0", life_entry_fade="1,3,1,1",
+                           life_exit="5,4,5,5")).errors() or \
+        cd_offline_errors(_cd_cfg(**dict(kl, life_entry="0,3,0,0", life_entry_fade="1,3,1,1",
+                                         life_exit="5,4,5,5")), sr, n)
+    check("v0.10 lifecycle: envelopes exact, silent layers keep advancing, nothing before D",
+          worst < 1e-6 and before == 0.0 and after == 0.0 and len(e_bad) >= 1 and
+          "complete before the exit" in e_bad[0],
+          "max error %.1e; before availability %.1e; overlap refused" % (worst, before))
+    # T10 formal references
+    cf = _cd_cfg(cd_arch="counterpoint", delay_list="17,43,71,113", dyn_mode="shared")
+    e_ok = prepare_formal(cf, sr, source_s=60.0)
+    F = cf.formal
+    ok_mem = not e_ok and abs(F["origin"] - 17.0) < 1e-9 and abs(F["length"] - (60 + 113 - 17)) < 1e-9
+    cf2 = _cd_cfg(cd_arch="counterpoint", delay_list="17,43,71,113", formal_ref="output")
+    prepare_formal(cf2, sr, source_s=60.0)
+    l1 = prepare_formal(_cd_cfg(cd_arch="counterpoint", formal_ref="source"), sr, live=True)
+    l2 = prepare_formal(_cd_cfg(cd_arch="counterpoint", formal_ref="session"), sr, live=True)
+    l3 = prepare_formal(_cd_cfg(cd_arch="counterpoint", formal_ref="session", session_minutes=20),
+                        sr, live=True)
+    l4 = prepare_formal(_cd_cfg(cd_arch="counterpoint", formal_ref="memory", live_source_s=300),
+                        sr, live=True)
+    check("v0.10 formal clock: Memory Span, Planned Output; live Source refused, Session explicit",
+          ok_mem and abs(cf2.formal["length"] - 173.0) < 1e-9 and l1 and "not available live" in l1[0]
+          and l2 and not l3 and not l4,
+          "memory span 17 .. 173 s; live: " + l1[0][:44] + "...")
+    # T11 offline: no scaling for Match / Fit (conflict reported), Natural = T + Dmax
+    ff = os.path.join(tmp, "v10src.wav")
+    sf.write(ff, xs.astype("float32"), sr, subtype="FLOAT")
+    common = ["--input", ff, "--structure", "delay", "--reps", "4", "--selection", "none",
+              "--normalize", "0", "--crescendo", "0", "--density", "0", "--dry-db", "-100",
+              "--cd-arch", "independent", "--delay-dist", "custom", "--delay-list", "1.5,0.5,2.75,1"]
+    rc_m = main(["render", "--output", os.path.join(tmp, "v10m.wav"), "--summary",
+                 os.path.join(tmp, "v10m.txt"), "--out-mode", "match"] + common)
+    sm = read_kv(os.path.join(tmp, "v10m.txt"))
+    rc_n = main(["render", "--output", os.path.join(tmp, "v10n.wav"), "--summary",
+                 os.path.join(tmp, "v10n.txt"), "--trim-lead", "0", "--trim-trail", "0",
+                 "--limiter", "0"] + common)
+    yn, _ = sf.read(os.path.join(tmp, "v10n.wav"), always_2d=True)
+    check("v0.10 offline: Match Source does not scale the delays (conflict), Natural = T + Dmax",
+          rc_m == 3 and sm.get("duration_conflict") == "1" and rc_n == 0 and
+          len(yn) == n + int(round(2.75 * sr)) and
+          read_kv(os.path.join(tmp, "v10n.txt")).get("cd_delays_req") == "1.500,0.500,2.750,1.000",
+          (sm.get("error", "")[:70] + "..."))
+    # T12 offline: result and stems share the timeline and the trim boundaries
+    sd = os.path.join(tmp, "v10save")
+    os.makedirs(sd, exist_ok=True)
+    rc_s = main(["render", "--output", os.path.join(tmp, "v10s.wav"), "--summary",
+                 os.path.join(tmp, "v10s.txt"), "--save-mode", "both", "--save-dir", sd,
+                 "--life-mode", "custom", "--life-entry", "2,1.8,3.2,2.6",
+                 "--life-exit", "6,4.5,7,5", "--life-entry-fade", "0.4,0.4,0.4,0.4",
+                 "--life-exit-fade", "0.5,0.5,0.5,0.5", "--formal-ref", "absolute"] +
+                [w if w != "independent" else "counterpoint" for w in common])
+    ss_ = read_kv(os.path.join(tmp, "v10s.txt"))
+    fm = [f for f in os.listdir(sd) if f.endswith(".wav")]
+    yr, _ = sf.read(os.path.join(tmp, "v10s.wav"), always_2d=True)
+    lens = sorted(set(sf.info(os.path.join(sd, f)).frames for f in fm))
+    check("v0.10 offline: result, mix and stems trimmed identically (lifecycle-aware bounds)",
+          rc_s == 0 and lens == [len(yr)] and len(fm) >= 2 and
+          abs(float(ss_.get("trim_leading_s", -1)) - 1.8) < 1e-3,
+          "%d files, %d samples each; lead trimmed %s s" % (len(fm), len(yr),
+                                                           ss_.get("trim_leading_s")))
+    # T13 live = offline (Process Counterpoint, absolute formal clock, delay structure)
+    kall = dict(cd_arch="counterpoint", formal_ref="absolute", dyn_mode="shared",
+                dyn_shape="arch", dyn_start_db=-20, dyn_target_db=0, dyn_t0=0.5, dyn_dur=6,
+                sp_mode="opposing", sp_t0=0, sp_dur=8, life_mode="both", life_in_first=0.5,
+                life_in_step=0.6, life_in_fade=0.4, life_out_first=5, life_out_step=0.5,
+                life_out_fade=0.6, limiter=1)
+    yo, _ = render_array(xs, sr, _cd_cfg(**kall))
+    lv = Live(_A(**dict(_cd_kw(**kall), sr=sr, gate_mode="off", calib_burst=0, simulate="",
+                        wait_start=0)), session=None, console=False)
+    pl_ = lv.proc
+    ys = []
+    for i0 in range(0, len(yo) + pl_.latency, 1024):
+        pl_.write(xs[i0:i0 + 1024] if i0 < len(xs) else np.zeros(1024))
+        ys.append(pl_.render(1024))
+    yl = np.concatenate(ys)[pl_.latency:][:len(yo)]
+    dl = float(np.max(np.abs(yl - yo)))
+    check("v0.10 live = offline (Process Counterpoint), with the lane status", not lv.cfg_error and
+          dl < 1e-9, "max difference %.1e" % dl)
+    # T14 block-size independence
+    y1, _ = render_array(xs, sr, _cd_cfg(**kall), block=512)
+    y2, _ = render_array(xs, sr, _cd_cfg(**kall), block=2048)
+    check("v0.10 counterpoint: block-size independent (512 / 2048)",
+          len(y1) == len(y2) and float(np.max(np.abs(y1 - y2))) < 1e-12)
+    # T15 backward compatibility: Classic = D_k = k x Interval exactly as before
+    c0 = Config(_A(structure="delay", interval=1.6, reps=4, range=7.0))
+    pc = Bolero(sr, c0, np)
+    check("v0.10 Classic: D_k = k x Interval (sufficient memory: unchanged)",
+          [v["D"] for v in pc.voices] == [int(round(k * 1.6 * sr)) for k in range(1, 5)] and
+          not pc.cp, "D = %s samples" % [v["D"] for v in pc.voices])
+    # T16 the six Continuous Process Counterpoint presets are valid
+    bad = []
+    for name, kw in CP_PRESETS:
+        cq = Config(_A(**dict(dict(structure="delay", selection="none", normalize=0,
+                                   crescendo=0.0, density=0.0, out_mode="natural"), **kw)))
+        er = cq.errors() or cd_offline_errors(cq, sr, int(240 * sr))
+        if er:
+            bad.append(name + ": " + er[0])
+    check("v0.10 the six Continuous Process Counterpoint presets are valid", not bad,
+          "; ".join(bad)[:90] if bad else "6 presets, 4 min source: all accepted")
+    # T17 the Praat front-end defines the same six presets (delays and lists)
+    _, ppath = praat_preset_table()
+    if ppath:
+        import re
+        txt = open(ppath, encoding="utf-8", errors="replace").read()
+        mism = []
+        norm = lambda v: ",".join(w.strip() for w in str(v).split(",") if w.strip() != "")
+        for name, kw in CP_PRESETS:
+            i = txt.find('compositionName$ = "%s"' % name)
+            seg = txt[i:txt.find("elsif", i + 1) if txt.find("elsif", i + 1) > 0 else i + 3000]
+            if i < 0:
+                mism.append(name + ": missing")
+                continue
+            seg = seg.split("        else\n")[0]
+            for key, var in (("delay_list", "cp_custom_delays_s$"), ("life_entry", "cp_entry_times$"),
+                             ("life_exit", "cp_exit_times$"), ("sp_starts", "cp_start_positions$"),
+                             ("sp_targets", "cp_target_positions$")):
+                m = re.search(re.escape(var) + r' = "([^"]*)"', seg)
+                if key in kw and (m is None or norm(m.group(1)) != norm(kw[key])):
+                    mism.append("%s: %s" % (name, key))
+        check("v0.10 Praat presets = engine mirror (delays, entries, exits, positions)", not mism,
+              ("; ".join(mism) if mism else "6 presets agree") + " (" + os.path.basename(ppath) + ")")
 
 
 def _tests_v09_artic(np, sr, check, xm):
@@ -6960,6 +8121,60 @@ def add_cfg(p):
     p.add_argument("--cell-release-ms", dest="cell_release_ms", type=float, default=15.0,
                    help="release of a sounding cell when the next is held back / forgotten "
                         "(15 = the v0.8 gate; longer = a fade inside the cell, at most one cell)")
+    # ---- v0.10 continuous process counterpoint (Structure = delay) ----
+    p.add_argument("--cd-arch", dest="cd_arch", default="classic", choices=list(CD_ARCHS),
+                   help="continuous-delay architecture: classic (D_k = k x Interval), "
+                        "independent (one fixed delay per layer), counterpoint (+ dynamic, "
+                        "spatial and lifecycle trajectories over formal time)")
+    p.add_argument("--delay-dist", dest="delay_dist", default="equal", choices=list(DELAY_DISTS))
+    p.add_argument("--delay-base", dest="delay_base", type=float, default=10.0)
+    p.add_argument("--delay-ratio", dest="delay_ratio", type=float, default=2.0)
+    p.add_argument("--delay-gap", dest="delay_gap", type=float, default=15.0)
+    p.add_argument("--delay-gap-step", dest="delay_gap_step", type=float, default=5.0)
+    p.add_argument("--delay-list", dest="delay_list", default="",
+                   help="custom: one delay (s) per repetition, order kept, e.g. '17,43,71,113,179'")
+    p.add_argument("--delay-rand-min", dest="delay_rand_min", type=float, default=5.0)
+    p.add_argument("--delay-rand-max", dest="delay_rand_max", type=float, default=120.0)
+    p.add_argument("--dyn-mode", dest="dyn_mode", default="off", choices=list(DYN_MODES))
+    p.add_argument("--dyn-shape", dest="dyn_shape", default="crescendo", choices=list(DYN_SHAPES))
+    p.add_argument("--dyn-shapes", dest="dyn_shapes", default="")
+    p.add_argument("--dyn-start-db", dest="dyn_start_db", type=float, default=0.0)
+    p.add_argument("--dyn-target-db", dest="dyn_target_db", type=float, default=-30.0)
+    p.add_argument("--dyn-starts", dest="dyn_starts", default="")
+    p.add_argument("--dyn-targets", dest="dyn_targets", default="")
+    p.add_argument("--dyn-t0", dest="dyn_t0", type=float, default=0.0)
+    p.add_argument("--dyn-dur", dest="dyn_dur", type=float, default=100.0)
+    p.add_argument("--dyn-t0s", dest="dyn_t0s", default="")
+    p.add_argument("--dyn-durs", dest="dyn_durs", default="")
+    p.add_argument("--dyn-peak", dest="dyn_peak", type=float, default=50.0)
+    p.add_argument("--dyn-peaks", dest="dyn_peaks", default="")
+    p.add_argument("--dyn-groups", dest="dyn_groups", default="",
+                   help="competing: A/B per layer, e.g. 'A,B,A,B,A,B' (default alternating)")
+    p.add_argument("--sp-mode", dest="sp_mode", default="fixed", choices=list(SP_MODES))
+    p.add_argument("--sp-shape", dest="sp_shape", default="smooth", choices=list(SP_SHAPES))
+    p.add_argument("--sp-shapes", dest="sp_shapes", default="")
+    p.add_argument("--sp-starts", dest="sp_starts", default="")
+    p.add_argument("--sp-targets", dest="sp_targets", default="")
+    p.add_argument("--sp-t0", dest="sp_t0", type=float, default=0.0)
+    p.add_argument("--sp-dur", dest="sp_dur", type=float, default=100.0)
+    p.add_argument("--sp-t0s", dest="sp_t0s", default="")
+    p.add_argument("--sp-durs", dest="sp_durs", default="")
+    p.add_argument("--life-mode", dest="life_mode", default="off", choices=list(LIFE_MODES))
+    p.add_argument("--life-in-first", dest="life_in_first", type=float, default=0.0)
+    p.add_argument("--life-in-step", dest="life_in_step", type=float, default=10.0)
+    p.add_argument("--life-in-fade", dest="life_in_fade", type=float, default=5.0)
+    p.add_argument("--life-out-first", dest="life_out_first", type=float, default=50.0)
+    p.add_argument("--life-out-step", dest="life_out_step", type=float, default=10.0)
+    p.add_argument("--life-out-fade", dest="life_out_fade", type=float, default=10.0)
+    p.add_argument("--life-entry", dest="life_entry", default="")
+    p.add_argument("--life-entry-fade", dest="life_entry_fade", default="")
+    p.add_argument("--life-exit", dest="life_exit", default="")
+    p.add_argument("--life-exit-fade", dest="life_exit_fade", default="")
+    p.add_argument("--formal-ref", dest="formal_ref", default="memory", choices=list(FORMAL_REFS),
+                   help="formal clock of the trajectories: absolute (s), source, output (planned, "
+                        "before trimming), memory (first delayed sample .. natural end), session (live)")
+    p.add_argument("--live-source-s", dest="live_source_s", type=float, default=600.0,
+                   help="live + memory reference: the prospective performance length (s)")
 
 
 def np_copy(x):
@@ -7007,6 +8222,14 @@ def build_parser():
     p.add_argument("--out", required=True)
     p.add_argument("--preset-name", dest="preset_name", default="")
     add_cfg(p)
+    p = sub.add_parser("review", help="v0.10: the continuous-delay review (live: no input)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--sr", type=int, default=44100)
+    p.add_argument("--live", type=int, default=1)
+    p.add_argument("--source-s", dest="source_s", type=float, default=0.0)
+    p.add_argument("--session-minutes", dest="session_minutes", type=float, default=0.0)
+    p.add_argument("--preset-name", dest="preset_name", default="")
+    add_cfg(p)
     p = sub.add_parser("serve")
     p.add_argument("--session", required=True)
     p.add_argument("--preset-name", dest="preset_name", default="")
@@ -7035,7 +8258,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     fn = {"probe": cmd_probe, "devices": cmd_devices, "render": cmd_render, "serve": cmd_serve,
           "run": cmd_run, "check": cmd_check, "plan": cmd_plan, "cleanup": cmd_cleanup, "cleanup-stale": cmd_cleanup_stale,
-          "self-test": cmd_self_test}[args.cmd]
+          "self-test": cmd_self_test, "review": cmd_review}[args.cmd]
     return fn(args)
 
 

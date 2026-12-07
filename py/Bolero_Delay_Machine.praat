@@ -314,7 +314,7 @@
 # Citation: Cohen, S. (2026). Praat AudioTools. Springer.
 # ============================================================
 
-form: "Bolero Delay Machine 0.9.0"
+form: "Bolero Delay Machine 0.10.0"
     optionmenu: "Compositional_preset", 1
         option: "Manual - use the settings below"
         option: "Competing Memories"
@@ -329,6 +329,12 @@ form: "Bolero Delay Machine 0.9.0"
         option: "Competing Temporal Systems"
         option: "Temporal Morphogenesis"
         option: "Responsive Polytemporality"
+        option: "Asymmetric Canon (continuous)"
+        option: "Polytemporal Accumulation (continuous)"
+        option: "Competing Directions (continuous)"
+        option: "Spatial Counterpoint (continuous)"
+        option: "Vanishing Memory (continuous)"
+        option: "Continuous Morphogenesis (continuous)"
     comment: "A compositional preset loads musical settings; a review dialog allows changes."
     optionmenu: "Playback_preset", 1
         option: "Faithful Playback - Original Level"
@@ -377,7 +383,7 @@ endform
 # ---- EDIT IF YOUR PYTHON IS NON-STANDARD (empty = auto-detect only) ----
 pyCandidate1$ = "C:/Users/user/praat_ddsp_env/Scripts/python.exe"
 # ------------------------------------------------------------------------
-version$ = "0.9.0"
+version$ = "0.10.0"
 
 # ---- v0.7 playback presets -------------------------------------------------
 # One row per preset: selection, Normalize_level, First_repetition_dB,
@@ -459,8 +465,56 @@ cp_quantization_transition_s = 300
 cp_event_boundary_articulation = 1
 cp_event_release_ms = 10
 cp_cell_release_ms = 15
+# v0.10 Continuous Process Counterpoint: the factory values (Classic = the
+# continuous delay as before, every new component Off / Fixed)
+cp_structure = 1
+cp_normalize = 1
+cp_continuous_delay_architecture = 1
+cp_delay_distribution = 1
+cp_delay_base_s = 10
+cp_delay_ratio = 2
+cp_interval_gap_s = 15
+cp_interval_step_s = 5
+cp_custom_delays_s$ = "17, 43, 71, 113, 179, 271"
+cp_random_min_s = 5
+cp_random_max_s = 120
+cp_dynamic_trajectory_mode = 1
+cp_dynamic_shape = 2
+cp_dynamic_shapes$ = ""
+cp_start_level_dB = 0
+cp_target_level_dB = -30
+cp_start_levels_dB$ = ""
+cp_target_levels_dB$ = ""
+cp_dynamic_start = 0
+cp_dynamic_duration = 100
+cp_dynamic_starts$ = ""
+cp_dynamic_durations$ = ""
+cp_peak_position_percent = 50
+cp_peak_positions_percent$ = ""
+cp_competing_groups$ = ""
+cp_spatial_trajectory_mode = 1
+cp_spatial_shape = 3
+cp_spatial_shapes$ = ""
+cp_start_positions$ = ""
+cp_target_positions$ = ""
+cp_spatial_start = 0
+cp_spatial_duration = 100
+cp_spatial_starts$ = ""
+cp_spatial_durations$ = ""
+cp_layer_lifecycle = 1
+cp_first_entry = 0
+cp_entry_step = 10
+cp_entry_fade = 5
+cp_first_exit = 50
+cp_exit_step = 10
+cp_exit_fade = 10
+cp_entry_times$ = ""
+cp_entry_fades$ = ""
+cp_exit_times$ = ""
+cp_exit_fades$ = ""
+cp_formal_time_reference = 4
+cp_live_prospective_duration_s = 600
 if compositional_preset > 1
-    structure = 1
     if compositional_preset = 2
         compositionName$ = "Competing Memories"
         cp_event_boundary_articulation = 2
@@ -805,7 +859,112 @@ if compositional_preset > 1
         cp_start_strength = 70
         cp_target_strength = 100
         cp_quantization_transition_s = 300
+    elsif compositional_preset >= 14
+        # ---- v0.10 Continuous Process Counterpoint family ----
+        # Continuous delay, Standard, No selection, Quantization Off,
+        # normalisation off, density 0, crescendo 0, wet 0 (Faithful).
+        # Every delay is entered explicitly (Custom, order kept); the
+        # trajectories run over the Memory Span (offline default).
+        cp_structure = 3
+        cp_normalize = 0
+        cp_playback_preset = 1
+        cp_compositional_process = 1
+        cp_quantization = 1
+        cp_range_s = 60
+        cp_interval_s = 10
+        cp_cell_s = 0.5
+        cp_undercurrent_period_s = 12
+        cp_random_seed = 0
+        cp_first_repetition_dB = 0
+        cp_crescendo_dB = 0
+        cp_density_compensation = 0
+        cp_session_minutes = 60
+        cp_memory_retention_percent = 30
+        cp_forgetting_rate = 1
+        cp_temporal_trajectory = 1
+        cp_target_interval_s = 2
+        cp_transition_duration_s = 300
+        cp_response_strategy = 1
+        cp_activity_threshold_dB = -45
+        cp_maximum_wait_s = 8
+        cp_event_boundary_articulation = 1
+        cp_cell_release_ms = 15
+        cp_continuous_delay_architecture = 3
+        cp_delay_distribution = 2
+        cp_formal_time_reference = 4
+        if compositional_preset = 14
+            compositionName$ = "Asymmetric Canon"
+            cp_repetitions = 5
+            cp_custom_delays_s$ = "17, 43, 71, 113, 179"
+        elsif compositional_preset = 15
+            compositionName$ = "Polytemporal Accumulation"
+            cp_repetitions = 6
+            cp_custom_delays_s$ = "11, 19, 31, 53, 89, 149"
+            cp_dynamic_trajectory_mode = 2
+            cp_dynamic_shape = 1
+            cp_start_level_dB = 0
+            cp_layer_lifecycle = 5
+            cp_entry_times$ = "0, 10, 20, 30, 40, 50"
+            cp_entry_fades$ = "5, 7, 9, 11, 13, 15"
+            cp_exit_times$ = "-1, -1, -1, -1, -1, -1"
+            cp_exit_fades$ = ""
+        elsif compositional_preset = 16
+            compositionName$ = "Competing Directions"
+            cp_repetitions = 6
+            cp_custom_delays_s$ = "13, 29, 47, 71, 107, 157"
+            cp_dynamic_trajectory_mode = 4
+            cp_dynamic_shape = 3
+            cp_start_level_dB = 0
+            cp_target_level_dB = -30
+            cp_dynamic_start = 0
+            cp_dynamic_duration = 100
+        elsif compositional_preset = 17
+            compositionName$ = "Spatial Counterpoint"
+            cp_repetitions = 5
+            cp_custom_delays_s$ = "19, 37, 67, 109, 173"
+            cp_spatial_trajectory_mode = 7
+            cp_spatial_shape = 3
+            cp_start_positions$ = "-1, 1, -0.5, 0.5, 0"
+            cp_target_positions$ = "1, -1, 0.5, -0.5, 0"
+            cp_spatial_start = 0
+            cp_spatial_duration = 100
+        elsif compositional_preset = 18
+            compositionName$ = "Vanishing Memory"
+            cp_repetitions = 6
+            cp_custom_delays_s$ = "17, 31, 53, 79, 113, 167"
+            cp_dynamic_trajectory_mode = 2
+            cp_dynamic_shape = 1
+            cp_start_level_dB = 0
+            cp_layer_lifecycle = 5
+            cp_entry_times$ = "-1, -1, -1, -1, -1, -1"
+            cp_entry_fades$ = ""
+            cp_exit_times$ = "45, 55, 65, 75, 85, 90"
+            cp_exit_fades$ = "10, 10, 10, 10, 10, 10"
+        else
+            compositionName$ = "Continuous Morphogenesis"
+            cp_repetitions = 6
+            cp_custom_delays_s$ = "13, 31, 59, 97, 149, 211"
+            cp_dynamic_trajectory_mode = 5
+            cp_dynamic_shapes$ = "Decrescendo, Crescendo, Arch, Inverse Arch, Delayed Crescendo, Double Arch"
+            cp_start_level_dB = 0
+            cp_target_level_dB = -30
+            cp_dynamic_start = 0
+            cp_dynamic_duration = 100
+            cp_peak_position_percent = 50
+            cp_spatial_trajectory_mode = 6
+            cp_spatial_shape = 3
+            cp_start_positions$ = "-1, 0.8, -0.4, 0.3, -0.8, 1"
+            cp_target_positions$ = "0.6, -0.7, 1, -1, -0.1, 0.2"
+            cp_spatial_start = 0
+            cp_spatial_duration = 100
+            cp_layer_lifecycle = 5
+            cp_entry_times$ = "0, 5, 10, 15, 20, 25"
+            cp_entry_fades$ = "5, 6, 7, 8, 9, 10"
+            cp_exit_times$ = "55, 65, 75, 85, 90, 95"
+            cp_exit_fades$ = "10, 10, 10, 10, 10, 5"
+        endif
     endif
+    structure = cp_structure
     playback_preset = cp_playback_preset
     compositional_process = cp_compositional_process
     quantization = cp_quantization
@@ -837,7 +996,7 @@ procedure standards
         crescendo_dB = cp_crescendo_dB
         density_compensation = cp_density_compensation
         session_minutes = cp_session_minutes
-        normalize_level = 1
+        normalize_level = cp_normalize
     endif
 endproc
 @standards
@@ -1157,8 +1316,447 @@ while source = 2 and (offline_duration > 1 or advanced_settings) and oclick = 2
         @offlineStandards
     endif
 endwhile
+# ---- v0.10 Continuous Delay Architecture (Structure = Continuous delay only) ----
+cdWord$[1] = "classic"
+cdWord$[2] = "independent"
+cdWord$[3] = "counterpoint"
+cdName$[1] = "Classic"
+cdName$[2] = "Independent Delays"
+cdName$[3] = "Process Counterpoint"
+distWord$[1] = "equal"
+distWord$[2] = "custom"
+distWord$[3] = "geometric"
+distWord$[4] = "fibonacci"
+distWord$[5] = "expanding"
+distWord$[6] = "contracting"
+distWord$[7] = "random"
+distName$[1] = "Equal (k x Interval_s)"
+distName$[2] = "Custom"
+distName$[3] = "Geometric"
+distName$[4] = "Fibonacci"
+distName$[5] = "Expanding Intervals"
+distName$[6] = "Contracting Intervals"
+distName$[7] = "Seeded Random"
+dynModeWord$[1] = "off"
+dynModeWord$[2] = "shared"
+dynModeWord$[3] = "independent"
+dynModeWord$[4] = "competing"
+dynModeWord$[5] = "custom"
+dynModeName$[1] = "Off"
+dynModeName$[2] = "Shared"
+dynModeName$[3] = "Independent"
+dynModeName$[4] = "Competing"
+dynModeName$[5] = "Custom Per Layer"
+dynShapeWord$[1] = "constant"
+dynShapeWord$[2] = "crescendo"
+dynShapeWord$[3] = "decrescendo"
+dynShapeWord$[4] = "arch"
+dynShapeWord$[5] = "inverse_arch"
+dynShapeWord$[6] = "delayed_crescendo"
+dynShapeWord$[7] = "delayed_decrescendo"
+dynShapeWord$[8] = "double_arch"
+spModeWord$[1] = "fixed"
+spModeWord$[2] = "convergence"
+spModeWord$[3] = "divergence"
+spModeWord$[4] = "opposing"
+spModeWord$[5] = "exchange"
+spModeWord$[6] = "independent"
+spModeWord$[7] = "custom"
+spModeName$[1] = "Fixed"
+spModeName$[2] = "Convergence"
+spModeName$[3] = "Divergence"
+spModeName$[4] = "Opposing Motion"
+spModeName$[5] = "Position Exchange"
+spModeName$[6] = "Independent"
+spModeName$[7] = "Custom"
+spShapeWord$[1] = "fixed"
+spShapeWord$[2] = "linear"
+spShapeWord$[3] = "smooth"
+spShapeWord$[4] = "arch"
+spShapeWord$[5] = "inverse_arch"
+lifeWord$[1] = "off"
+lifeWord$[2] = "emergence"
+lifeWord$[3] = "dissolution"
+lifeWord$[4] = "both"
+lifeWord$[5] = "custom"
+lifeName$[1] = "Off"
+lifeName$[2] = "Emergence"
+lifeName$[3] = "Dissolution"
+lifeName$[4] = "Emergence and Dissolution"
+lifeName$[5] = "Custom"
+formalWord$[1] = "absolute"
+formalWord$[2] = "source"
+formalWord$[3] = "output"
+formalWord$[4] = "memory"
+formalWord$[5] = "session"
+formalName$[1] = "Absolute Seconds"
+formalName$[2] = "Relative to Source"
+formalName$[3] = "Relative to Planned Output"
+formalName$[4] = "Relative to Memory Span"
+formalName$[5] = "Relative to Planned Session"
+
+procedure cdStandards
+    continuous_delay_architecture = cp_continuous_delay_architecture
+    delay_distribution = cp_delay_distribution
+    delay_base_s = cp_delay_base_s
+    delay_ratio = cp_delay_ratio
+    interval_gap_s = cp_interval_gap_s
+    interval_step_s = cp_interval_step_s
+    custom_delays_s$ = cp_custom_delays_s$
+    random_min_s = cp_random_min_s
+    random_max_s = cp_random_max_s
+    dynamic_trajectory_mode = cp_dynamic_trajectory_mode
+    dynamic_shape = cp_dynamic_shape
+    dynamic_shapes$ = cp_dynamic_shapes$
+    start_level_dB = cp_start_level_dB
+    target_level_dB = cp_target_level_dB
+    start_levels_dB$ = cp_start_levels_dB$
+    target_levels_dB$ = cp_target_levels_dB$
+    dynamic_start = cp_dynamic_start
+    dynamic_duration = cp_dynamic_duration
+    dynamic_starts$ = cp_dynamic_starts$
+    dynamic_durations$ = cp_dynamic_durations$
+    peak_position_percent = cp_peak_position_percent
+    peak_positions_percent$ = cp_peak_positions_percent$
+    competing_groups$ = cp_competing_groups$
+    spatial_trajectory_mode = cp_spatial_trajectory_mode
+    spatial_shape = cp_spatial_shape
+    spatial_shapes$ = cp_spatial_shapes$
+    start_positions$ = cp_start_positions$
+    target_positions$ = cp_target_positions$
+    spatial_start = cp_spatial_start
+    spatial_duration = cp_spatial_duration
+    spatial_starts$ = cp_spatial_starts$
+    spatial_durations$ = cp_spatial_durations$
+    layer_lifecycle = cp_layer_lifecycle
+    first_entry = cp_first_entry
+    entry_step = cp_entry_step
+    entry_fade = cp_entry_fade
+    first_exit = cp_first_exit
+    exit_step = cp_exit_step
+    exit_fade = cp_exit_fade
+    entry_times$ = cp_entry_times$
+    entry_fades$ = cp_entry_fades$
+    exit_times$ = cp_exit_times$
+    exit_fades$ = cp_exit_fades$
+    formal_time_reference = cp_formal_time_reference
+    live_prospective_duration_s = cp_live_prospective_duration_s
+    if source = 1 and formal_time_reference <= 3
+        # (live: the source length is unknown before STOP)
+        formal_time_reference = 4
+    endif
+endproc
+
+procedure cdGroupStandards
+    # Standards in a group dialog: the values, not the modes chosen before
+    .a = continuous_delay_architecture
+    .d = delay_distribution
+    .dm = dynamic_trajectory_mode
+    .sm = spatial_trajectory_mode
+    .lm = layer_lifecycle
+    .fr = formal_time_reference
+    @cdStandards
+    continuous_delay_architecture = .a
+    delay_distribution = .d
+    dynamic_trajectory_mode = .dm
+    spatial_trajectory_mode = .sm
+    layer_lifecycle = .lm
+    formal_time_reference = .fr
+endproc
+
+procedure cdSignature
+    # every Continuous Delay Architecture value in one string (preset modified?)
+    .s$ = string$ (continuous_delay_architecture) + "|" + string$ (delay_distribution) + "|" + fixed$ (delay_base_s, 4)
+        ... + "|" + fixed$ (delay_ratio, 4) + "|" + fixed$ (interval_gap_s, 4) + "|" + fixed$ (interval_step_s, 4)
+        ... + "|" + custom_delays_s$ + "|" + fixed$ (random_min_s, 3) + "|" + fixed$ (random_max_s, 3)
+        ... + "|" + string$ (dynamic_trajectory_mode) + "|" + string$ (dynamic_shape) + "|" + dynamic_shapes$
+        ... + "|" + fixed$ (start_level_dB, 3) + "|" + fixed$ (target_level_dB, 3) + "|" + start_levels_dB$
+        ... + "|" + target_levels_dB$ + "|" + fixed$ (dynamic_start, 3) + "|" + fixed$ (dynamic_duration, 3)
+        ... + "|" + dynamic_starts$ + "|" + dynamic_durations$ + "|" + fixed$ (peak_position_percent, 3)
+        ... + "|" + peak_positions_percent$ + "|" + competing_groups$ + "|" + string$ (spatial_trajectory_mode)
+        ... + "|" + string$ (spatial_shape) + "|" + spatial_shapes$ + "|" + start_positions$ + "|" + target_positions$
+        ... + "|" + fixed$ (spatial_start, 3) + "|" + fixed$ (spatial_duration, 3) + "|" + spatial_starts$
+        ... + "|" + spatial_durations$ + "|" + string$ (layer_lifecycle) + "|" + fixed$ (first_entry, 3)
+        ... + "|" + fixed$ (entry_step, 3) + "|" + fixed$ (entry_fade, 3) + "|" + fixed$ (first_exit, 3)
+        ... + "|" + fixed$ (exit_step, 3) + "|" + fixed$ (exit_fade, 3) + "|" + entry_times$ + "|" + entry_fades$
+        ... + "|" + exit_times$ + "|" + exit_fades$ + "|" + string$ (formal_time_reference)
+endproc
+
+@cdStandards
+@cdSignature
+cdSigPreset$ = cdSignature.s$
+if structure <> 3
+    continuous_delay_architecture = 1
+endif
+if structure = 3 and (source = 1 or source = 2)
+    # (1) the architecture and the components - nothing else in this dialog
+    aclick = 2
+    while aclick = 2
+        beginPause: "Bolero Delay Machine " + version$ + " - Continuous Delay Architecture"
+            comment: "Continuous delay only.  Classic: D_k = k x Interval_s (the memory follows the delays, never the reverse)."
+            optionmenu: "Continuous_delay_architecture", continuous_delay_architecture
+                option: "Classic (k x Interval_s)"
+                option: "Independent Delays (temporal counterpoint)"
+                option: "Process Counterpoint (+ dynamic, spatial, structural)"
+            comment: "Independent Delays / Process Counterpoint: one fixed delay per layer"
+            optionmenu: "Delay_distribution", delay_distribution
+                option: "Equal (k x Interval_s)"
+                option: "Custom (one value per layer)"
+                option: "Geometric"
+                option: "Fibonacci"
+                option: "Expanding Intervals"
+                option: "Contracting Intervals"
+                option: "Seeded Random"
+            comment: "Process Counterpoint only - Off / Fixed bypass the component:"
+            optionmenu: "Dynamic_trajectory_mode", dynamic_trajectory_mode
+                option: "Off"
+                option: "Shared"
+                option: "Independent"
+                option: "Competing"
+                option: "Custom Per Layer"
+            optionmenu: "Spatial_trajectory_mode", spatial_trajectory_mode
+                option: "Fixed"
+                option: "Convergence"
+                option: "Divergence"
+                option: "Opposing Motion"
+                option: "Position Exchange"
+                option: "Independent"
+                option: "Custom"
+            optionmenu: "Layer_lifecycle", layer_lifecycle
+                option: "Off"
+                option: "Emergence"
+                option: "Dissolution"
+                option: "Emergence and Dissolution"
+                option: "Custom"
+            optionmenu: "Formal_time_reference", formal_time_reference
+                option: "Absolute Seconds"
+                option: "Relative to Source (offline)"
+                option: "Relative to Planned Output (offline, before trimming)"
+                option: "Relative to Memory Span"
+                option: "Relative to Planned Session (live)"
+        aclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+        if aclick = 1
+            exitScript: "Cancelled."
+        elsif aclick = 2
+            @cdStandards
+        endif
+    endwhile
+    if continuous_delay_architecture > 1
+        # (2) unsupported combinations: explained, corrected only by an explicit choice
+        cdBad$ = ""
+        if compositional_process > 1
+            cdBad$ = cdBad$ + "   Compositional process: Standard   (now " + procName$[compositional_process] + ")" + newline$
+        endif
+        if selection <> 4
+            cdBad$ = cdBad$ + "   Selection: No selection   (now " + selNames$[selection] + ")" + newline$
+        endif
+        if quantization > 1
+            cdBad$ = cdBad$ + "   Quantization: Off   (now " + quantName$[quantization] + ")" + newline$
+        endif
+        if continuous_delay_architecture = 2 and (dynamic_trajectory_mode > 1 or spatial_trajectory_mode > 1 or layer_lifecycle > 1)
+            cdBad$ = cdBad$ + "   Independent Delays has no trajectories: Dynamic Off, Spatial Fixed, Lifecycle Off" + newline$
+        endif
+        if cdBad$ <> ""
+            beginPause: "Bolero Delay Machine " + version$ + " - " + cdName$[continuous_delay_architecture] + ": settings not supported"
+                comment: cdName$[continuous_delay_architecture] + " reads complete, continuous streams (no cell selection, no forgetting,"
+                comment: "no onset quantization).  These settings are needed:"
+                @splitBar: replace$ (cdBad$, newline$, "|", 0)
+                for cdI to splitBar.n
+                    if splitBar.f$[cdI] <> ""
+                        comment: splitBar.f$[cdI]
+                    endif
+                endfor
+                comment: "Nothing is changed unless you choose to."
+            uclick = endPause: "Cancel", "Use Classic", "Apply these settings", 3, 1
+            if uclick = 1
+                exitScript: "Cancelled - nothing changed."
+            elsif uclick = 2
+                continuous_delay_architecture = 1
+            else
+                compositional_process = 1
+                selection = 4
+                quantization = 1
+                if continuous_delay_architecture = 2
+                    dynamic_trajectory_mode = 1
+                    spatial_trajectory_mode = 1
+                    layer_lifecycle = 1
+                endif
+            endif
+        endif
+    endif
+    if continuous_delay_architecture > 1
+        if continuous_delay_architecture = 2
+            dynamic_trajectory_mode = 1
+            spatial_trajectory_mode = 1
+            layer_lifecycle = 1
+        endif
+        cdTrajOn = continuous_delay_architecture = 3 and (dynamic_trajectory_mode > 1 or spatial_trajectory_mode > 1 or layer_lifecycle > 1)
+        fUnit$ = if formal_time_reference = 1 then "s" else "percent" fi
+        # (3) Temporal + Formal Time
+        tclick = 2
+        while tclick = 2 and (delay_distribution > 1 or cdTrajOn)
+            beginPause: "Bolero Delay Machine " + version$ + " - Temporal / Formal Time"
+                if delay_distribution = 2
+                    comment: "Custom: exactly one delay (s) per layer, R1 first; the order is kept (not sorted)."
+                    sentence: "Custom_delays_s", custom_delays_s$
+                elsif delay_distribution = 3
+                    comment: "Geometric: D_k = Delay_base_s x Delay_ratio^(k-1)"
+                    positive: "Delay_base_s", string$ (delay_base_s)
+                    positive: "Delay_ratio", string$ (delay_ratio)
+                elsif delay_distribution = 4
+                    comment: "Fibonacci: D_k = Delay_base_s x 1, 2, 3, 5, 8, 13 ..."
+                    positive: "Delay_base_s", string$ (delay_base_s)
+                elsif delay_distribution = 5 or delay_distribution = 6
+                    comment: "D_1 = Delay_base_s; the gap before R k = Interval_gap_s " + if delay_distribution = 5 then "+" else "-" fi + " (k-2) x Interval_step_s"
+                    positive: "Delay_base_s", string$ (delay_base_s)
+                    positive: "Interval_gap_s", string$ (interval_gap_s)
+                    real: "Interval_step_s", string$ (interval_step_s)
+                elsif delay_distribution = 7
+                    comment: "Seeded Random: uniform between the limits, from Random_seed (Advanced), drawn once, not sorted"
+                    positive: "Random_min_s", string$ (random_min_s)
+                    positive: "Random_max_s", string$ (random_max_s)
+                endif
+                if cdTrajOn
+                    comment: "Formal time: " + formalName$[formal_time_reference] + " - trajectory times in " + fUnit$
+                    if formal_time_reference = 4 and source = 1
+                        comment: "Live Memory Span: a planning reference from an explicit prospective input length"
+                        positive: "Live_prospective_duration_s", string$ (live_prospective_duration_s)
+                    elsif formal_time_reference = 5
+                        positive: "Session_minutes", string$ (session_minutes)
+                    endif
+                endif
+            tclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+            if tclick = 1
+                exitScript: "Cancelled."
+            elsif tclick = 2
+                @cdGroupStandards
+            endif
+        endwhile
+        if continuous_delay_architecture = 3 and dynamic_trajectory_mode > 1
+            # (4) Dynamic Counterpoint
+            dclick = 2
+            while dclick = 2
+                beginPause: "Bolero Delay Machine " + version$ + " - Dynamic Counterpoint (" + dynModeName$[dynamic_trajectory_mode] + ")"
+                    comment: "Layer gain over formal time (raised cosine, holds its end values); the read position never changes."
+                    comment: "The shape gives the direction between the two levels (crescendo low -> high, arch low -> high -> low ...)."
+                    if dynamic_trajectory_mode = 3 or dynamic_trajectory_mode = 5
+                        comment: "Shapes per layer (comma separated; Custom: empty = the shape below):"
+                        sentence: "Dynamic_shapes", dynamic_shapes$
+                    endif
+                    optionmenu: "Dynamic_shape", dynamic_shape
+                        option: "Constant"
+                        option: "Crescendo"
+                        option: "Decrescendo"
+                        option: "Arch"
+                        option: "Inverse Arch"
+                        option: "Delayed Crescendo"
+                        option: "Delayed Decrescendo"
+                        option: "Double Arch"
+                    real: "Start_level_dB", string$ (start_level_dB)
+                    real: "Target_level_dB", string$ (target_level_dB)
+                    real: "Dynamic_start", string$ (dynamic_start)
+                    positive: "Dynamic_duration", string$ (dynamic_duration)
+                    positive: "Peak_position_percent", string$ (peak_position_percent)
+                    if dynamic_trajectory_mode = 4
+                        comment: "Competing: group B takes the mirrored shape.  Groups (A/B per layer; empty = A, B, A, B ...):"
+                        sentence: "Competing_groups", competing_groups$
+                    elsif dynamic_trajectory_mode = 5
+                        comment: "Per layer (comma separated, one value per layer; empty = the shared value above):"
+                        sentence: "Start_levels_dB", start_levels_dB$
+                        sentence: "Target_levels_dB", target_levels_dB$
+                        sentence: "Dynamic_starts", dynamic_starts$
+                        sentence: "Dynamic_durations", dynamic_durations$
+                        sentence: "Peak_positions_percent", peak_positions_percent$
+                    endif
+                    comment: "Times in " + fUnit$ + " of " + formalName$[formal_time_reference] + "."
+                dclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+                if dclick = 1
+                    exitScript: "Cancelled."
+                elsif dclick = 2
+                    @cdGroupStandards
+                endif
+            endwhile
+        endif
+        if continuous_delay_architecture = 3 and spatial_trajectory_mode > 1
+            # (5) Spatial Counterpoint (stereo pan, equal power; discrete routing keeps one channel per layer)
+            sclick = 2
+            while sclick = 2
+                beginPause: "Bolero Delay Machine " + version$ + " - Spatial Counterpoint (" + spModeName$[spatial_trajectory_mode] + ")"
+                    comment: "Pan -1 (left) ... +1 (right), equal power.  Stereo only: Discrete routing is not remapped."
+                    optionmenu: "Spatial_shape", spatial_shape
+                        option: "Fixed"
+                        option: "Linear"
+                        option: "Smooth"
+                        option: "Arch (to the target and back)"
+                        option: "Inverse Arch"
+                    comment: "Shapes per layer (comma separated; empty = the shape above):"
+                    sentence: "Spatial_shapes", spatial_shapes$
+                    if spatial_trajectory_mode >= 6
+                        comment: "Start and target positions, one per layer (required):"
+                    else
+                        comment: "Start and target positions (empty = the " + spModeName$[spatial_trajectory_mode] + " default):"
+                    endif
+                    sentence: "Start_positions", start_positions$
+                    sentence: "Target_positions", target_positions$
+                    real: "Spatial_start", string$ (spatial_start)
+                    positive: "Spatial_duration", string$ (spatial_duration)
+                    if spatial_trajectory_mode = 7
+                        comment: "Custom timing per layer (empty = the shared values above):"
+                        sentence: "Spatial_starts", spatial_starts$
+                        sentence: "Spatial_durations", spatial_durations$
+                    endif
+                    comment: "Times in " + fUnit$ + " of " + formalName$[formal_time_reference] + "."
+                sclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+                if sclick = 1
+                    exitScript: "Cancelled."
+                elsif sclick = 2
+                    @cdGroupStandards
+                endif
+            endwhile
+        endif
+        if continuous_delay_architecture = 3 and layer_lifecycle > 1
+            # (6) Structural Counterpoint
+            lclick = 2
+            while lclick = 2
+                beginPause: "Bolero Delay Machine " + version$ + " - Structural Counterpoint (" + lifeName$[layer_lifecycle] + ")"
+                    comment: "Entry = the start of the fade-in, Exit = the start of the fade-out (raised cosine)."
+                    comment: "A silent layer keeps reading (never restarted); nothing sounds before it has been recorded."
+                    if layer_lifecycle = 2 or layer_lifecycle = 4
+                        comment: "Entry of R k = First_entry + (k-1) x Entry_step"
+                        real: "First_entry", string$ (first_entry)
+                        real: "Entry_step", string$ (entry_step)
+                        positive: "Entry_fade", string$ (entry_fade)
+                    endif
+                    if layer_lifecycle = 3 or layer_lifecycle = 4
+                        comment: "Exit of R k = First_exit + (k-1) x Exit_step"
+                        real: "First_exit", string$ (first_exit)
+                        real: "Exit_step", string$ (exit_step)
+                        positive: "Exit_fade", string$ (exit_fade)
+                    endif
+                    if layer_lifecycle = 5
+                        comment: "One value per layer (comma separated); a negative time = no entry / no exit:"
+                        sentence: "Entry_times", entry_times$
+                        sentence: "Entry_fades", entry_fades$
+                        sentence: "Exit_times", exit_times$
+                        sentence: "Exit_fades", exit_fades$
+                        comment: "(empty fades = Entry_fade / Exit_fade: " + fixed$ (entry_fade, 1) + " / " + fixed$ (exit_fade, 1) + ")"
+                    endif
+                    comment: "Times in " + fUnit$ + " of " + formalName$[formal_time_reference] + "."
+                lclick = endPause: "Cancel", "Standards", "Continue", 3, 1
+                if lclick = 1
+                    exitScript: "Cancelled."
+                elsif lclick = 2
+                    @cdGroupStandards
+                endif
+            endwhile
+        endif
+    endif
+endif
+@cdSignature
+cdModified = cdSignature.s$ <> cdSigPreset$
+cdArch = continuous_delay_architecture
 if compositional_preset > 1
-    cpModified = structure <> 1 or range_s <> cp_range_s or repetitions <> cp_repetitions
+    cpModified = structure <> cp_structure or range_s <> cp_range_s or repetitions <> cp_repetitions
         ... or interval_s <> cp_interval_s or cell_s <> cp_cell_s or undercurrent_period_s <> cp_undercurrent_period_s
         ... or random_seed <> cp_random_seed or session_minutes <> cp_session_minutes or presetModified
     if compositional_process = 2
@@ -1170,7 +1768,7 @@ if compositional_preset > 1
         cpModified = cpModified or response_strategy <> cp_response_strategy or activity_threshold_dB <> cp_activity_threshold_dB
             ... or maximum_wait_s <> cp_maximum_wait_s
     endif
-    cpModified = cpModified or quantization <> cp_quantization
+    cpModified = cpModified or quantization <> cp_quantization or cdModified
         ... or event_boundary_articulation <> cp_event_boundary_articulation or cell_release_ms <> cp_cell_release_ms
         ... or (event_boundary_articulation = 5 and event_release_ms <> cp_event_release_ms)
     if quantization > 1
@@ -1355,7 +1953,8 @@ endif
 if structure <= 2
     intervalUsed = max (0.5, min (interval_s, 4 * range_s))
 else
-    intervalUsed = max (0.5, min (interval_s, range_s / repetitions))
+    # v0.10: the memory follows the delays - Interval_s is never reduced
+    intervalUsed = max (0.5, interval_s)
 endif
 
 # ---- engine ----
@@ -1621,6 +2220,408 @@ procedure writeCfgArgs: .file$
     appendFileLine: .file$, fixed$ (eventReleaseUsed, 3)
     appendFileLine: .file$, "--cell-release-ms"
     appendFileLine: .file$, fixed$ (cell_release_ms, 3)
+    # v0.10 continuous-delay architecture (lists as --name=value: values may begin with "-")
+    appendFileLine: .file$, "--cd-arch"
+    appendFileLine: .file$, cdWord$[continuous_delay_architecture]
+    appendFileLine: .file$, "--delay-dist"
+    appendFileLine: .file$, distWord$[delay_distribution]
+    appendFileLine: .file$, "--delay-base"
+    appendFileLine: .file$, fixed$ (delay_base_s, 4)
+    appendFileLine: .file$, "--delay-ratio"
+    appendFileLine: .file$, fixed$ (delay_ratio, 5)
+    appendFileLine: .file$, "--delay-gap"
+    appendFileLine: .file$, fixed$ (interval_gap_s, 4)
+    appendFileLine: .file$, "--delay-gap-step=" + fixed$ (interval_step_s, 4)
+    appendFileLine: .file$, "--delay-list=" + custom_delays_s$
+    appendFileLine: .file$, "--delay-rand-min"
+    appendFileLine: .file$, fixed$ (random_min_s, 3)
+    appendFileLine: .file$, "--delay-rand-max"
+    appendFileLine: .file$, fixed$ (random_max_s, 3)
+    appendFileLine: .file$, "--dyn-mode"
+    appendFileLine: .file$, dynModeWord$[dynamic_trajectory_mode]
+    appendFileLine: .file$, "--dyn-shape"
+    appendFileLine: .file$, dynShapeWord$[dynamic_shape]
+    appendFileLine: .file$, "--dyn-shapes=" + dynamic_shapes$
+    appendFileLine: .file$, "--dyn-start-db=" + fixed$ (start_level_dB, 3)
+    appendFileLine: .file$, "--dyn-target-db=" + fixed$ (target_level_dB, 3)
+    appendFileLine: .file$, "--dyn-starts=" + start_levels_dB$
+    appendFileLine: .file$, "--dyn-targets=" + target_levels_dB$
+    appendFileLine: .file$, "--dyn-t0=" + fixed$ (dynamic_start, 4)
+    appendFileLine: .file$, "--dyn-dur=" + fixed$ (dynamic_duration, 4)
+    appendFileLine: .file$, "--dyn-t0s=" + dynamic_starts$
+    appendFileLine: .file$, "--dyn-durs=" + dynamic_durations$
+    appendFileLine: .file$, "--dyn-peak=" + fixed$ (peak_position_percent, 3)
+    appendFileLine: .file$, "--dyn-peaks=" + peak_positions_percent$
+    appendFileLine: .file$, "--dyn-groups=" + competing_groups$
+    appendFileLine: .file$, "--sp-mode"
+    appendFileLine: .file$, spModeWord$[spatial_trajectory_mode]
+    appendFileLine: .file$, "--sp-shape"
+    appendFileLine: .file$, spShapeWord$[spatial_shape]
+    appendFileLine: .file$, "--sp-shapes=" + spatial_shapes$
+    appendFileLine: .file$, "--sp-starts=" + start_positions$
+    appendFileLine: .file$, "--sp-targets=" + target_positions$
+    appendFileLine: .file$, "--sp-t0=" + fixed$ (spatial_start, 4)
+    appendFileLine: .file$, "--sp-dur=" + fixed$ (spatial_duration, 4)
+    appendFileLine: .file$, "--sp-t0s=" + spatial_starts$
+    appendFileLine: .file$, "--sp-durs=" + spatial_durations$
+    appendFileLine: .file$, "--life-mode"
+    appendFileLine: .file$, lifeWord$[layer_lifecycle]
+    appendFileLine: .file$, "--life-in-first=" + fixed$ (first_entry, 4)
+    appendFileLine: .file$, "--life-in-step=" + fixed$ (entry_step, 4)
+    appendFileLine: .file$, "--life-in-fade=" + fixed$ (entry_fade, 4)
+    appendFileLine: .file$, "--life-out-first=" + fixed$ (first_exit, 4)
+    appendFileLine: .file$, "--life-out-step=" + fixed$ (exit_step, 4)
+    appendFileLine: .file$, "--life-out-fade=" + fixed$ (exit_fade, 4)
+    appendFileLine: .file$, "--life-entry=" + entry_times$
+    appendFileLine: .file$, "--life-entry-fade=" + entry_fades$
+    appendFileLine: .file$, "--life-exit=" + exit_times$
+    appendFileLine: .file$, "--life-exit-fade=" + exit_fades$
+    appendFileLine: .file$, "--formal-ref"
+    appendFileLine: .file$, formalWord$[formal_time_reference]
+    appendFileLine: .file$, "--live-source-s"
+    appendFileLine: .file$, fixed$ (live_prospective_duration_s, 3)
+endproc
+
+procedure cdLayer: .p$, .k
+    # v0.10: one review line of the engine: D|dynamics|spatial|entry|exit|available|audible|notes
+    @splitBar: extractLine$ (.p$, newline$ + "cd_layer" + string$ (.k) + "=")
+    for .i to 8
+        .f$[.i] = if .i <= splitBar.n then splitBar.f$[.i] else "" fi
+    endfor
+    .dly = number (.f$[1])
+endproc
+
+procedure cdReview: .p$, .live
+    # the per-layer review (effective values, formal-clock conversions, memory)
+    .n = 0
+    .n += 1
+    .l$[.n] = cdName$[continuous_delay_architecture] + "  |  delays " + distName$[delay_distribution]
+        ... + ": requested " + replace$ (extractLine$ (.p$, newline$ + "cd_delays_req="), ",", " / ", 0)
+        ... + " s, effective " + replace$ (extractLine$ (.p$, newline$ + "cd_delays_eff="), ",", " / ", 0) + " s"
+    .n += 1
+    .l$[.n] = "Memory: " + extractLine$ (.p$, newline$ + "cd_mem_required_s=") + " s = "
+        ... + extractLine$ (.p$, newline$ + "cd_mem_mb=") + " MB (limit " + extractLine$ (.p$, newline$ + "cd_mem_limit_mb=")
+        ... + " MB) - allocated for the longest delay, no delay shortened"
+    .fl$ = extractLine$ (.p$, newline$ + "cd_formal_label=")
+    if .fl$ <> ""
+        .n += 1
+        .l$[.n] = "Formal time: " + .fl$
+    endif
+    .ne$ = extractLine$ (.p$, newline$ + "cd_natural_end_s=")
+    if .ne$ <> ""
+        .n += 1
+        .l$[.n] = "Natural end = T + Dmax = " + .ne$ + " s" + if .live then " (prospective)" else " (before trimming)" fi
+    endif
+    .n += 1
+    .l$[.n] = "Layer | Delay | Dynamics | Spatial path | Entry | Exit | audible span (s)"
+    .notes$ = ""
+    for .k to repetitions
+        @cdLayer: .p$, .k
+        .n += 1
+        .l$[.n] = "R" + string$ (.k) + " | " + fixed$ (cdLayer.dly, 3) + " s | " + cdLayer.f$[2] + " | " + cdLayer.f$[3]
+            ... + " | " + cdLayer.f$[4] + " | " + cdLayer.f$[5] + " | " + cdLayer.f$[7]
+        if cdLayer.f$[8] <> ""
+            .notes$ = .notes$ + "R" + string$ (.k) + ": " + cdLayer.f$[8] + newline$
+        endif
+    endfor
+    .txt$ = ""
+    for .i to .n
+        .txt$ = .txt$ + .l$[.i] + newline$
+    endfor
+    .txt$ = .txt$ + .notes$
+endproc
+
+procedure cdReviewPause: .p$, .live, .go$
+    @cdReview: .p$, .live
+    beginPause: "Bolero Delay Machine " + version$ + " - review: " + presetLabel$
+        for .i to cdReview.n
+            comment: cdReview.l$[.i]
+        endfor
+        if cdReview.notes$ <> ""
+            @splitBar: replace$ (cdReview.notes$, newline$, "|", 0)
+            for .i to splitBar.n
+                if splitBar.f$[.i] <> ""
+                    comment: splitBar.f$[.i]
+                endif
+            endfor
+        endif
+        comment: if .live then "READY: the engine starts and waits for START (nothing is recorded before START)." else "Render: nothing is saved automatically." fi
+    .c = endPause: "Cancel", .go$, 2, 1
+    if .c = 1
+        @cleanup
+        exitScript: "Cancelled at the review - nothing " + if .live then "started." else "rendered." fi
+    endif
+endproc
+
+procedure drawProcessScore
+    # v0.10 Continuous Process Score (offline): A temporal, B dynamic,
+    # C spatial, D lifecycle, E composite, summary.  Every value comes from
+    # the engine (the summary and decisions_process.tsv).
+    Erase all
+    .nR = repetitions
+    .yA0 = 1.05
+    .yA1 = .yA0 + 0.30 * (.nR + 1)
+    .yB0 = .yA1 + 0.45
+    .yB1 = .yB0 + 1.05
+    .yC0 = .yB1 + 0.45
+    .yC1 = .yC0 + 1.05
+    .yD0 = .yC1 + 0.45
+    .yD1 = .yD0 + 0.22 * .nR
+    .yE0 = .yD1 + 0.45
+    .yE1 = .yE0 + 0.95
+    .yS0 = .yE1 + 0.50
+    .yS1 = .yS0 + 0.95 + 0.19 * .nR
+    .tEnd = tOut
+    .srcEnd = tIn - leadS
+    .natEnd = number (extractLine$ (sm$, newline$ + "cd_natural_end_s=")) - leadS
+    .step = 10 ^ floor (log10 (max (.tEnd, 1e-3)))
+    if .tEnd / .step < 2.5
+        .step = .step / 5
+    elsif .tEnd / .step < 5
+        .step = .step / 2
+    endif
+    # ---- title ----
+    Font size: 13
+    Select inner viewport: 0, 8, 0, 0.75
+    Axes: 0, 1, 0, 1
+    Colour: "{0.20, 0.20, 0.30}"
+    @label: srcName$
+    Text: 0.5, "centre", 0.72, "half", "##Continuous Process Score##  -  " + label.s$
+    Font size: 7
+    @label: presetLabel$
+    Text: 0.5, "centre", 0.22, "half", "Bolero Delay Machine " + version$ + "   |   ##" + label.s$ + "##   |   "
+        ... + cdName$[continuous_delay_architecture] + "   |   " + string$ (.nR) + " layers   |   formal time: "
+        ... + formalName$[formal_time_reference]
+    # ---- A temporal ----
+    Font size: 7
+    Select inner viewport: 0.6, 7.7, .yA0, .yA1
+    Axes: 0, .tEnd, 0, .nR + 1
+    Paint rectangle: "{1.00, 1.00, 1.00}", 0, .tEnd, 0, .nR + 1
+    .a = max (0, -leadS)
+    .b = min (.tEnd, .srcEnd)
+    if .b > .a
+        Paint rectangle: "{0.78, 0.78, 0.86}", .a, .b, .nR + 0.2, .nR + 0.8
+    endif
+    for .k to .nR
+        @cdLayer: sm$, .k
+        .dk = cdLayer.dly
+        .y0 = .nR - .k + 0.2
+        .y1 = .nR - .k + 0.8
+        .a = max (0, .dk - leadS)
+        .b = min (.tEnd, .dk + tIn - leadS)
+        .m = min (.b, max (.a, .srcEnd))
+        if .m > .a
+            @shade: .k, 5
+            Paint rectangle: shade.c$, .a, .m, .y0, .y1
+        endif
+        if .b > .m
+            # the memory tail: still sounding after the source has ended
+            @shade: .k, 1
+            Paint rectangle: shade.c$, .m, .b, .y0, .y1
+        endif
+        if .b > .a
+            # the reading position: source time 0 at D_k ... T at T + D_k
+            @laneColour: .k
+            Colour: laneColour.c$
+            .r0 = .y0 + (.a - (.dk - leadS)) / tIn * (.y1 - .y0)
+            .r1 = .y0 + (.b - (.dk - leadS)) / tIn * (.y1 - .y0)
+            Draw line: .a, .r0, .b, .r1
+        endif
+    endfor
+    Colour: "{0.75, 0.20, 0.20}"
+    Dotted line
+    if .srcEnd > 0 and .srcEnd < .tEnd
+        Draw line: .srcEnd, 0, .srcEnd, .nR + 1
+    endif
+    Colour: "{0.20, 0.50, 0.25}"
+    if .natEnd > 0 and .natEnd <= .tEnd + 0.001
+        Draw line: .natEnd, 0, .natEnd, .nR + 1
+    endif
+    Solid line
+    Colour: "{0.00, 0.00, 0.00}"
+    Draw inner box
+    Text top: "no", "##A  Temporal##  -  layer k reads the source at the fixed distance D_k (diagonal = read position; pale = memory tail; red: source ends, green: natural end)"
+    Marks bottom every: 1, .step, "yes", "yes", "no"
+    Select inner viewport: 0.6, 7.7, .yA0, .yA1
+    Axes: 0, 1, 0, .nR + 1
+    Colour: "{0.25, 0.25, 0.35}"
+    Text: -0.005, "right", .nR + 0.5, "half", "source"
+    for .k to .nR
+        @cdLayer: sm$, .k
+        @laneColour: .k
+        Colour: laneColour.c$
+        Text: -0.005, "right", .nR - .k + 0.5, "half", "R" + string$ (.k) + "  " + fixed$ (cdLayer.dly, 1) + " s"
+    endfor
+    # ---- B dynamic ----
+    .lo = -40
+    .hi = 6
+    Select inner viewport: 0.6, 7.7, .yB0, .yB1
+    Axes: 0, .tEnd, .lo, .hi
+    Colour: "{0.85, 0.85, 0.85}"
+    Dotted line
+    Draw line: 0, 0, .tEnd, 0
+    Draw line: 0, -30, .tEnd, -30
+    Solid line
+    if dynamic_trajectory_mode > 1 and continuous_delay_architecture = 3
+        @cdCurves: "dyn", .lo, .hi
+    endif
+    Colour: "{0.00, 0.00, 0.00}"
+    Draw inner box
+    Text top: "no", "##B  Dynamic##  -  " + if dynamic_trajectory_mode > 1 and continuous_delay_architecture = 3 then
+        ... dynModeName$[dynamic_trajectory_mode] + ": layer level in dB over formal time (solid = material available)"
+        ... else "Off: every layer keeps its static gain" fi
+    Marks left every: 1, 10, "yes", "yes", "no"
+    # ---- C spatial ----
+    Select inner viewport: 0.6, 7.7, .yC0, .yC1
+    Axes: 0, .tEnd, -1.1, 1.1
+    Colour: "{0.85, 0.85, 0.85}"
+    Dotted line
+    Draw line: 0, 0, .tEnd, 0
+    Solid line
+    @cdCurves: "pan", -1.1, 1.1
+    Colour: "{0.00, 0.00, 0.00}"
+    Draw inner box
+    Text top: "no", "##C  Spatial##  -  " + if output_routing = 2 then "discrete routing: one channel per layer (no pan)"
+        ... else spModeName$[spatial_trajectory_mode] + ": equal-power position, -1 left ... +1 right" fi
+    Marks left every: 1, 1, "yes", "yes", "no"
+    # ---- D lifecycle ----
+    Select inner viewport: 0.6, 7.7, .yD0, .yD1
+    Axes: 0, .tEnd, 0, .nR
+    Paint rectangle: "{1.00, 1.00, 1.00}", 0, .tEnd, 0, .nR
+    @cdLifeRows: .nR
+    Colour: "{0.00, 0.00, 0.00}"
+    Draw inner box
+    Text top: "no", "##D  Structural##  -  white: not yet / no longer available;  grey: available but silent (lifecycle);  colour: audible (darker = fuller)"
+    # ---- E composite ----
+    selectObject: result
+    .mx = Get maximum: 0, 0, "None"
+    .mn = Get minimum: 0, 0, "None"
+    .rg = max (abs (.mx), abs (.mn), 1e-6)
+    Select inner viewport: 0.6, 7.7, .yE0, .yE1
+    Axes: 0, .tEnd, -.rg, .rg
+    Colour: "{0.30, 0.30, 0.40}"
+    Draw: 0, .tEnd, -.rg, .rg, "no", "curve"
+    Colour: "{0.00, 0.00, 0.00}"
+    Draw inner box
+    Text top: "no", "##E  Composite##  -  the result (" + if nOutCh = 2 then "stereo" else string$ (nOutCh) + " channels" fi
+        ... + "), on the same timeline as A - D"
+    Marks bottom every: 1, .step, "yes", "yes", "no"
+    Text bottom: "yes", "Time in the result (s)"
+    # ---- summary ----
+    Select inner viewport: 0.6, 7.7, .yS0, .yS1
+    Axes: 0, 1, 0, 1
+    Paint rectangle: "{0.94, 0.94, 0.94}", 0, 1, 0, 1
+    Colour: "{0.15, 0.15, 0.20}"
+    Font size: 7
+    .ln = 0
+    .ln += 1
+    @cdSumLine: .ln, "##Delays## " + replace$ (extractLine$ (sm$, newline$ + "cd_delays_eff="), ",", " / ", 0)
+        ... + " s (" + distName$[delay_distribution] + ")   |   ##memory## " + extractLine$ (sm$, newline$ + "cd_mem_required_s=")
+        ... + " s = " + extractLine$ (sm$, newline$ + "cd_mem_mb=") + " MB, nothing shortened"
+    .ln += 1
+    @cdSumLine: .ln, "##Formal time## " + extractLine$ (sm$, newline$ + "cd_formal_label=")
+    .ln += 1
+    @cdSumLine: .ln, "##Source## " + fixed$ (tIn, 2) + " s  ->  ##result## " + fixed$ (tOut, 2) + " s   (natural end T + Dmax = "
+        ... + extractLine$ (sm$, newline$ + "cd_natural_end_s=") + " s; trimmed " + extractLine$ (sm$, newline$ + "trim_leading_s=")
+        ... + " s before, " + extractLine$ (sm$, newline$ + "trim_trailing_s=") + " s after)"
+    .ln += 1
+    @cdSumLine: .ln, "##Audible layers## " + extractLine$ (sm$, newline$ + "cd_audible=") + "   |   peak " + fixed$ (peak, 3)
+        ... + ", limiter " + limDb$ + " dB, clipped " + clipped$ + "   |   normalisation " + if normalize_level then "on" else "off" fi
+        ... + ", density " + fixed$ (density_compensation, 2)
+    for .k to .nR
+        @cdLayer: sm$, .k
+        .ln += 1
+        .s$ = "R" + string$ (.k) + "   " + replace_regex$ (cdLayer.f$[2], " @.*", "", 0) + "   |   pan "
+            ... + replace_regex$ (cdLayer.f$[3], " @.*", "", 0) + "   |   entry " + cdLayer.f$[4] + "   |   exit " + cdLayer.f$[5]
+            ... + if cdLayer.f$[8] <> "" then "   |   (see the notes in Info)" else "" fi
+        @label: .s$
+        @cdSumLine: .ln, label.s$
+    endfor
+    Select inner viewport: 0.6, 7.7, .yS0, .yS1
+    Axes: 0, 1, 0, 1
+    Colour: "{0.00, 0.00, 0.00}"
+    Draw inner box
+    Select outer viewport: 0, 8, 0, .yS1 + 0.15
+endproc
+
+procedure cdSumLine: .i, .t$
+    Select inner viewport: 0.6, 7.7, drawProcessScore.yS0, drawProcessScore.yS1
+    Axes: 0, 1, 0, 1
+    Colour: "{0.15, 0.15, 0.20}"
+    Text: 0.01, "left", 1 - (.i - 0.5) / (4 + repetitions), "half", .t$
+endproc
+
+procedure cdCurves: .what$, .lo, .hi
+    # one curve per layer from the process table: solid where the layer's
+    # material is available, dotted where it is not (yet / any more)
+    selectObject: prTable
+    .nr = Get number of rows
+    for .k to repetitions
+        @laneColour: .k
+        .px = Get value: 1, "time_s"
+        .py = Get value: 1, .what$ + string$ (.k)
+        .pa = Get value: 1, "avail" + string$ (.k)
+        for .i from 2 to .nr
+            .x = Get value: .i, "time_s"
+            .y = Get value: .i, .what$ + string$ (.k)
+            .av = Get value: .i, "avail" + string$ (.k)
+            .y1 = max (.lo, min (.hi, .py))
+            .y2 = max (.lo, min (.hi, .y))
+            if .av and .pa
+                Colour: laneColour.c$
+                Line width: 1.5
+                Solid line
+            else
+                Colour: "{0.75, 0.75, 0.78}"
+                Line width: 1
+                Dotted line
+            endif
+            Draw line: .px, .y1, .x, .y2
+            .px = .x
+            .py = .y
+            .pa = .av
+        endfor
+    endfor
+    Line width: 1
+    Solid line
+endproc
+
+procedure cdLifeRows: .nR
+    # run-length painted states per layer: 0 unavailable, 1 available but
+    # silent (lifecycle gain < 0.001), 2..10 audible (lifecycle gain in steps)
+    selectObject: prTable
+    .nr = Get number of rows
+    for .k to .nR
+        .y0 = .nR - .k + 0.15
+        .y1 = .nR - .k + 0.85
+        .x0 = Get value: 1, "time_s"
+        .st0 = -1
+        for .i to .nr
+            selectObject: prTable
+            .x = Get value: .i, "time_s"
+            .av = Get value: .i, "avail" + string$ (.k)
+            .lg = Get value: .i, "life" + string$ (.k)
+            .st = if .av = 0 then 0 else if .lg < 0.001 then 1 else 2 + round (8 * .lg) fi fi
+            if .st <> .st0 or .i = .nr
+                if .st0 >= 1
+                    if .st0 = 1
+                        Paint rectangle: "{0.86, 0.86, 0.86}", .x0, .x, .y0, .y1
+                    else
+                        @shade: .k, .st0 - 1
+                        Paint rectangle: shade.c$, .x0, .x, .y0, .y1
+                    endif
+                endif
+                .x0 = .x
+                .st0 = .st
+            endif
+        endfor
+    endfor
+    Axes: 0, 1, 0, .nR
+    for .k to .nR
+        @laneColour: .k
+        Colour: laneColour.c$
+        Text: -0.005, "right", .nR - .k + 0.5, "half", "R" + string$ (.k)
+    endfor
 endproc
 
 procedure safeRead: .path$
@@ -1760,7 +2761,9 @@ procedure planReport: .p$
         ... + "Source: " + srcName$ + "   " + extractLine$ (.p$, newline$ + "source_s=") + " s, "
         ... + string$ (srcCh) + " channel(s) (mono mix), " + extractLine$ (.p$, newline$ + "sr=") + " Hz" + newline$
     if structWord$ = "delay"
-        .txt$ = .txt$ + "Memory: continuous delay of " + fixed$ (range_s, 2) + " s" + newline$
+        .txt$ = .txt$ + "Memory: continuous delay, allocated for the longest delay "
+            ... + extractLine$ (.p$, newline$ + "cd_mem_required_s=") + " s (" + extractLine$ (.p$, newline$ + "cd_mem_mb=")
+            ... + " MB; no delay shortened)" + newline$
     else
         .txt$ = .txt$ + "Memory: Range " + .v$ + " s (effective) -> " + extractLine$ (.p$, newline$ + "src_blocks=")
             ... + " block(s), " + extractLine$ (.p$, newline$ + "blocks_complete=") + " complete, final block "
@@ -2265,6 +3268,13 @@ endproc
 
 procedure panText: .k
     @stField: "lane" + string$ (.k) + "_pan"
+    if structure = 3
+        # v0.10: the current (possibly moving) position of the layer
+        @stField: "lane" + string$ (.k) + "_panpos"
+        if stField.v$ = ""
+            @stField: "lane" + string$ (.k) + "_pan"
+        endif
+    endif
     .p = number (stField.v$)
     .s$ = ""
     if .p <> undefined
@@ -2280,6 +3290,22 @@ procedure panText: .k
     endif
     if output_routing = 2
         .s$ = "output " + string$ (.k)
+    endif
+    if structure = 3 and continuous_delay_architecture > 1
+        @stField: "lane" + string$ (.k) + "_D"
+        .s$ = .s$ + "   D " + stField.v$ + " s"
+        @stField: "lane" + string$ (.k) + "_dyn_db"
+        if stField.v$ <> ""
+            .s$ = .s$ + "   " + stField.v$ + " dB"
+        endif
+        @stField: "lane" + string$ (.k) + "_life"
+        if stField.v$ <> ""
+            .s$ = .s$ + "   life " + stField.v$
+        endif
+        @stField: "lane" + string$ (.k) + "_avail"
+        if stField.v$ = "0"
+            .s$ = .s$ + "   (not yet available)"
+        endif
     endif
 endproc
 
@@ -2393,7 +3419,14 @@ procedure drawLive: .stopping
             @demoLane: stField.v$, .k, .yLo, .yHi
             # where repetition k reads the memory
             .age = .k * intervalUsed
-            .xt = lx1 - lw * .age / range_s
+            if structure = 3
+                # v0.10: the actual delay of the layer (engine state)
+                @stField: "lane" + string$ (.k) + "_D"
+                if stField.v$ <> ""
+                    .age = number (stField.v$)
+                endif
+            endif
+            .xt = lx1 - lw * min (.age, range_s) / range_s
             demo Select inner viewport: 0, 100, 0, 100
             demo Axes: 0, 100, 0, 100
             @laneColour: .k
@@ -2591,6 +3624,35 @@ if isSel
     endif
     @planReport: pl$
     writeInfoLine: planReport.txt$ + newline$ + "rendering..."
+    # v0.10: Match Source / Fit to Target never scale independent delays -
+    # the conflict is reported and resolved only by an explicit choice
+    if extractLine$ (pl$, newline$ + "plan_status=") = "duration_conflict"
+        cfReq$ = extractLine$ (pl$, newline$ + "plan_requested_s=")
+        duration_choice = 1
+        beginPause: "Bolero Delay Machine " + version$ + " - duration conflict"
+            comment: odName$[offline_duration] + " would have to scale the delays; in " + cdName$[continuous_delay_architecture] + " they are"
+            comment: "compositional decisions and are never scaled."
+            comment: "Natural completion: " + extractLine$ (pl$, newline$ + "plan_planned_s=") + " s   |   requested: " + cfReq$ + " s"
+            optionmenu: "Duration_choice", 1
+                option: "Natural Completion (T + Dmax)"
+                option: "Fixed Duration at the requested length - allow completion"
+                option: "Fixed Duration at the requested length - truncate (Event release fade)"
+        cfClick = endPause: "Cancel", "Continue", 2, 1
+        if cfClick = 1
+            @cleanup
+            exitScript: "Cancelled - nothing rendered (the delays are not scaled)."
+        endif
+        if duration_choice = 1
+            offline_duration = 1
+        else
+            offline_duration = 4
+            target_output_duration_s = number (cfReq$)
+            if_returns_exceed_the_window = duration_choice
+        endif
+    endif
+    if structure = 3 and continuous_delay_architecture > 1
+        @cdReviewPause: pl$, 0, "Render"
+    endif
     # Fixed Duration: returns beyond the window - an explicit choice, never a silent cut
     if offline_duration = 4 and extractLine$ (pl$, newline$ + "fixed_over=") = "1"
         ... and if_returns_exceed_the_window = 1
@@ -2658,6 +3720,12 @@ if isSel
     if fileReadable (trFile$)
         trTable = Read Table from tab-separated file: trFile$
         nTr = Get number of rows
+    endif
+    # v0.10: the Continuous Process Score data (output timeline)
+    prTable = 0
+    prFile$ = session$ + "/decisions_process.tsv"
+    if fileReadable (prFile$) and structure = 3 and continuous_delay_architecture > 1
+        prTable = Read Table from tab-separated file: prFile$
     endif
     selectObject: result
     nOutCh = Get number of channels
@@ -2764,7 +3832,19 @@ if isSel
     appendInfoLine: "Form: memory ", fixed$ (range_s, 1), " s, ", repetitions, " repetitions every ",
         ... fixed$ (ivUsed, 3), " s", if abs (ivUsed - interval_s) > 1e-6 then "  (requested " + fixed$ (interval_s, 3)
         ... + " s" + if offline_duration = 2 or offline_duration = 3 then ", scaled to fit the duration)" else
-        ... ": k x Interval must fit into the memory)" fi else "" fi
+        ... ")" fi else "" fi
+        ... + if structure = 3 and continuous_delay_architecture > 1 then "  - not used: the delays are listed below" else "" fi
+    if structure = 3
+        cdP$ = sm$
+        @cdReview: cdP$, 0
+        appendInfoLine: "CONTINUOUS DELAY: ", cdName$[continuous_delay_architecture]
+            ... + if continuous_delay_architecture = 1 then " - D_k = k x " + fixed$ (ivUsed, 3) + " s, memory "
+            ... + extractLine$ (sm$, newline$ + "cd_mem_required_s=") + " s = " + extractLine$ (sm$, newline$ + "cd_mem_mb=")
+            ... + " MB (allocated for the longest delay; Range_s no longer limits the delays)" else "" fi
+        if continuous_delay_architecture > 1
+            appendInfoLine: cdReview.txt$
+        endif
+    endif
     if structWord$ = "loop"
         appendInfoLine: "Loop: the Sound cut into ", extractLine$ (sm$, newline$ + "src_blocks="), " blocks of ",
             ... fixed$ (blockS, 2), " s (the last one ", extractLine$ (sm$, newline$ + "final_block_s="),
@@ -2817,7 +3897,9 @@ if isSel
     appendInfoLine: replace$ (planReport.txt$, "OFFLINE PLAN (before rendering)", "OFFLINE PLAN (as rendered)", 1)
 
     # ---- figure ----
-    if draw_visualization
+    if draw_visualization and prTable
+        @drawProcessScore
+    elsif draw_visualization
         Erase all
         nR = repetitions
         hLanes = 0.30 * nR
@@ -3234,6 +4316,9 @@ if isSel
     if evTable
         removeObject: evTable
     endif
+    if prTable
+        removeObject: prTable
+    endif
     if trTable
         removeObject: trTable
     endif
@@ -3259,6 +4344,34 @@ endif
 # ============================================================
 headless = environment$ ("AUDIOTOOLS_BD_HEADLESS") = "1"
 simulate$ = environment$ ("AUDIOTOOLS_BD_SIMULATE")
+if structure = 3 and continuous_delay_architecture > 1
+    # v0.10: configuration -> review -> READY -> START (nothing allocated before the review)
+    rvArgs$ = session$ + "/review_args.txt"
+    rvFile$ = session$ + "/review.txt"
+    writeFileLine: rvArgs$, "# Bolero Delay Machine review arguments"
+    appendFileLine: rvArgs$, "--out"
+    appendFileLine: rvArgs$, rvFile$
+    appendFileLine: rvArgs$, "--sr"
+    appendFileLine: rvArgs$, fixed$ (sample_rate, 0)
+    appendFileLine: rvArgs$, "--live"
+    appendFileLine: rvArgs$, "1"
+    appendFileLine: rvArgs$, "--session-minutes"
+    appendFileLine: rvArgs$, fixed$ (session_minutes, 2)
+    @writeCfgArgs: rvArgs$
+    appendFileLine: rvArgs$, "#end"
+    nocheck runSubprocess: python$, pyScript$, "review", "--args-file", rvArgs$
+    if not fileReadable (rvFile$)
+        @cleanup
+        exitScript: "The review failed (no output from bolero_delay.py)."
+    endif
+    rv$ = newline$ + readFile$ (rvFile$)
+    rvErr$ = extractLine$ (rv$, newline$ + "error=")
+    if rvErr$ <> ""
+        @cleanup
+        exitScript: "Bolero Delay Machine: " + rvErr$
+    endif
+    @cdReviewPause: rv$, 1, "READY"
+endif
 argsFile$ = session$ + "/engine_args.txt"
 writeFileLine: argsFile$, "# Bolero Delay Machine engine arguments"
 appendFileLine: argsFile$, "--session"
