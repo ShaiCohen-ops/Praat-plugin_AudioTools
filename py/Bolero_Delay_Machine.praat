@@ -4477,7 +4477,9 @@ while running
         startSent = 1
     endif
     @infoText
-    if info$ <> lastInfo$
+    # Live GUI monitoring belongs to the Demo; Info is for the final report.
+    # Keep progress output in headless test runs only.
+    if headless and info$ <> lastInfo$
         writeInfoLine: info$
         lastInfo$ = info$
     endif
