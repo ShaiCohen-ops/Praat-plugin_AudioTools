@@ -1,9 +1,29 @@
 #!/usr/bin/env python3
 """
 latent_pbind.py — Latent Pbind engine (Praat AudioTools, Hybrid Systems)
-Version 1.0.1 (2026)
+Version 1.1.0 (2026)
 Author: Shai Cohen, Department of Music, Bar-Ilan University
 License: MIT  —  https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
+
+v1.1.0: rendering update after the rendering investigation and blind listening evaluation.
+        Every new control is a params.txt key; when a key is ABSENT the engine behaves exactly as v1.0.1, so
+        existing parameter files and the v1.0.1 Praat front end reproduce v1.0.1 output byte for byte.
+        LatentPbind.praat v1.1.0 always writes the keys, with the new defaults.
+          source_end            hold (v1.0.1, legacy) | loop: a voice approaching the last source frame hands
+                                over, with the normal voice crossfade, to a new read of the same donor that starts
+                                at the patch start (moved earlier if needed so the loop is at least 1 s long;
+                                engine-level key source_loop_min_s).
+                                v1.0.1 kept re-reading the last frame (frame-rate comb, 86 Hz at 44.1 kHz).
+          donor_min_residence_ms  Nearest event / Decoder: a newly selected donor stays selected at least this
+                                long (only the donor sequence changes; the requested trajectory is unchanged).
+          max_spectral_gain_db  Decoder: bounds the decoded envelope relative to the envelope of the source frame
+                                being read, env_src + clip(env_dec - env_src, -G, +G); 0 or absent = unlimited.
+          detail_amount         Decoder: continuous spectral detail 0..1 in the log-magnitude domain
+                                (1 = Source fine structure, 0 = Pure; both endpoints identical to v1.0.1).
+          voice_mix             Barycentric: complex (v1.0.1) | power (experimental; weaker transients).
+        Diagnostics: end-of-source counts are UNIQUE output frames (the 1.1.0 test candidate counted voices);
+        traj.csv gains the requested (raw) coordinates r1..rd and the nearest/actual donor patch indices;
+        new stats keys (see the end of run()).
 
 v1.0.1: ended-by report names the stream that actually ended the output;
         barycentric viz table carries the targeted amplitude coefficients
@@ -80,7 +100,7 @@ import traceback
 
 import numpy as np
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 MAX_LATENT = 8
 MAX_EVENTS = 100000
 N_BANDS = 64
@@ -1108,6 +1128,19 @@ def run(p, log):
     excursion = pf(p, "excursion", 0.0, 10.0)
     out_dur_req = pf(p, "output_duration", 0.0, 3600.0)
     detail = p["decoder_detail"] if p["decoder_detail"] in ("source", "pure") else "source"
+    # v1.1.0 rendering options (absent keys = v1.0.1 behaviour)
+    opt_detail = p.get("detail_amount", "").strip()
+    opt_detail = None if opt_detail == "" else pf(p, "detail_amount", 0.0, 1.0)
+    opt_gmax = pf(p, "max_spectral_gain_db", 0.0, 120.0) if p.get("max_spectral_gain_db", "").strip() else 0.0
+    opt_mix = p.get("voice_mix", "complex").strip() or "complex"
+    if opt_mix not in ("complex", "power"):
+        raise LPError("parameter", f"unknown voice_mix {opt_mix!r}")
+    opt_minres = pf(p, "donor_min_residence_ms", 0.0, 10000.0) if p.get("donor_min_residence_ms", "").strip() else 0.0
+    opt_end = p.get("source_end", "hold").strip() or "hold"
+    if opt_end == "loop_patch":
+        opt_end = "loop"
+    if opt_end not in ("hold", "loop"):
+        raise LPError("parameter", f"unknown source_end {opt_end!r}")
     normalise = p["normalise"] not in ("0", "no", "false")
 
     # ---- Pbind (parsed first: syntax errors should not cost a training run) ----
@@ -1311,6 +1344,19 @@ def run(p, log):
     n_bound = int(np.sum(np.any(np.abs(C_raw) > 1.0, axis=1)))
     Kb = min(K, N)
     nn_i, nn_dist = nearest(C, Cd, k=Kb if render == "barycentric" else 1)
+    nn_req = nn_i[:, 0].copy()
+    if opt_minres > 0 and render != "barycentric":
+        # a newly selected donor stays selected for at least opt_minres ms (the requested trajectory is unchanged)
+        min_f = int(round(opt_minres / 1000.0 / frame_dt))
+        cur, since = int(nn_i[0, 0]), 0
+        for f in range(F_out):
+            if int(nn_i[f, 0]) != cur and since >= min_f:
+                cur, since = int(nn_i[f, 0]), 0
+            else:
+                since += 1
+            if int(nn_i[f, 0]) != cur:
+                nn_i[f, 0] = cur
+                nn_dist[f, 0] = float(np.sqrt(((C[f] - Cd[cur]) ** 2).sum()))
     dist_ratio = nn_dist[:, 0] / r_ref
 
     # ---- read pointer (time since the last retrigger, in frames, advanced by rate) ----
@@ -1369,17 +1415,32 @@ def run(p, log):
         n_limited = int(np.sum(excess > 0))
         mags = np.zeros((n_bins, F_out))
 
+    use_mix = opt_mix == "power" and render == "barycentric"
+    use_detail = need_env and (opt_detail is not None or opt_gmax > 0)
+    det_a = (1.0 if detail == "source" else 0.0) if opt_detail is None else opt_detail
+    n_gain_bins = n_gain_lim = 0
+    end_flag = np.zeros(F_out, dtype=bool)                   # output frames affected by the end of the source
+    n_loops = 0
+    gen = {}                                                 # (patch, epoch) -> loop generation
+    loop_entry = {}                                          # voice key created by a loop -> entry cursor
+    loop_min_s = float(p.get("source_loop_min_s", "1.0") or 1.0)          # engine-level key, not in the Praat form
+    min_loop = max(float(P), round(loop_min_s / frame_dt))   # loop length at least loop_min_s (or one patch)
+    xf_frames = int(math.ceil(1.0 / xf_step)) if xf_step < 1.0 else 0
     voices = {}                                         # (patch, epoch) -> [patch, cursor, power]
     n_voice_starts = 0
     max_voices = 0
     for f in range(F_out):
         targets = {}
         for k in range(Kv):
-            key = (int(nn_i[f, k]), int(epoch[f]))
+            pe = (int(nn_i[f, k]), int(epoch[f]))
+            key = pe + (gen.get(pe, 0),)
             targets[key] = targets.get(key, 0.0) + float(tpow[f, k])
         for key in targets:
             if key not in voices:
-                voices[key] = [key[0], starts_f[key[0]] + min(ptr[f], P - 1.0), 0.0]
+                if key in loop_entry:                        # hand-over of a loop: start at the loop point
+                    voices[key] = [key[0], loop_entry.pop(key), 0.0]
+                else:
+                    voices[key] = [key[0], starts_f[key[0]] + min(ptr[f], P - 1.0), 0.0]
                 n_voice_starts += 1
         lone = len(voices) == len(targets) and all(v[2] == 0.0 for v in voices.values())
         for key, v in voices.items():
@@ -1403,24 +1464,50 @@ def run(p, log):
             q1 = min(q0 + 1, T_CELLS - 1)
             wq = q - q0
             env = up_m @ ((1 - wq) * out_cells[f, :, q0] + wq * out_cells[f, :, q1])
+        if use_mix:
+            pmix = np.zeros(n_bins)
+            dom_s, dom_p = 0, -1.0
         for v in voices.values():
             pn = v[2] / tot if tot > 0 else 0.0           # renormalise to unit power
             s_idx = int(min(max(round(v[1]), 0), F_src - 1))
             acc += math.sqrt(pn) * X[:, s_idx]
+            if use_mix:
+                pmix += pn * np.abs(X[:, s_idx]) ** 2
+                if pn > dom_p:
+                    dom_s, dom_p = s_idx, pn
             if need_env:
-                e = env + (mag_src_db[:, s_idx] - env_src_bins[:, s_idx]) if detail == "source" else env
+                if not use_detail:
+                    e = env + (mag_src_db[:, s_idx] - env_src_bins[:, s_idx]) if detail == "source" else env
+                else:
+                    base = env
+                    if opt_gmax > 0:
+                        dev = env - env_src_bins[:, s_idx]
+                        n_gain_bins += dev.size
+                        n_gain_lim += int(np.sum(np.abs(dev) > opt_gmax))
+                        base = env_src_bins[:, s_idx] + np.clip(dev, -opt_gmax, opt_gmax)
+                    e = base + det_a * (mag_src_db[:, s_idx] - env_src_bins[:, s_idx])
                 m = 10 ** (e / 20.0)
                 pow_acc += pn * m * m
             if v[2] > best_p:
                 best, best_p = v, v[2]
         donor_time[f] = best[1] * frame_dt if best is not None else 0.0
-        for v in voices.values():
+        for key, v in list(voices.items()):
+            if v[1] >= F_src - 1.0 and v[2] > 0:
+                end_flag[f] = True
+            if opt_end == "loop" and key in targets and rate_c[f] > 0 and \
+                    v[1] + rate_c[f] * (xf_frames + 1) > F_src - 1.0:
+                # hand over to a new read of the same donor; the old voice fades out with the normal crossfade
+                pe = key[:2]
+                gen[pe] = gen.get(pe, 0) + 1
+                loop_entry[pe + (gen[pe],)] = max(0.0, min(starts_f[v[0]], F_src - 1.0 - min_loop))
+                n_loops += 1
+                end_flag[f] = True
             v[1] = min(v[1] + rate_c[f], F_src - 1.0)
         if need_env:
             mags[:, f] = np.sqrt(pow_acc)
-            Y[:, f] = mags[:, f] * np.exp(1j * np.angle(acc))
+            Y[:, f] = mags[:, f] * np.exp(1j * np.angle(acc if not use_mix else X[:, dom_s]))
         else:
-            Y[:, f] = acc
+            Y[:, f] = acc if not use_mix else np.sqrt(pmix) * np.exp(1j * np.angle(X[:, dom_s]))
     if need_env and n_gl > 0:
         log(f"      Griffin-Lim refinement ({n_gl} iterations)")
         for _ in range(n_gl):
@@ -1464,6 +1551,7 @@ def run(p, log):
     stride = max(1, F_out // 700)
     tr_idx = np.arange(0, F_out, stride)
     head = ["time"] + [f"z{j + 1}" for j in range(d)] + ["dist", "donor"]
+    extra_cols = p.get("source_end", "") != "" or p.get("donor_min_residence_ms", "") != ""   # written only by v1.1.0 front ends
     if render == "barycentric":
         head += [f"n{k + 1}" for k in range(Kb)] + [f"w{k + 1}" for k in range(Kb)]
     rows = []
@@ -1472,7 +1560,11 @@ def run(p, log):
         if render == "barycentric":
             off = min(ptr[f], P - 1.0)
             r += [(starts_f[nn_i[f, k]] + off) * frame_dt for k in range(Kb)] + list(np.sqrt(tpow[f]))
+        if extra_cols:
+            r += list(C_raw[f]) + [float(nn_req[f]), float(nn_i[f, 0])]
         rows.append(r)
+    if extra_cols:
+        head = head + [f"r{j + 1}" for j in range(d)] + ["nearest_patch", "donor_patch"]
     write_csv(p["traj_csv"], head, rows)
 
     cs = max(1, N // 1500)
@@ -1510,6 +1602,14 @@ def run(p, log):
         "max_voices": max_voices,
         "retriggers": len(rf), "peak_raw": round(peak, 5), "gain": round(gain, 5),
         "rms_in": round(rms_in, 6), "rms_out": round(rms_out, 6),
+        "detail_amount": round(det_a, 4) if need_env else "n/a",
+        "max_gain_db": opt_gmax if need_env else "n/a", "gain_limited_pct": round(100.0 * n_gain_lim / max(n_gain_bins, 1), 2) if need_env else "n/a",
+        "voice_mix": opt_mix if render == "barycentric" else "n/a",
+        "min_residence_ms": opt_minres if render != "barycentric" else "n/a", "source_end": opt_end,
+        "end_policy": opt_end, "end_events": n_loops if opt_end == "loop" else int(np.sum(end_flag & ~np.r_[False, end_flag[:-1]])),
+        "end_frames": int(np.sum(end_flag)), "end_pct": round(100.0 * float(np.mean(end_flag)), 2),
+        "donor_switches": int(np.sum(np.diff(nn_i[:, 0]) != 0)) if render != "barycentric" else 0,
+        "donor_switches_requested": int(np.sum(np.diff(nn_req) != 0)) if render != "barycentric" else 0,
     }
     for kk in values:
         stats["n_" + kk] = len(values[kk])

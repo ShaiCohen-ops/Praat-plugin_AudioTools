@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.0.1 (2026)
+# Version: 1.1.0 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -49,6 +49,33 @@
 #   Pseq Pser Prand Pxrand Pshuf Pwrand Pwhite Pexprand Pbrown Pwalk
 #   Pseries Pgeom Pstutter Pn Plag Phold Pimpulse Plogistic
 #
+# Changelog v1.1.0 (rendering investigation + blind listening evaluation):
+#   - Nearest event is the default rendering mode (option order unchanged:
+#     1 Decoder, 2 Nearest event, 3 Barycentric).
+#   - End of source: a voice that reaches the end of the recording now loops
+#     back to its patch start with the normal voice crossfade (loop >= 1 s).
+#     v1.0.1 kept re-reading the last frame (frame-rate buzz, 86 Hz at
+#     44.1 kHz); it remains available as "Hold last frame (v1.0.1 legacy)".
+#   - Donor minimum residence (Nearest event and Decoder), default 50 ms;
+#     0 = v1.0.1. It changes only which source patch is used, never the
+#     requested trajectory, and a held donor keeps reading forward.
+#   - Decoder: Max spectral gain (default 6 dB, 0 = unlimited = v1.0.1) bounds
+#     the authority of the decoded envelope over the source spectrum:
+#     env_src + clip(env_dec - env_src, -G, +G). Continuous Spectral detail
+#     0..1 (1 = Source fine structure, 0 = Pure; endpoints = v1.0.1).
+#   - Barycentric: Voice mix Complex (default, v1.0.1) or Power (experimental).
+#   - Advanced settings grouped by renderer; settings that do not apply to the
+#     selected renderer do not affect it.
+#   - Batch / headless use: if the environment variable LATENTPBIND_ADVANCED
+#     is set (e.g. "max_spectral_gain_dB=12 donor_min_residence_ms=0"), its
+#     values replace the Advanced defaults and no dialog is shown.
+#   - Info report: renderer settings, donor switches, end-of-source events and
+#     affected frames, levels. Visualisation: requested coordinates are drawn
+#     dotted where boundary handling or attraction changed them.
+#   - v1.0.1-equivalent settings: Decoder; residence 0; Hold last frame;
+#     max spectral gain 0; spectral detail 1; phase iterations 12; voice mix
+#     Complex (byte-identical audio).
+#
 # Changelog v1.0.1:
 #   - Temporary files carry a per-run session tag, so two Praat instances
 #     (or two runs) can no longer overwrite each other's files.
@@ -75,7 +102,7 @@
 #   py/latent_pbind.py inside the plugin folder (or next to this script).
 # ============================================================
 
-version$ = "1.0.1"
+version$ = "1.1.0"
 
 # ---- INPUT CHECK ----
 if numberOfSelected("Sound") <> 1
@@ -85,7 +112,7 @@ sound = selected("Sound")
 soundName$ = selected$("Sound")
 
 # ---- FORM ----
-form: "Latent Pbind v1.0.1"
+form: "Latent Pbind v1.1.0"
     optionmenu: "Preset", 2
         option: "Custom (use the Pbind text below)"
         option: "Ordered drift"
@@ -99,7 +126,7 @@ form: "Latent Pbind v1.0.1"
     text: 4, "Pbind", "Pbind(dur=Pseq([0.25,0.5,0.25,1],inf), z1=Pwhite(-1,1,inf), z2=Pwalk([-1,-0.5,0,0.5,1],1), z3=Pseq([0,0.5,1,-0.5],inf), interp=cubic)"
     real: "Output_duration_(s)", "0"
     comment: "Output duration 0 = input duration (a finite pattern may end it earlier)"
-    optionmenu: "Rendering_mode", 1
+    optionmenu: "Rendering_mode", 2
         option: "Decoder"
         option: "Nearest event"
         option: "Barycentric"
@@ -158,28 +185,90 @@ clusters = 6
 neighbours_K = 4
 crossfade_ms = 40
 phase_iterations = 12
-decoder_detail = 1
+spectral_detail = 1
+max_spectral_gain_dB = 6
+voice_mix = 1
+donor_min_residence_ms = 50
+end_of_source = 1
 normalise_output = 1
 if preset = 8 or preset = 3
     # these presets address z4
     latent_dimensions = 4
 endif
-if advanced_settings
+# Batch / headless route: LATENTPBIND_ADVANCED="name=value ..." (names as below) replaces the dialog.
+lpAdv$ = environment$("LATENTPBIND_ADVANCED")
+if lpAdv$ <> ""
+    lpAdv$ = " " + lpAdv$ + " "
+    if index(lpAdv$, " latent_dimensions=") > 0
+        latent_dimensions = extractNumber(lpAdv$, " latent_dimensions=")
+    endif
+    if index(lpAdv$, " patch_length_ms=") > 0
+        patch_length_ms = extractNumber(lpAdv$, " patch_length_ms=")
+    endif
+    if index(lpAdv$, " analysis_hop_ms=") > 0
+        analysis_hop_ms = extractNumber(lpAdv$, " analysis_hop_ms=")
+    endif
+    if index(lpAdv$, " training_epochs=") > 0
+        training_epochs = extractNumber(lpAdv$, " training_epochs=")
+    endif
+    if index(lpAdv$, " beta=") > 0
+        beta = extractNumber(lpAdv$, " beta=")
+    endif
+    if index(lpAdv$, " clusters=") > 0
+        clusters = extractNumber(lpAdv$, " clusters=")
+    endif
+    if index(lpAdv$, " crossfade_ms=") > 0
+        crossfade_ms = extractNumber(lpAdv$, " crossfade_ms=")
+    endif
+    if index(lpAdv$, " end_of_source=") > 0
+        end_of_source = extractNumber(lpAdv$, " end_of_source=")
+    endif
+    if index(lpAdv$, " donor_min_residence_ms=") > 0
+        donor_min_residence_ms = extractNumber(lpAdv$, " donor_min_residence_ms=")
+    endif
+    if index(lpAdv$, " max_spectral_gain_dB=") > 0
+        max_spectral_gain_dB = extractNumber(lpAdv$, " max_spectral_gain_dB=")
+    endif
+    if index(lpAdv$, " spectral_detail=") > 0
+        spectral_detail = extractNumber(lpAdv$, " spectral_detail=")
+    endif
+    if index(lpAdv$, " phase_iterations=") > 0
+        phase_iterations = extractNumber(lpAdv$, " phase_iterations=")
+    endif
+    if index(lpAdv$, " neighbours_K=") > 0
+        neighbours_K = extractNumber(lpAdv$, " neighbours_K=")
+    endif
+    if index(lpAdv$, " voice_mix=") > 0
+        voice_mix = extractNumber(lpAdv$, " voice_mix=")
+    endif
+    if index(lpAdv$, " normalise_output=") > 0
+        normalise_output = extractNumber(lpAdv$, " normalise_output=")
+    endif
+elsif advanced_settings
     beginPause: "Latent Pbind — advanced settings"
-        comment: "Latent model"
+        comment: "Latent model (all renderers)"
         natural: "Latent_dimensions", string$(latent_dimensions)
         positive: "Patch_length_ms", string$(patch_length_ms)
         positive: "Analysis_hop_ms", string$(analysis_hop_ms)
         natural: "Training_epochs", string$(training_epochs)
         real: "Beta", string$(beta)
         natural: "Clusters", string$(clusters)
-        comment: "Rendering"
-        natural: "Neighbours_K", string$(neighbours_K)
+        comment: "Source reading (all renderers)"
         real: "Crossfade_ms", string$(crossfade_ms)
+        optionmenu: "End_of_source", end_of_source
+            option: "Loop with crossfade"
+            option: "Hold last frame (v1.0.1 legacy)"
+        comment: "Nearest event and Decoder: minimum donor residence (0 = v1.0.1)"
+        real: "Donor_min_residence_ms", string$(donor_min_residence_ms)
+        comment: "Decoder only: authority of the decoded envelope (0 dB = unlimited = v1.0.1)"
+        real: "Max_spectral_gain_dB", string$(max_spectral_gain_dB)
+        real: "Spectral_detail_(0=pure,_1=source)", string$(spectral_detail)
         integer: "Phase_iterations", string$(phase_iterations)
-        optionmenu: "Decoder_detail", decoder_detail
-            option: "Source fine structure"
-            option: "Pure decoder"
+        comment: "Barycentric only"
+        natural: "Neighbours_K", string$(neighbours_K)
+        optionmenu: "Voice_mix", voice_mix
+            option: "Complex (default)"
+            option: "Power (experimental)"
         boolean: "Normalise_output", normalise_output
     endPause: "Continue", 1
 endif
@@ -214,6 +303,18 @@ if phase_iterations < 0 or phase_iterations > 200
 endif
 if excursion < 0 or excursion > 10
     exitScript: "Excursion must be 0..10."
+endif
+if spectral_detail < 0 or spectral_detail > 1
+    exitScript: "Spectral detail must be 0..1."
+endif
+if max_spectral_gain_dB < 0 or max_spectral_gain_dB > 120
+    exitScript: "Max spectral gain must be 0..120 dB (0 = unlimited)."
+endif
+if end_of_source < 1 or end_of_source > 2 or voice_mix < 1 or voice_mix > 2
+    exitScript: "End of source and Voice mix must be 1 or 2."
+endif
+if donor_min_residence_ms < 0 or donor_min_residence_ms > 10000
+    exitScript: "Donor minimum residence must be 0..10000 ms."
 endif
 if output_duration < 0 or output_duration > 3600
     exitScript: "Output duration must be 0..3600 s."
@@ -252,9 +353,22 @@ elsif boundary_mode = 3
 elsif boundary_mode = 4
     boundTok$ = "attract"
 endif
+# Spectral detail: the endpoints use the v1.0.1 tokens (identical results);
+# intermediate values are passed as detail_amount.
 detailTok$ = "source"
-if decoder_detail = 2
+detailAmt$ = ""
+if spectral_detail = 0
     detailTok$ = "pure"
+elsif spectral_detail < 1
+    detailAmt$ = fixed$(spectral_detail, 4)
+endif
+mixTok$ = "complex"
+if voice_mix = 2
+    mixTok$ = "power"
+endif
+endTok$ = "loop"
+if end_of_source = 2
+    endTok$ = "hold"
 endif
 
 # ---- PRAAT 7 TRUST (writes temp files and runs Python) ----
@@ -415,6 +529,13 @@ appendFileLine: fPar$, "crossfade_ms=" + string$(crossfade_ms)
 appendFileLine: fPar$, "gl_iterations=" + string$(phase_iterations)
 appendFileLine: fPar$, "decoder_detail=" + detailTok$
 appendFileLine: fPar$, "normalise=" + string$(normalise_output)
+if detailAmt$ <> ""
+    appendFileLine: fPar$, "detail_amount=" + detailAmt$
+endif
+appendFileLine: fPar$, "max_spectral_gain_db=" + string$(max_spectral_gain_dB)
+appendFileLine: fPar$, "voice_mix=" + mixTok$
+appendFileLine: fPar$, "donor_min_residence_ms=" + string$(donor_min_residence_ms)
+appendFileLine: fPar$, "source_end=" + endTok$
 
 # ---- [3] ENGINE ----
 appendInfoLine: "[3/4] Training the latent model and rendering (CPU; usually 5-30 s)..."
@@ -531,8 +652,24 @@ detailUsed$ = statStr.s$
 peakRaw = statNum.v
 @statNum: "gain"
 gainApplied = statNum.v
+@statNum: "gain_limited_pct"
+gainLimitedPct = statNum.v
+@statNum: "end_events"
+endEvents = statNum.v
+@statNum: "end_frames"
+endFrames = statNum.v
+@statNum: "end_pct"
+endPct = statNum.v
+@statNum: "donor_switches"
+donorSwitches = statNum.v
+@statNum: "donor_switches_requested"
+donorSwitchesReq = statNum.v
+@statNum: "rms_in"
+statRmsIn = statNum.v
 
-if detailUsed$ = "source"
+if detailUsed$ = "source" and detailAmt$ <> ""
+    detailLabel$ = "decoded envelope + " + fixed$(spectral_detail, 2) + " x source detail"
+elsif detailUsed$ = "source"
     detailLabel$ = "decoded envelope + source fine structure"
 elsif detailUsed$ = "pure"
     detailLabel$ = "decoded magnitude only; phase from source, refined by Griffin-Lim"
@@ -561,7 +698,7 @@ appendInfoLine: "--- Pattern ---"
 appendInfoLine: "  Lanes:          ", replace$(lanes$, ";", ", ", 0)
 appendInfoLine: "  Global events:  ", nGlobal, "   retriggers ", nRetrig
 appendInfoLine: "  Interpolation:  ", interpUsed$, " (default; interp_<key> overrides per key)"
-appendInfoLine: "  Seed:           ", seedLabel$
+appendInfoLine: "  Seed:           ", seedLabel$, "   (model and pattern streams; training ", training_epochs, " epochs, beta ", beta, ", d = ", latent_dimensions, ")"
 appendInfoLine: "  Output:         ", fixed$(outDur, 3), " s  (ended by: ", ended$, ")"
 appendInfoLine: ""
 appendInfoLine: "--- Navigation ---"
@@ -581,6 +718,40 @@ if rendering_mode = 1
 elsif rendering_mode = 3
     appendInfoLine: "  Neighbours:     ", nNeigh, " (inverse-distance weights, equal-power mix)"
 endif
+if endTok$ = "loop"
+    endLabel$ = "Loop with crossfade"
+    endWhat$ = " loop hand-overs"
+else
+    endLabel$ = "Hold last frame (v1.0.1 legacy)"
+    endWhat$ = " held passages"
+endif
+if rendering_mode <> 3
+    appendInfoLine: "  Donor residence: ", fixed$(donor_min_residence_ms, 0), " ms;  donor switches ", donorSwitches, "  (nearest-patch changes requested by the trajectory: ", donorSwitchesReq, ")"
+else
+    appendInfoLine: "  Voice mix:      ", mixTok$, "  (donor residence does not apply)"
+endif
+appendInfoLine: "  End of source:  ", endLabel$, " — ", endEvents, endWhat$, ", ", endFrames, " output frames (", fixed$(endPct, 1), "%)"
+if rendering_mode = 1
+    if max_spectral_gain_dB > 0
+        appendInfoLine: "  Gain limit:     max spectral gain ", fixed$(max_spectral_gain_dB, 1), " dB (", fixed$(gainLimitedPct, 1), "% of bins limited); spectral detail ", fixed$(spectral_detail, 2)
+    else
+        appendInfoLine: "  Gain limit:     max spectral gain unlimited; spectral detail ", fixed$(spectral_detail, 2)
+    endif
+endif
+# compact form for the figure summary strip
+figOpt$ = endTok$ + " at source end"
+if rendering_mode <> 3
+    figOpt$ = "residence " + fixed$(donor_min_residence_ms, 0) + " ms, " + figOpt$
+else
+    figOpt$ = "K " + string$(neighbours_K) + " " + mixTok$ + " mix, " + figOpt$
+endif
+if rendering_mode = 1
+    gTxt$ = "unlimited"
+    if max_spectral_gain_dB > 0
+        gTxt$ = "<= " + fixed$(max_spectral_gain_dB, 0) + " dB"
+    endif
+    figOpt$ = "gain " + gTxt$ + ", detail " + fixed$(spectral_detail, 2) + ", GL " + string$(phase_iterations) + ", " + figOpt$
+endif
 appendInfoLine: "  Distinct source patches used: ", nDonors, ";  voice changes ", nVoiceStarts, "  (crossfade ", crossfade_ms, " ms)"
 if normalise_output
     appendInfoLine: "  Normalised to -1 dBFS (raw peak ", fixed$(peakRaw, 3), ", gain ", fixed$(gainApplied, 3), ")"
@@ -589,7 +760,8 @@ elsif gainApplied < 1
 else
     appendInfoLine: "  No normalisation (raw peak ", fixed$(peakRaw, 3), ")"
 endif
-appendInfoLine: "  Output peak ", fixed$(outPeak, 3), ", RMS ", fixed$(outRms, 4), "  (input RMS ", fixed$(rmsIn, 4), ")"
+appendInfoLine: "  Output peak ", fixed$(outPeak, 3), ", RMS ", fixed$(outRms, 4), " (", fixed$(20 * log10(max(outRms, 1e-9)), 1), " dBFS);  input RMS ", fixed$(rmsIn, 4), " (", fixed$(20 * log10(max(rmsIn, 1e-9)), 1), " dBFS)"
+appendInfoLine: "  Output duration ", fixed$(outDur, 3), " s"
 
 # ===========================================================================
 # VISUALISATION
@@ -840,6 +1012,41 @@ procedure drawFigure
         endfor
     endfor
     Line width: 1
+    # requested (raw) coordinates, dotted, only where boundary handling / attraction changed them (v1.1.0 tables)
+    nReqDrawn = 0
+    selectObject: trTab
+    hasReq = Get column index: "r1"
+    if hasReq > 0
+        Dotted line
+        for iD from 1 to nPD
+            col$ = "z" + string$(pd_'iD')
+            rcol$ = "r" + string$(pd_'iD')
+            selectObject: trTab
+            maxDiff = 0
+            for iR from 1 to nTr
+                vR = Get value: iR, rcol$
+                vZ = Get value: iR, col$
+                maxDiff = max(maxDiff, abs(vR - vZ))
+            endfor
+            if maxDiff > 1e-6
+                nReqDrawn = nReqDrawn + 1
+                @keyColour: col$
+                Colour: keyColour.rgb$
+                xa = Get value: 1, "time"
+                ya = Get value: 1, rcol$
+                ya = max(-yMax, min(yMax, ya))
+                for iR from 2 to nTr
+                    xb = Get value: iR, "time"
+                    yb = Get value: iR, rcol$
+                    yb = max(-yMax, min(yMax, yb))
+                    Draw line: xa, ya, xb, yb
+                    xa = xb
+                    ya = yb
+                endfor
+            endif
+        endfor
+        Solid line
+    endif
     # legend
     Font size: 6
     Select inner viewport: xL, xR, p2a, p2b
@@ -854,7 +1061,11 @@ procedure drawFigure
     Select inner viewport: xL, xR, p2a, p2b
     Axes: 0, outDur, -yMax, yMax
     Colour: "Black"
-    Text top: "no", "##Latent trajectories## — final normalised coordinates (after boundary + attraction); shaded band = data box -1…+1"
+    if nReqDrawn > 0
+        Text top: "no", "##Latent trajectories## — final coordinates (solid) and requested (dotted, where boundary/attraction changed them); shaded = data box"
+    else
+        Text top: "no", "##Latent trajectories## — final normalised coordinates (after boundary + attraction); shaded band = data box -1…+1"
+    endif
     Select inner viewport: xL, xR, p2a, p2b
     Axes: 0, outDur, -yMax, yMax
     Draw inner box
@@ -1112,6 +1323,7 @@ procedure drawFigure
     if rendering_mode = 1
         line3$ = line3$ + " — spectral-envelope decoder (" + detailLabel$ + ")"
     endif
+    line2$ = line2$ + "  |  " + figOpt$
     @sanitize: line1$
     Text: 0.012, "left", 0.66, "half", sanitize.out$
     Text: 0.012, "left", 0.49, "half", replace$(line2$, "_", "\_ ", 0)
