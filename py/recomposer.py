@@ -1,21 +1,75 @@
 """
 recomposer.py — CNN-based event recomposition engine
 Part of Praat AudioTools plugin
-Version: 1.2.3 (2026)
+Version: 1.3.1 (2026)
+
+v1.3.1 changes:
+  - Syntax descriptors are significance-aware. v1.3.0 mapped levels and slopes
+    through an empirical CDF, which turned regression residuals (~1e-13) and
+    negligible differences into full 0..1 spreads: nine constant events of
+    different durations gave costs up to 0.34 and asymmetry 0.45. Now:
+      * least-squares slopes with explicit centring (no polyfit);
+      * slope dead zone: |slope| x window duration below the channel's
+        resolution floor -> 0;
+      * channels constant within their resolution floor are excluded;
+      * bounded continuous robust scaling, (1 + tanh((x - median) /
+        max(robust scale, floor))) / 2, instead of the CDF. No hard clip.
+    Costs are in [0, 1] by construction (fixed axis in the Praat figure).
+  - An empty HNR series now receives the corpus parking value.
+  - Obsolete choose_kmeans() removed; docstrings updated.
+
+v1.3.0 changes:
+  - --engine acoustic | untrained | trained: three representation engines for
+    clustering and walk (the untrained CNN is an experimental control).
+  - Cluster families must beat an engine-specific noise floor: the 95th
+    percentile of the distance between two HELD-OUT augmentations of the same
+    event (seed not used in training). If the silhouette-best k fails, smaller
+    k are tried before falling back to k=1.
+  - New form "syntax": directional exit->entry transition cost from
+    descriptors (level + slope over physical time, validity-aware for pitch
+    and HNR, levels and slopes normalised separately). Independent of the
+    engine. --continuity 0..100 sets, at every step, a target quantile of the
+    costs to the events still available; the first event is the
+    chronologically first one.
+  - Plan CSV gains transition_cost (all forms) and transition_target (syntax).
+  - _interp_nan: an empty series now gets the corpus fallback, not zeros.
+
+v1.2.4 changes (bug-fix release, no change to the compositional design):
+  - Missing values arrive from Praat as "NA" and are filled per feature:
+      pitch     -> semitones re 55 Hz, interpolated across unvoiced gaps inside
+                   an event (the voicing channel carries the voiced/unvoiced state)
+      HNR       -> unmeasurable frames (Praat's -200 dB) parked just below the
+                   lowest genuine reading in the corpus
+      others    -> linear interpolation inside the event, corpus median if empty
+  - Robust normalisation: degenerate IQR -> 1.349*std -> 1 fallback (no clip)
+  - walk is no longer silently replaced when it equals sorted; identical forms
+    are reported instead
+  - ENGINE=... line in the log so Praat can show which embedding was used
 
 
 Usage:
-    python recomposer.py input_events.csv output_plan.csv
+    python recomposer.py input_events.csv output_plan.csv --form syntax \
+        --engine trained --continuity 75 --frame-step 0.01
 
 Pipeline:
-    1. Parse per-event trajectory sequences from CSV
-    2. Resample each event to T=128 frames, build [N, T, F] feature tensor
+    1. Parse per-event trajectory sequences from CSV; fill missing values
+       (pitch in semitones, HNR parking, interpolation)
+    2. Resample each event to T=128 frames, build [N, T, F=8] feature tensor
     3. Robust normalisation across all events (including event duration)
-    4. Train a NumPy CNN (multi-scale conv + self-supervised contrastive loss)
-    5. Extract embeddings [N, D=32]
-    6. Unit-sphere embedding geometry + data-driven K-means (k=2..4)
-    7. Compute morphology_score from source-rate motion proxies + CNN activations + explicit 10% duration
-    8. Build selected montage form (sorted/braid/phase/walk) → output_plan.csv
+    4. Representation engine (--engine):
+         acoustic  : per-feature mean/std/motion summary (no CNN)
+         untrained : NumPy CNN with random weights (control)
+         trained   : NumPy CNN, self-supervised contrastive training
+       -> embeddings [N, D=32] on the unit sphere
+    5. Clusters: K-means k=2..4 by silhouette, accepted only above the
+       engine's held-out augmentation noise floor; else smaller k, else k=1
+    6. Event morphology score: six motion/entropy proxies + 10% duration.
+       The activation-entropy proxy comes from the CNN of the engine (none
+       for "acoustic"), so the engine also shapes sorted / braid / phase.
+    7. Syntax layer (descriptors only, NO CNN, independent of --engine):
+       entry/exit level + slope per channel -> directional cost C[a,b] in [0,1]
+    8. Build one of five forms (sorted / braid / phase / walk / syntax);
+       transition costs are reported for every form -> output_plan.csv
 
 Constraints: numpy + scikit-learn only (no torch/tensorflow, no model saving)
 """
@@ -41,6 +95,15 @@ TEMPERATURE = 0.5          # NT-Xent temperature
 BATCH_SIZE  = 32           # contrastive batch (pairs)
 POOL_SIZE   = 4            # temporal max-pool stride
 DURATION_IDX = 7           # invariant feature; excluded from temporal augmentation noise/dropout
+PITCH_REF_HZ = 55.0        # semitone reference for the pitch channel
+HNR_VALID_MIN_DB = -60.0   # Praat Harmonicity returns -200 dB for unvoiced/silent frames
+IQR_DEGENERATE_FRAC = 0.1  # IQR below this fraction of 1.349*std -> use 1.349*std
+NA_TOKENS = {"na", "nan", "--undefined--", "undefined"}
+AUG_EVAL_SEED = SEED + 1000  # held-out augmentations for the separation floor
+AUG_EVAL_PAIRS = 8           # augmentation pairs per event
+SEP_PERCENTILE = 95.0        # noise-floor percentile of within-event distance
+EDGE_FRAC = 0.20             # entry/exit window = first/last 20% of frames
+W_LEVEL, W_SLOPE = 0.5, 0.5  # transition cost weights
 
 np.random.seed(SEED)
 
@@ -49,7 +112,11 @@ np.random.seed(SEED)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def parse_seq(s):
-    """Parse 'v1;v2;v3;...' into a finite float array. Blank -> empty."""
+    """
+    Parse 'v1;v2;v3;...' into a float array. Blank -> empty.
+    Missing-value tokens ("NA", "--undefined--", non-finite) become NaN and are
+    filled later by fill_missing(); they are never silently turned into 0.
+    """
     s = s.strip().strip('"')
     if not s:
         return np.array([], dtype=np.float32)
@@ -57,13 +124,101 @@ def parse_seq(s):
     for token in s.split(";"):
         token = token.strip()
         if not token:
+            vals.append(np.nan)
+            continue
+        if token.lower() in NA_TOKENS:
+            vals.append(np.nan)
             continue
         try:
             v = float(token)
         except ValueError:
-            v = 0.0
-        vals.append(v if math.isfinite(v) else 0.0)
+            v = np.nan
+        vals.append(v if math.isfinite(v) else np.nan)
     return np.asarray(vals, dtype=np.float32)
+
+
+def _interp_nan(arr, fallback):
+    """Linear interpolation across NaN gaps, edge-hold at the ends."""
+    arr = np.asarray(arr, dtype=np.float64)
+    if arr.size == 0:
+        # v1.3: an empty series is a fully missing one -> corpus fallback.
+        return np.array([fallback], dtype=np.float64)
+    ok = np.isfinite(arr)
+    if not ok.any():
+        return np.full(arr.shape, fallback, dtype=np.float64)
+    if ok.all():
+        return arr
+    idx = np.arange(arr.size)
+    return np.interp(idx, idx[ok], arr[ok])
+
+
+def fill_missing(events, log=True):
+    """
+    Replace NaNs in every trajectory with musically defensible values.
+
+    Pitch: Hz -> semitones re PITCH_REF_HZ (so an octave weighs the same in every
+    register); unvoiced frames are bridged by interpolation inside the event, so
+    a voiced->noise transition is NOT read as a glide to 0 Hz. Events with no
+    voiced frame at all get the corpus median, i.e. "no pitch motion".
+
+    HNR: frames below HNR_VALID_MIN_DB (Praat's -200 dB) or undefined are parked
+    1 dB below the lowest genuine reading in the corpus: still "the noisiest
+    thing here", but on the same scale as the rest.
+    """
+    stats = {"pitch_unvoiced": 0, "pitch_total": 0, "hnr_parked": 0,
+             "hnr_total": 0, "other_na": 0}
+
+    # pitch -> semitones (non-positive Hz = unvoiced)
+    for ev in events:
+        hz = ev["pitch_hz"].astype(np.float64)
+        st = np.full(hz.shape, np.nan)
+        good = np.isfinite(hz) & (hz > 0)
+        st[good] = 12.0 * np.log2(hz[good] / PITCH_REF_HZ)
+        stats["pitch_total"] += hz.size
+        stats["pitch_unvoiced"] += int((~good).sum())
+        ev["pitch_st"] = st
+        ev["pitch_valid"] = good
+    all_st = np.concatenate([e["pitch_st"] for e in events]) if events else np.array([])
+    all_st = all_st[np.isfinite(all_st)]
+    st_fallback = float(np.median(all_st)) if all_st.size else 0.0
+    for ev in events:
+        ev["pitch_st"] = _interp_nan(ev["pitch_st"], st_fallback).astype(np.float32)
+
+    # HNR parking
+    all_h = np.concatenate([e["hnr_db"] for e in events]) if events else np.array([])
+    genuine = all_h[np.isfinite(all_h) & (all_h >= HNR_VALID_MIN_DB)]
+    park = float(genuine.min()) - 1.0 if genuine.size else 0.0
+    for ev in events:
+        h = ev["hnr_db"].astype(np.float64)
+        if h.size == 0:
+            # v1.3.1: a fully missing HNR series gets the parking value too,
+            # instead of being resampled to 0 dB later.
+            h = np.array([np.nan])
+        bad = ~(np.isfinite(h) & (h >= HNR_VALID_MIN_DB))
+        stats["hnr_total"] += h.size
+        stats["hnr_parked"] += int(bad.sum())
+        ev["hnr_valid"] = ~bad
+        h[bad] = park
+        ev["hnr_db"] = h.astype(np.float32)
+
+    # remaining channels: interpolate inside the event, corpus median if empty
+    for key in ("intensity_db", "spectral_centroid", "spectral_spread", "zcr", "voiced"):
+        pool = np.concatenate([e[key] for e in events]) if events else np.array([])
+        pool = pool[np.isfinite(pool)]
+        med = float(np.median(pool)) if pool.size else 0.0
+        for ev in events:
+            a = ev[key]
+            stats["other_na"] += int((~np.isfinite(a)).sum())
+            ev[key] = _interp_nan(a, med).astype(np.float32)
+
+    if log:
+        pt, ht = max(stats["pitch_total"], 1), max(stats["hnr_total"], 1)
+        print(f"[recomposer] missing values: pitch unvoiced {stats['pitch_unvoiced']}/{pt} "
+              f"frames ({100.0*stats['pitch_unvoiced']/pt:.1f}%) bridged in semitones; "
+              f"HNR unmeasurable {stats['hnr_parked']}/{ht} "
+              f"({100.0*stats['hnr_parked']/ht:.1f}%) parked at {park:.1f} dB; "
+              f"other NA frames {stats['other_na']}", file=sys.stderr)
+    return stats
 
 
 def load_events(path):
@@ -117,7 +272,7 @@ def build_feature_tensor(events):
     Returns X of shape [N, T_FIXED, F_DIM].
 
     Dynamic feature order:
-      pitch_hz, intensity_db, hnr_db, voiced_flag,
+      pitch_semitones (re 55 Hz, unvoiced gaps bridged), intensity_db, hnr_db, voiced_flag,
       spectral_centroid_hz, spectral_spread_hz, zcr
 
     The final channel is event duration in seconds, repeated across time so the
@@ -127,7 +282,7 @@ def build_feature_tensor(events):
     N = len(events)
     X = np.zeros((N, T_FIXED, F_DIM), dtype=np.float32)
     for i, ev in enumerate(events):
-        X[i, :, 0] = resample_1d(ev["pitch_hz"],          T_FIXED)
+        X[i, :, 0] = resample_1d(ev["pitch_st"],          T_FIXED)
         X[i, :, 1] = resample_1d(ev["intensity_db"],      T_FIXED)
         X[i, :, 2] = resample_1d(ev["hnr_db"],            T_FIXED)
         X[i, :, 3] = resample_1d(ev["voiced"],            T_FIXED)
@@ -141,19 +296,40 @@ def build_feature_tensor(events):
     return np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def robust_normalize(X):
+def robust_normalize(X, log=True):
     """
     Per-feature robust normalisation using median and IQR across all events.
+
+    v1.2.4: a degenerate IQR no longer falls back to scale 1 in raw units, which
+    produced z-values of several hundred (e.g. pitch that is 0 in most frames).
+    If the IQR is smaller than 10% of the std-equivalent IQR (1.349*std) -- a
+    channel concentrated on one value with a heavy tail -- the std-equivalent is
+    used instead; a truly constant channel gets scale 1. There is NO hard clip:
+    large |z| inside an event (an onset, a crescendo from near-silence) is
+    morphology, and clipping it was measured to merge families.
     Returns normalised X_norm and (median, scale) for each feature.
     """
     N, T, F = X.shape
-    Xf = X.reshape(-1, F)   # [N*T, F]
+    Xf = X.reshape(-1, F).astype(np.float64)   # [N*T, F]
     medians = np.median(Xf, axis=0)
     q75 = np.percentile(Xf, 75, axis=0)
     q25 = np.percentile(Xf, 25, axis=0)
     scales = q75 - q25
-    scales[scales < 1e-6] = 1.0   # avoid division by zero for constant features
+    std_eq = 1.349 * Xf.std(axis=0)
+    fallback = []
+    for j in range(F):
+        if std_eq[j] < 1e-9:
+            scales[j] = 1.0
+            fallback.append(f"{j}:const")
+        elif scales[j] < IQR_DEGENERATE_FRAC * std_eq[j]:
+            scales[j] = std_eq[j]
+            fallback.append(f"{j}:std")
     X_norm = (X - medians) / scales
+    if log:
+        print(f"[recomposer] normalisation: degenerate-IQR fallbacks "
+              f"[{', '.join(fallback) or 'none'}]; max |z| per channel "
+              f"{np.round(np.abs(X_norm).reshape(-1, F).max(axis=0), 1).tolist()}",
+              file=sys.stderr)
     return X_norm.astype(np.float32), medians, scales
 
 
@@ -292,8 +468,8 @@ class NumpyCNN:
     """
     Architecture (per event, input [T=128, F=8]):
 
-      Branch A: Conv1D(k=9,  C_in=4, C_out=8, same) → ReLU
-      Branch B: Conv1D(k=21, C_in=4, C_out=8, same) → ReLU
+      Branch A: Conv1D(k=9,  C_in=8, C_out=8, same) → ReLU
+      Branch B: Conv1D(k=21, C_in=8, C_out=8, same) → ReLU
       Concat along channels → [T, 16]
       MaxPool1D(size=4)     → [32, 16]
       Conv1D(k=9, C_in=16, C_out=16, same) → ReLU  → [32, 16]
@@ -668,6 +844,11 @@ def compute_event_morphology_scores(cnn, X, X_raw, events, use_cnn=True):
     stretched/compressed to reach T_FIXED frames. Event duration is retained as
     an EXPLICIT seventh proxy, with a fixed 10% weight rather than leaking into
     the motion proxies. The six acoustic/CNN proxies share the remaining 90%.
+
+    Engine dependence: proxy 5 is the entropy of the engine's CNN activations
+    (trained or untrained weights). With the acoustic engine there is no CNN,
+    proxy 5 is constant and drops out of the scaled score. So --engine changes
+    sorted / braid / phase through this 15% term, not only walk and clusters.
     """
     N = len(X)
     proxies = np.zeros((N, 7), dtype=np.float64)
@@ -746,6 +927,335 @@ def _cluster_distances(E_unit, labels, k):
     return d
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# v1.3 — representation engines and the cluster-separation noise floor
+# ─────────────────────────────────────────────────────────────────────────────
+
+def make_embedder(engine_used, cnn):
+    """Return f(X) -> embeddings for the engine actually in use."""
+    if engine_used in ("cnn", "untrained"):
+        return cnn.embed_all
+    return acoustic_summary_embeddings
+
+
+def augmentation_noise_floor(embed, X, n_pairs=AUG_EVAL_PAIRS,
+                             seed=AUG_EVAL_SEED, pct=SEP_PERCENTILE):
+    """
+    Engine-specific scale of "the same event": distance on the unit sphere
+    between two held-out augmentations of one event. The seed differs from the
+    training RNG (SEED+1), so these views were never seen in training.
+    Returns (percentile distance, median distance, all distances).
+    """
+    rng = np.random.RandomState(seed)
+    N = len(X)
+    A = np.zeros((N * n_pairs,) + X.shape[1:], np.float32)
+    B = np.zeros_like(A)
+    r = 0
+    for i in range(N):
+        for _ in range(n_pairs):
+            A[r] = augment(X[i], rng)
+            B[r] = augment(X[i], rng)
+            r += 1
+    Ea = l2_normalize(np.asarray(embed(A), np.float64))
+    Eb = l2_normalize(np.asarray(embed(B), np.float64))
+    d = np.linalg.norm(Ea - Eb, axis=1)
+    return float(np.percentile(d, pct)), float(np.median(d)), d
+
+
+def _compact_labels(labels):
+    lut, out = {}, np.zeros(len(labels), dtype=int)
+    for i, lab in enumerate(labels):
+        lab = int(lab)
+        if lab not in lut:
+            lut[lab] = len(lut)
+        out[i] = lut[lab]
+    return out, len(lut)
+
+
+def _min_centroid_separation(E, labels):
+    """Smallest distance between unit-normalised cluster centroids."""
+    cents = []
+    for c in np.unique(labels):
+        m = E[labels == c].mean(axis=0)
+        cents.append(m / max(np.linalg.norm(m), 1e-12))
+    cents = np.asarray(cents)
+    if len(cents) < 2:
+        return 0.0
+    D = np.linalg.norm(cents[:, None, :] - cents[None, :, :], axis=2)
+    return float(D[np.triu_indices(len(cents), 1)].min())
+
+
+def choose_clusters(E_unit, noise_floor, max_k=N_CLUSTERS):
+    """
+    k from 2..max_k by silhouette, accepted only if every pair of cluster
+    centroids is farther apart than the engine's augmentation noise floor.
+    Order of trial: silhouette-best k, then smaller k (descending), then k=1.
+    Silhouette alone is scale-free and will split near-identical points.
+    """
+    from sklearn.metrics import silhouette_score
+    E = np.asarray(E_unit, dtype=np.float64)
+    N = len(E)
+    if N < 3:
+        print("[recomposer] clusters: fewer than 3 events -> k=1", file=sys.stderr)
+        return np.zeros(N, dtype=int), 1, []
+    k_max = min(max_k, N - 1)
+    cand = {}
+    for k in range(2, k_max + 1):
+        lab = KMeans(n_clusters=k, random_state=SEED, n_init=10).fit_predict(E)
+        if len(np.unique(lab)) < 2:
+            continue
+        try:
+            sil = float(silhouette_score(E, lab, metric="euclidean"))
+        except Exception:
+            sil = -1.0
+        cand[k] = (lab, sil)
+    report = []
+    if cand:
+        k_best = max(cand, key=lambda k: (cand[k][1], -k))
+        trial = [k_best] + [k for k in range(k_best - 1, 1, -1) if k in cand]
+        for k in trial:
+            lab, sil = cand[k]
+            sep = _min_centroid_separation(E, lab)
+            ok = sep > noise_floor
+            report.append((k, sil, sep, ok))
+            print(f"[recomposer] clusters: k={k} silhouette={sil:.3f} "
+                  f"min centroid sep={sep:.4f} vs floor={noise_floor:.4f} -> "
+                  f"{'accepted' if ok else 'rejected'}", file=sys.stderr)
+            if ok:
+                labels, kk = _compact_labels(lab)
+                return labels, kk, report
+    print("[recomposer] clusters: no partition beats the augmentation floor -> k=1",
+          file=sys.stderr)
+    return np.zeros(N, dtype=int), 1, report
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# v1.3 — descriptor entry/exit and directional transition cost (syntax)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _log_st(arr):
+    """Hz -> semitones re PITCH_REF_HZ for spectral descriptors (floor 1 Hz)."""
+    return 12.0 * np.log2(np.maximum(np.asarray(arr, np.float64), 1.0) / PITCH_REF_HZ)
+
+
+# (name, value getter, validity getter or None, has_slope)
+DESC_CHANNELS = [
+    ("pitch",     lambda e: np.asarray(e["pitch_st"], np.float64),   "pitch_valid", True),
+    ("intensity", lambda e: np.asarray(e["intensity_db"], np.float64), None,        True),
+    ("hnr",       lambda e: np.asarray(e["hnr_db"], np.float64),      "hnr_valid",  True),
+    ("centroid",  lambda e: _log_st(e["spectral_centroid"]),          None,         True),
+    ("spread",    lambda e: _log_st(e["spectral_spread"]),            None,         True),
+    ("zcr",       lambda e: np.asarray(e["zcr"], np.float64),         None,         True),
+    ("voicing",   lambda e: np.asarray(e["voiced"], np.float64),      None,         False),
+]
+
+
+# Resolution floors per channel (physical units). A difference smaller than
+# this is treated as acoustically insignificant: it is the scale below which
+# the descriptor cannot be trusted (analysis resolution), NOT a clip.
+#   pitch, centroid, spread in semitones; intensity, HNR in dB; ZCR in
+#   crossings per sample; voicing as a fraction of frames.
+DESC_FLOOR = {"pitch": 0.10, "intensity": 0.5, "hnr": 0.5, "centroid": 0.25,
+              "spread": 0.25, "zcr": 0.002, "voicing": 0.05}
+EDGE_KAPPA = 1.0          # tanh softness, in units of the (floored) robust scale
+EDGE_NORM = "tanh"        # "tanh" (v1.3.1 default) or "cdf" (v1.3.0, kept for comparison)
+
+
+def _robust_scale_1d(v):
+    v = v[np.isfinite(v)]
+    if v.size < 2:
+        return 0.0
+    iqr = float(np.percentile(v, 75) - np.percentile(v, 25))
+    sd = 1.349 * float(v.std())
+    return sd if iqr < IQR_DEGENERATE_FRAC * sd else iqr
+
+
+def _ls_slope(ts, ys):
+    """Least-squares slope with explicit centring (no polyfit conditioning noise)."""
+    tc = ts - ts.mean()
+    den = float((tc * tc).sum())
+    if den <= 0:
+        return np.nan
+    return float((tc * (ys - ys.mean())).sum() / den)
+
+
+def _cdf_pair(A, B, c):
+    """v1.3.0 normalisation, kept for comparison only: pooled empirical CDF."""
+    pool = np.concatenate([A[:, c], B[:, c]])
+    ok = np.isfinite(pool)
+    if ok.sum() < 2:
+        return
+    v = pool[ok]
+    ranks = np.empty(v.size)
+    ranks[np.argsort(v, kind="mergesort")] = np.arange(1, v.size + 1)
+    _, inv, cnt = np.unique(v, return_inverse=True, return_counts=True)
+    ranks = (np.bincount(inv, weights=ranks) / cnt)[inv]
+    r = np.full(pool.shape, np.nan)
+    r[ok] = (ranks - 0.5) / v.size
+    n = len(A)
+    A[:, c] = r[:n]
+    B[:, c] = r[n:]
+
+
+def _bounded_pair(A, B, c, floor):
+    """
+    Significance-aware, bounded, continuous normalisation (v1.3.1):
+        u = (1 + tanh((x - median) / (KAPPA * max(robust scale, floor)))) / 2
+    - a channel whose pooled range is within its resolution floor is
+      CONSTANT: it is removed (NaN) so it neither adds cost nor dilutes others;
+    - differences below the floor stay below ~1/(2*KAPPA) of a floor-unit, so
+      numerical and negligible perturbations give ~0 cost;
+    - extremes keep their order and approach 0/1 smoothly (no hard clip).
+    Returns True if the channel was kept.
+    """
+    pool = np.concatenate([A[:, c], B[:, c]])
+    ok = np.isfinite(pool)
+    if ok.sum() < 2 or float(np.ptp(pool[ok])) <= floor:
+        A[:, c] = np.nan
+        B[:, c] = np.nan
+        return False
+    med = float(np.median(pool[ok]))
+    s = max(_robust_scale_1d(pool), floor)
+    A[:, c] = 0.5 * (1.0 + np.tanh((A[:, c] - med) / (EDGE_KAPPA * s)))
+    B[:, c] = 0.5 * (1.0 + np.tanh((B[:, c] - med) / (EDGE_KAPPA * s)))
+    return True
+
+
+def edge_descriptors(events, frame_step, method=None, log=False):
+    """
+    Entry (first EDGE_FRAC of frames) and exit (last EDGE_FRAC) of each event:
+      level = mean value; slope = least-squares slope against PHYSICAL time
+      (frame centres (i+0.5)*frame_step, clamped to the event duration), in
+      units per second. Only frames valid for that channel are used (pitch:
+      originally voiced; HNR: measurable). A level needs >=1 valid frame, a
+      slope >=2 frames at distinct times; otherwise NaN and the channel drops
+      out of that comparison.
+
+    Significance (v1.3.1):
+      - slope dead zone: if |slope| * window duration (the total change across
+        the edge window) is below the channel's resolution floor, slope = 0.
+        This removes regression residuals (~1e-13) and negligible drifts.
+      - levels and slopes are normalised SEPARATELY per channel; the slope
+        floor is the level floor divided by the median window duration.
+      - default normalisation is bounded robust tanh (see _bounded_pair).
+        The v1.3.0 empirical CDF is kept as method="cdf" for comparison: it
+        turns ANY ordering, however tiny, into a full 0..1 spread.
+    Returns dict with Lin, Lout, Sin, Sout [N, C] in [0,1] (NaN = not used).
+    """
+    method = method or EDGE_NORM
+    N, C = len(events), len(DESC_CHANNELS)
+    Lin = np.full((N, C), np.nan); Lout = np.full((N, C), np.nan)
+    Sin = np.full((N, C), np.nan); Sout = np.full((N, C), np.nan)
+    win_durs = []
+    for i, ev in enumerate(events):
+        dur = max(float(ev.get("duration_s", 0.0)), frame_step)
+        for c, (name, getv, vkey, has_slope) in enumerate(DESC_CHANNELS):
+            y = getv(ev)
+            n = y.size
+            if n == 0:
+                continue
+            valid = np.isfinite(y)
+            if vkey is not None:
+                m = np.asarray(ev.get(vkey, np.zeros(0, bool)), bool)
+                valid &= m if m.size == n else np.zeros(n, bool)
+            t = np.minimum((np.arange(n) + 0.5) * frame_step, dur)
+            w = min(n, max(2, int(round(EDGE_FRAC * n))))
+            for sl, L, S in ((slice(0, w), Lin, Sin), (slice(n - w, n), Lout, Sout)):
+                ys, ts = y[sl][valid[sl]], t[sl][valid[sl]]
+                if ys.size >= 1:
+                    L[i, c] = float(ys.mean())
+                if has_slope and ys.size >= 2 and float(np.ptp(ts)) > 0:
+                    span = float(np.ptp(ts))
+                    win_durs.append(span)
+                    slope = _ls_slope(ts, ys)
+                    if np.isfinite(slope) and abs(slope) * span < DESC_FLOOR[name]:
+                        slope = 0.0
+                    S[i, c] = slope
+    med_win = float(np.median(win_durs)) if win_durs else 0.1
+    kept_L, kept_S = [], []
+    for c, (name, _g, _v, _s) in enumerate(DESC_CHANNELS):
+        fl = DESC_FLOOR[name]
+        if method == "cdf":
+            _cdf_pair(Lin, Lout, c); _cdf_pair(Sin, Sout, c)
+            kept_L.append(name); kept_S.append(name)
+        else:
+            if _bounded_pair(Lin, Lout, c, fl):
+                kept_L.append(name)
+            if _bounded_pair(Sin, Sout, c, fl / max(med_win, frame_step)):
+                kept_S.append(name)
+    if log:
+        print(f"[recomposer] syntax descriptors ({method}): levels used "
+              f"[{', '.join(kept_L) or 'none'}]; slopes used "
+              f"[{', '.join(kept_S) or 'none'}] (others constant within "
+              f"resolution)", file=sys.stderr)
+    return {"Lin": Lin, "Lout": Lout, "Sin": Sin, "Sout": Sout,
+            "names": [d[0] for d in DESC_CHANNELS], "kept_levels": kept_L,
+            "kept_slopes": kept_S}
+
+
+def transition_cost_matrix(D, w_level=W_LEVEL, w_slope=W_SLOPE):
+    """
+    C[a, b] = cost of going from the EXIT of a to the ENTRY of b:
+        weighted mean, over channels used on both sides, of
+        w_level*|Lout_a - Lin_b| + w_slope*|Sout_a - Sin_b|
+    Every term is in [0,1], so C is in [0,1] (fixed scale across corpora and
+    Continuity settings). Not symmetric. Diagonal = NaN. If no channel varies
+    (all constant within resolution) every cost is 0: no evidence of change.
+    """
+    dL = np.abs(D["Lout"][:, None, :] - D["Lin"][None, :, :])
+    dS = np.abs(D["Sout"][:, None, :] - D["Sin"][None, :, :])
+    num = w_level * np.nansum(dL, axis=2) + w_slope * np.nansum(dS, axis=2)
+    den = w_level * np.isfinite(dL).sum(axis=2) + w_slope * np.isfinite(dS).sum(axis=2)
+    Cm = np.where(den > 0, num / np.maximum(den, 1e-12), 0.0)
+    np.fill_diagonal(Cm, np.nan)
+    return Cm
+
+
+def asymmetry_index(Cm):
+    """||C - C^T|| / ||C|| over off-diagonal entries (0 = symmetric)."""
+    M = np.nan_to_num(Cm)
+    den = np.linalg.norm(M)
+    return float(np.linalg.norm(M - M.T) / den) if den > 0 else 0.0
+
+
+def syntax_order(Cm, events, continuity):
+    """
+    Deterministic directional traversal.
+    Start: the chronologically first event (lowest event_id).
+    Each step: among the events still available, the target is the
+    q-quantile of the costs from the current event to them,
+    q = 1 - continuity/100 (100 -> lowest cost, 0 -> highest). The event whose
+    cost is closest to that target is chosen; ties -> lowest event_id.
+    The achieved behaviour is reported, not adjusted.
+    """
+    N = len(events)
+    q = min(1.0, max(0.0, 1.0 - float(continuity) / 100.0))
+    ids = [events[i]["event_id"] for i in range(N)]
+    cur = int(np.argmin(ids))
+    order, remaining, steps = [cur], set(range(N)) - {cur}, []
+    while remaining:
+        cand = sorted(remaining, key=lambda j: ids[j])
+        c = np.array([Cm[cur, j] for j in cand], dtype=np.float64)
+        c = np.where(np.isfinite(c), c, np.nanmax(c) if np.isfinite(c).any() else 0.0)
+        target = float(np.quantile(c, q))
+        k = int(np.argmin(np.abs(c - target)))
+        rank = float((c < c[k]).sum()) / max(len(c) - 1, 1)
+        steps.append({"cost": float(c[k]), "target": target, "rank": rank,
+                      "n_avail": len(c)})
+        cur = cand[k]
+        order.append(cur)
+        remaining.remove(cur)
+    return order, steps
+
+
+def costs_along(order, Cm):
+    """Transition cost into each position (NaN for the first)."""
+    out = [np.nan]
+    for a, b in zip(order[:-1], order[1:]):
+        out.append(float(Cm[a, b]))
+    return out
+
+
 def _make_row(new_index, i, events, labels, morphology_scores, cluster_dist):
     ev = events[i]
     cid = int(labels[i])
@@ -757,6 +1267,8 @@ def _make_row(new_index, i, events, labels, morphology_scores, cluster_dist):
         "cluster_id":               cid,
         "cluster_morphology_score": float(morphology_scores[cid]),
         "cluster_distance":         float(cluster_dist[i]),
+        "transition_cost":          np.nan,
+        "transition_target":        np.nan,
     }
 
 
@@ -807,19 +1319,24 @@ def _center_out_order(N):
 
 
 def build_plan(events, labels, morphology_scores, embeddings, form="sorted",
-               event_morphology=None):
+               event_morphology=None, Cm=None, continuity=75.0):
     """
-    Build four genuinely different compositional traversals.
+    Build one of five compositional traversals.
 
-    The v1.2 cluster-only design collapsed all forms to chronological order when
-    K-means returned k=1.  v1.2.2 uses continuous per-event morphology for the
-    form layer, while preserving clusters as descriptive annotations.
+    Forms 1-3 use the continuous per-event morphology score (which includes the
+    engine's activation-entropy proxy); walk uses the engine's embeddings;
+    syntax uses only the descriptor transition matrix Cm. Clusters are
+    descriptive annotations in every form.
 
     sorted — continuous morphology low -> high.
     braid  — braid low/high morphology extremes.
     phase  — stable half first in time, richer half second in reverse time.
     walk   — nearest-neighbour walk on unit embeddings; if embedding geometry is
              degenerate, an explicit center-out temporal fallback is used.
+             (v1.2.4: walk is no longer replaced when it equals sorted.)
+    syntax — directional exit->entry descriptor cost; at each step the target
+             is the (1 - continuity/100) quantile of the costs to the events
+             still available; starts from the chronologically first event.
     """
     N = len(events)
     k = len(morphology_scores)
@@ -888,29 +1405,54 @@ def build_plan(events, labels, morphology_scores, embeddings, form="sorted",
             print("  [form] WARNING: embedding geometry is degenerate; "
                   "walk uses center-out temporal fallback.", file=sys.stderr)
 
-    # If the learned NN happens to be identical to the neutral sorted traversal,
-    # make the degeneracy visible and use a deterministic spread traversal. This
-    # is a compositional tool: four menu choices must not silently emit the same
-    # montage plan.
-    if N >= 3 and walk_order == sorted_order:
-        walk_order = _center_out_order(N)
-        print("  [form] NOTE: nearest-neighbour walk matched sorted order; "
-              "using center-out fallback to preserve form distinction.", file=sys.stderr)
-
     orders = {
         "sorted": sorted_order,
         "braid": braid_order,
         "phase": phase_order,
         "walk": walk_order,
     }
+    steps = None
+    if Cm is not None:
+        orders["syntax"], steps = syntax_order(Cm, events, continuity)
     if form not in orders:
-        raise ValueError(f"Unknown form: {form!r}. Choose: sorted braid phase walk")
+        raise ValueError(f"Unknown form: {form!r}. Choose: sorted braid phase walk syntax")
     order = orders[form]
+
+    # v1.2.4: if two forms yield the same montage, that is a legitimate result of
+    # the analysis. Report it; do not substitute a different traversal.
+    names = list(orders)
+    same = [f"{a}={b}" for ia, a in enumerate(names) for b in names[ia + 1:]
+            if orders[a] == orders[b]]
+    if same:
+        print(f"  [form] NOTE: identical montage orders for {', '.join(same)} "
+              f"(reported, not altered)", file=sys.stderr)
 
     rows = []
     for i in order:
         rows.append(_make_row(len(rows), i, events, labels,
                               morphology_scores, cluster_dist))
+    if Cm is not None:
+        tc = costs_along(order, Cm)
+        for r, c in zip(rows, tc):
+            r["transition_cost"] = c
+            r["transition_target"] = np.nan
+        if form == "syntax" and steps:
+            for r, st in zip(rows[1:], steps):
+                r["transition_target"] = st["target"]
+            dev = np.array([abs(st["cost"] - st["target"]) for st in steps])
+            rk = np.array([st["rank"] for st in steps])
+            forced = sum(1 for st in steps if st["n_avail"] == 1)
+            print(f"  [syntax] continuity={continuity:g}  target quantile per step="
+                  f"{1 - continuity / 100.0:.2f}  mean|cost-target|={dev.mean():.4f}  "
+                  f"mean achieved rank={rk.mean():.2f}  forced last steps={forced}",
+                  file=sys.stderr)
+            print("  [syntax] step costs:   " + " ".join(f"{st['cost']:.2f}" for st in steps),
+                  file=sys.stderr)
+            print("  [syntax] step targets: " + " ".join(f"{st['target']:.2f}" for st in steps),
+                  file=sys.stderr)
+        fin = [c for c in tc if np.isfinite(c)]
+        if fin:
+            print(f"  [{form}] mean transition cost={np.mean(fin):.4f}", file=sys.stderr)
 
     id_seq = [str(r["orig_event_id"]) for r in rows]
     cid_seq = [f"C{r['cluster_id']}" for r in rows]
@@ -924,81 +1466,44 @@ def build_plan(events, labels, morphology_scores, embeddings, form="sorted",
 
 def write_plan(rows, path):
     fields = ["new_index", "orig_event_id", "orig_start_time_s", "orig_end_time_s",
-              "cluster_id", "cluster_morphology_score", "cluster_distance"]
+              "cluster_id", "cluster_morphology_score", "cluster_distance",
+              "transition_cost", "transition_target"]
+
+    def fmt(v):
+        if isinstance(v, float):
+            return f"{v:.6f}" if math.isfinite(v) else "NA"
+        return v
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         for r in rows:
-            w.writerow({k: f"{v:.6f}" if isinstance(v, float) else v
-                        for k, v in r.items()})
+            w.writerow({k: fmt(r[k]) for k in fields})
 
-
-
-def choose_kmeans(E_unit, max_k=N_CLUSTERS):
-    """
-    Select k from 2..max_k by silhouette score when the corpus supports it.
-    Returns contiguous labels and actual k. Degenerate corpora become k=1.
-    """
-    from sklearn.metrics import silhouette_score
-
-    E = np.asarray(E_unit, dtype=np.float64)
-    N = len(E)
-    if N < 2:
-        return np.zeros(N, dtype=int), 1
-
-    distinct = len(np.unique(np.round(E, decimals=6), axis=0))
-    if distinct < 2:
-        return np.zeros(N, dtype=int), 1
-
-    k_max = min(max_k, N - 1, distinct)
-    if k_max < 2:
-        return np.zeros(N, dtype=int), 1
-
-    best_score = -np.inf
-    best_k = None
-    best_labels = None
-    for k in range(2, k_max + 1):
-        km = KMeans(n_clusters=k, random_state=SEED, n_init=10)
-        labels = km.fit_predict(E)
-        if len(np.unique(labels)) < 2:
-            continue
-        try:
-            sil = float(silhouette_score(E, labels, metric="euclidean"))
-        except Exception:
-            sil = -1.0
-        if sil > best_score + 1e-12 or (abs(sil - best_score) <= 1e-12 and (best_k is None or k < best_k)):
-            best_score = sil
-            best_k = k
-            best_labels = labels.copy()
-
-    if best_labels is None:
-        return np.zeros(N, dtype=int), 1
-
-    lut = {}
-    compact = np.zeros_like(best_labels, dtype=int)
-    next_id = 0
-    for i, lab in enumerate(best_labels):
-        lab = int(lab)
-        if lab not in lut:
-            lut[lab] = next_id
-            next_id += 1
-        compact[i] = lut[lab]
-    return compact, next_id
 
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="CNN event recomposition engine v1.2.2")
+    ap = argparse.ArgumentParser(description="CNN event recomposition engine v1.3.1")
     ap.add_argument("input_csv",  help="input_events.csv from Praat")
     ap.add_argument("output_csv", help="output_plan.csv to write")
     ap.add_argument("--form", default="sorted",
-                    choices=["sorted", "braid", "phase", "walk"],
-                    help=("Compositional form: sorted=cluster blocks by morphology "
-                          "score, braid=interleaved, phase=stable->rich, "
-                          "walk=nearest-neighbour unit-embedding traversal"))
+                    choices=["sorted", "braid", "phase", "walk", "syntax"],
+                    help=("Compositional form: sorted=event morphology low->high, "
+                          "braid=low/high extremes interleaved, phase=stable half "
+                          "forward then rich half backward, "
+                          "walk=nearest-neighbour unit-embedding traversal, "
+                          "syntax=directional exit->entry descriptor cost"))
+    ap.add_argument("--engine", default="trained",
+                    choices=["acoustic", "untrained", "trained"],
+                    help="representation for clustering/walk (syntax does not use it)")
+    ap.add_argument("--continuity", type=float, default=75.0,
+                    help="syntax: 100 = lowest transition cost, 0 = highest")
+    ap.add_argument("--frame-step", type=float, default=0.01,
+                    help="analysis frame step in seconds (from Praat)")
     args = ap.parse_args()
 
-    print(f"[recomposer] v1.2.2 | Form: {args.form}", file=sys.stderr)
+    print(f"[recomposer] v1.3.1 | Form: {args.form} | Engine: {args.engine}"
+          f" | Continuity: {args.continuity:g}", file=sys.stderr)
     print(f"[recomposer] Loading events from: {args.input_csv}", file=sys.stderr)
     try:
         events = load_events(args.input_csv)
@@ -1012,33 +1517,43 @@ def main():
         print("[recomposer] ERROR: no events in input CSV", file=sys.stderr)
         sys.exit(1)
 
+    fill_missing(events)
     X_raw = build_feature_tensor(events)
     X_norm, _med, _sc = robust_normalize(X_raw)
 
+    # ── representation engine ────────────────────────────────────────────
     cnn = NumpyCNN()
-    use_cnn = False
-    if N >= 4:
-        print("[recomposer] Training CNN (symmetric contrastive, NumPy)...",
-              file=sys.stderr)
-        train_contrastive(cnn, X_norm, epochs=EPOCHS, lr=LR, verbose=True)
-        use_cnn = bool(getattr(cnn, "training_valid", True))
-
-    if use_cnn:
-        embeddings = cnn.embed_all(X_norm)
-        print("[recomposer] Using trained CNN embeddings.", file=sys.stderr)
+    if args.engine == "trained":
+        engine_used = "acoustic"
+        if N >= 4:
+            print("[recomposer] Training CNN (symmetric contrastive, NumPy)...",
+                  file=sys.stderr)
+            train_contrastive(cnn, X_norm, epochs=EPOCHS, lr=LR, verbose=True)
+            if getattr(cnn, "training_valid", True):
+                engine_used = "cnn"
+        if engine_used != "cnn":
+            print("[recomposer] trained CNN unavailable (fewer than 4 events or "
+                  "diverged) -> acoustic engine", file=sys.stderr)
+    elif args.engine == "untrained":
+        engine_used = "untrained"
     else:
-        print("[recomposer] Using deterministic acoustic-summary embeddings "
-              "(small corpus or invalid training).", file=sys.stderr)
-        embeddings = acoustic_summary_embeddings(X_norm)
+        engine_used = "acoustic"
+    print(f"[recomposer] ENGINE={engine_used}", file=sys.stderr)
 
+    embed = make_embedder(engine_used, cnn)
+    embeddings = embed(X_norm)
     E_unit = l2_normalize(embeddings)
-    labels, k = choose_kmeans(E_unit)
-    print(f"[recomposer] Data-driven K-means k={k}", file=sys.stderr)
+    floor, med_d, _ = augmentation_noise_floor(embed, X_norm)
+    print(f"[recomposer] augmentation floor ({engine_used}, held-out seed): "
+          f"p{SEP_PERCENTILE:g}={floor:.4f} median={med_d:.4f}", file=sys.stderr)
+    labels, k, _rep = choose_clusters(E_unit, floor)
+    print(f"[recomposer] Clusters k={k}", file=sys.stderr)
 
+    use_acts = engine_used in ("cnn", "untrained")
     event_morph_scores, _event_morph_proxies = compute_event_morphology_scores(
-        cnn, X_norm, X_raw, events, use_cnn=use_cnn)
+        cnn, X_norm, X_raw, events, use_cnn=use_acts)
     morph_scores, morph_proxies = compute_morphology_scores(
-        cnn, X_norm, labels, k, X_raw, events, use_cnn=use_cnn)
+        cnn, X_norm, labels, k, X_raw, events, use_cnn=use_acts)
     print(f"[recomposer] Event morphology span: "
           f"{float(np.ptp(event_morph_scores)):.6g}", file=sys.stderr)
     for cid in range(k):
@@ -1046,9 +1561,22 @@ def main():
         print(f"  cluster {cid}: {n_ev} events  score={morph_scores[cid]:.4f}",
               file=sys.stderr)
 
+    # ── syntax layer: descriptors only, independent of the engine ─────────
+    D = edge_descriptors(events, args.frame_step, log=True)
+    Cm = transition_cost_matrix(D)
+    asym = asymmetry_index(Cm)
+    off = Cm[np.isfinite(Cm)]
+    print(f"[recomposer] transition cost (descriptor exit->entry, engine-independent): "
+          f"range {off.min():.3f}..{off.max():.3f}  asymmetry={asym:.3f}"
+          if off.size else "[recomposer] transition cost: undefined", file=sys.stderr)
+
     rows = build_plan(events, labels, morph_scores, embeddings, form=args.form,
-                      event_morphology=event_morph_scores)
+                      event_morphology=event_morph_scores, Cm=Cm,
+                      continuity=args.continuity)
     write_plan(rows, args.output_csv)
+    print(f"[recomposer] SUMMARY engine={engine_used} requested={args.engine} "
+          f"k={k} floor={floor:.4f} asym={asym:.3f} continuity={args.continuity:g}",
+          file=sys.stderr)
     print(f"[recomposer] Written {len(rows)} rows -> {args.output_csv}",
           file=sys.stderr)
     print("[recomposer] Done.", file=sys.stderr)

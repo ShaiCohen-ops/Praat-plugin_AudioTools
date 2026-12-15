@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.2.2 (2026) - adaptive segmentation + duration-corrected morphology
+# Version: 1.3.1 (2026) - Morphological Syntax form + representation engines
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -13,12 +13,15 @@
 #   An event-based acoustic recomposition system for Praat.
 #   The script adaptively segments a selected Sound into
 #   events using a short-window Intensity threshold ladder, extracts
-#   feature trajectories, and sends them to
-#   a self-supervised CNN engine in Python.
+#   feature trajectories, and sends them to a Python engine.
 #
-#   The CNN learns a latent morphology space of events,
-#   clusters them, computes dramaturgical scores, and returns
-#   a montage plan.
+#   Two analysis layers, kept separate:
+#   - Representation (Engine: acoustic / untrained CNN / trained CNN):
+#     clusters, the walk form, and the activation-entropy term of the
+#     morphology score that orders sorted, braid and phase.
+#   - Syntax (descriptors only, no CNN): a directional transition cost from
+#     the exit of one event to the entry of the next, used by the syntax
+#     form and reported at every junction for all five forms.
 #
 #   Praat then reassembles the original audio by cutting and
 #   concatenating events in the new order (no pitch
@@ -33,14 +36,70 @@
 #   Praat AudioTools Plugin.
 #   https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
+# CHANGELOG v1.3.1
+#   - Syntax costs are significance-aware: constant channels are excluded,
+#     slopes below each channel's resolution floor count as 0, and levels /
+#     slopes use bounded robust scaling instead of an empirical CDF. Nine
+#     constant events of different durations now give cost 0 everywhere
+#     (v1.3.0: up to 0.34, asymmetry 0.45). Costs lie in 0..1.
+#   - Transition-cost panel uses a fixed 0..1 axis.
+#   - Output Sound name carries the form (and continuity for syntax).
+#   - Summary panel separates the Engine layer from the descriptor Syntax
+#     layer, and states that Engine also affects sorted / braid / phase.
+#   - Python: empty HNR series parked correctly; obsolete code removed.
+#
+# CHANGELOG v1.3.0
+#   - New form "syntax": events are chained by a DIRECTIONAL transition cost,
+#     exit of one event -> entry of the next (level + slope of pitch,
+#     intensity, HNR, centroid, spread, ZCR, voicing; slopes over physical
+#     time; pitch/HNR only where measurable; v1.3.0 normalised levels and
+#     slopes with an empirical CDF, replaced in v1.3.1).
+#     C(A,B) <> C(B,A).
+#     The syntax layer uses descriptors only: it does NOT depend on Engine.
+#   - Morphological_continuity (0-100): at each step the target is a quantile
+#     of the costs to the events still available (100 = smoothest, 0 = most
+#     rupturing). The first event is the chronologically first one.
+#   - Engine: acoustic / untrained CNN / trained CNN for clusters, walk and
+#     the activation-entropy term of the morphology score.
+#   - Cluster families must be farther apart than the engine's own noise floor
+#     (held-out augmentations of the same event); smaller k are tried before
+#     k=1. Near-identical material is no longer split into families.
+#   - Bottom panel now shows the transition cost at every junction of the
+#     recomposed sound, for every form; syntax adds its per-step targets.
+#   - Python: an empty measurement series gets the corpus value, not zeros.
+#
+# CHANGELOG v1.2.4
+#   - Sounds whose time domain does not start at 0 (e.g. Extract part with
+#     preserved times) were recomposed from whole-file chunks (9 events ->
+#     9 x full length). All work now happens on a zero-based copy.
+#   - Praat 7.0 full-trust: the script asks for trust before writing temp
+#     files or launching Python, instead of aborting in Stage 0.
+#   - Missing measurements are written as NA, not 0: unvoiced pitch, and
+#     Harmonicity's -200 dB for unvoiced frames, no longer read as huge jumps.
+#     Pitch is now semitones in Python; a degenerate IQR falls back to the
+#     std-equivalent instead of 1 (no more z = 500), with no hard clip.
+#   - walk is no longer swapped for another traversal when it equals sorted;
+#     identical forms are reported in the Info window.
+#   - Keep_analysis_objects: keeps events TextGrid (original time base),
+#     cluster TextGrid (recomposed) and the summary Table.
+#   - Summary panel names the embedding actually used (CNN or acoustic).
+#   - Picture: object names with "_" no longer turn into subscripts; axis
+#     labels no longer collide with the next panel's caption.
+#   - Temp files carry a per-run tag; one version number everywhere.
 # ============================================================
 
-form Recomposer — CNN Event Recomposition v1.2.3
+form Recomposer — CNN Event Recomposition v1.3.1
     optionmenu Compositional_form: 1
         option sorted
         option braid
         option phase
         option walk
+        option syntax
+    optionmenu Engine: 3
+        option acoustic
+        option untrained CNN
+        option trained CNN
+    real Morphological_continuity 75
     real Silence_threshold_db -25
     real Min_event_dur_s 0.03
     real Min_silence_dur_s 0.03
@@ -48,8 +107,19 @@ form Recomposer — CNN Event Recomposition v1.2.3
     real Pitch_floor_hz 60
     real Pitch_ceiling_hz 600
     real Fade_ms 5
+    boolean Keep_analysis_objects 0
     boolean Play_result 1
 endform
+
+# Praat 7.0+: writing temp files, deleting them and running Python all need
+# full trust. Ask once, up front; 6.x never evaluates askForTrust().
+if praatVersion >= 7000
+    trustGranted = askForTrust ()
+    if not trustGranted
+        exitScript: "Recomposer needs full trust in Praat 7 (it writes temporary CSV files and runs Python)." + newline$
+        ... + "Run it again and allow, or use Run > Run with FULL TRUST."
+    endif
+endif
 
 # ============================================================
 # CONFIGURATION — fixed defaults
@@ -87,14 +157,33 @@ if fade_ms < 0
     exitScript: "Fade_ms must be >= 0."
 endif
 
+if morphological_continuity < 0 or morphological_continuity > 100
+    exitScript: "Morphological_continuity must be between 0 (rupture) and 100 (continuation)."
+endif
+if engine = 1
+    engineArg$ = "acoustic"
+elsif engine = 2
+    engineArg$ = "untrained"
+else
+    engineArg$ = "trained"
+endif
+
 if compositional_form = 1
     compositional_form$ = "sorted"
 elsif compositional_form = 2
     compositional_form$ = "braid"
 elsif compositional_form = 3
     compositional_form$ = "phase"
-else
+elsif compositional_form = 4
     compositional_form$ = "walk"
+else
+    compositional_form$ = "syntax"
+endif
+# Output name carries the form (and continuity for syntax), so results of
+# different settings can sit side by side in the object list.
+formTag$ = compositional_form$
+if compositional_form$ = "syntax"
+    formTag$ = formTag$ + "_c" + fixed$(morphological_continuity, 0)
 endif
 
 # ============================================================
@@ -113,14 +202,25 @@ if not fileReadable(pythonScript$)
     exitScript: "Cannot find Python script: recomposer.py" + newline$ + "Expected at: " + pluginDir$ + "py/ or next to this script."
 endif
 
+# The .praat and .py files must be the same release: an older recomposer.py
+# in plugin_AudioTools/py/ takes precedence over the copy next to this script
+# and rejects the v1.3 arguments (--engine, --continuity, --frame-step).
+pyHead$ = readFile$ (pythonScript$)
+if index (pyHead$, "Version: 1.3.1") = 0
+    exitScript: "recomposer.py is not version 1.3.1:" + newline$ + pythonScript$ + newline$
+    ... + "Replace that file with the recomposer.py shipped with this script (v1.3.1)."
+endif
+
 tempDirRaw$ = temporaryDirectory$ + "/"
 tempDir$ = replace_regex$(tempDirRaw$, "\\", "/", 0)
 
-inputEventsCsv$ = tempDir$ + "temp_recomposer_input_events.csv"
-outputPlanCsv$  = tempDir$ + "temp_recomposer_output_plan.csv"
-pythonLogFile$  = tempDir$ + "temp_recomposer_python.log"
-probePy$        = tempDir$ + "temp_recomposer_probe.py"
-probeMarker$    = tempDir$ + "temp_recomposer_probe.ok"
+# Per-run tag so two Praat instances cannot overwrite each other's files.
+runTag$ = string$(randomInteger(100000, 999999))
+inputEventsCsv$ = tempDir$ + "temp_recomposer_" + runTag$ + "_input_events.csv"
+outputPlanCsv$  = tempDir$ + "temp_recomposer_" + runTag$ + "_output_plan.csv"
+pythonLogFile$  = tempDir$ + "temp_recomposer_" + runTag$ + "_python.log"
+probePy$        = tempDir$ + "temp_recomposer_" + runTag$ + "_probe.py"
+probeMarker$    = tempDir$ + "temp_recomposer_" + runTag$ + "_probe.ok"
 
 # Enforce forward slashes for all temporary paths passed to python
 pythonScriptJ$   = replace_regex$(pythonScript$, "\\", "/", 0)
@@ -162,13 +262,31 @@ endif
 origSound    = selected("Sound")
 origName$    = selected$("Sound")
 nChannels    = Get number of channels
+origXmin     = Get start time
 analysisSoundOwned = 0
 analysisChannel = 1
 
+# Work on a zero-based copy: every time value below (segmentation, Python
+# plan, chunk extraction, drawing) lives on 0..dur. The original is untouched.
+# Rebuilt by sample index rather than "Shift times to", which leaves x1 off by
+# ~1e-16 s: enough to flip zero-crossing counts and change the CNN result.
+# This copy is sample- and grid-identical to the same audio read from disk.
+origSr       = Get sampling frequency
+origNSamples = Get number of samples
+workSound = Create Sound from formula: origName$ + "_work", nChannels, 0,
+    ... origNSamples / origSr, origSr, "object[origSound, row, col]"
+
+# Picture-safe version of the name: "_" is subscript markup in Praat text.
+origNameDraw$ = replace$(origName$, "_", "\_ ", 0)
+outName$ = origName$ + "_recomposed_" + formTag$
+
 clearinfo
-writeInfoLine:  "=== Recomposer — CNN Event Recomposition v1.2 ==="
+writeInfoLine:  "=== Recomposer — CNN Event Recomposition v1.3.1 ==="
 appendInfoLine: "Sound:    ", origName$
 appendInfoLine: "Channels: ", nChannels
+if origXmin <> 0
+    appendInfoLine: "Time domain starts at ", fixed$(origXmin, 4), " s; analysed on a zero-based copy."
+endif
 appendInfoLine: ""
 
 # ============================================================
@@ -227,6 +345,7 @@ endfor
 deleteFile: probePy$
 
 if detectedCmd$ = ""
+    removeObject: workSound
     @cleanUpTempFiles
     exitScript: "Cannot find Python 3 with required packages." + newline$ + "Tried: python3, python, py" + newline$ + "Install dependencies: pip install numpy scikit-learn"
 endif
@@ -237,12 +356,12 @@ endif
 # Do not average channels: anti-phase multichannel material can cancel.
 # Analyse the channel with the highest RMS and preserve all original channels
 # for the final montage.
-selectObject: origSound
+selectObject: workSound
 if nChannels > 1
     bestRms = -1
     bestChannel = 1
     for iCh from 1 to nChannels
-        selectObject: origSound
+        selectObject: workSound
         chSound = Extract one channel: iCh
         chRms = Get root-mean-square: 0, 0
         if chRms > bestRms
@@ -251,13 +370,13 @@ if nChannels > 1
         endif
         removeObject: chSound
     endfor
-    selectObject: origSound
+    selectObject: workSound
     monoSound = Extract one channel: bestChannel
     analysisSoundOwned = 1
     analysisChannel = bestChannel
     appendInfoLine: "Analysis channel: ", bestChannel, " (highest RMS)"
 else
-    monoSound = origSound
+    monoSound = workSound
     appendInfoLine: "Analysis channel: 1 (mono)"
 endif
 
@@ -367,6 +486,7 @@ if nEvents < 2
     if analysisSoundOwned
         removeObject: monoSound
     endif
+    removeObject: workSound
     @cleanUpTempFiles
     exitScript: "Only " + string$(nEvents) + " event detected — nothing to recompose." + newline$
         ... + "Raise Silence_threshold_db toward -6/-3, lower Min_silence_dur_s, or use material with clearer event boundaries."
@@ -432,28 +552,34 @@ for iEv from 1 to nEvents
         # Pitch
         selectObject: pitchObj
         p = Get value at time: t, "Hertz", "Linear"
-        if p = undefined
-            p = 0
-        endif
-
-        # Voiced flag
+        # Voiced flag; unvoiced pitch is written as NA, never as 0 Hz
         v = 0
-        if p > 0
-            v = 1
+        p$ = "NA"
+        if p <> undefined
+            if p > 0
+                v = 1
+                p$ = fixed$(p, 3)
+            endif
         endif
 
         # Intensity
         selectObject: intensityObj
         inten = Get value at time: t, "Cubic"
-        if inten = undefined
-            inten = 0
+        inten$ = "NA"
+        if inten <> undefined
+            inten$ = fixed$(inten, 3)
         endif
 
         # HNR
         selectObject: hnrObj
         h = Get value at time: t, "Linear"
-        if h = undefined
-            h = 0
+        # Harmonicity returns -200 dB (a DEFINED value) for unvoiced/silent
+        # frames, so an undefined-check alone never fires. Below -60 dB = NA.
+        h$ = "NA"
+        if h <> undefined
+            if h >= -60
+                h$ = fixed$(h, 3)
+            endif
         endif
 
         # Spectral centroid (centre of gravity)
@@ -465,19 +591,19 @@ for iEv from 1 to nEvents
         if tWin2 > evEnd
             tWin2 = evEnd
         endif
-        centroid = 0
-        sp_spread = 0
+        centroid$ = "NA"
+        spread$ = "NA"
         if tWin2 > tWin1 + 0.001
             selectObject: monoSound
             snippetSound = Extract part: tWin1, tWin2, "Hanning", 1, "no"
             snippetSpec  = To Spectrum: "yes"
             centroid     = Get centre of gravity: 2
             sp_spread    = Get standard deviation: 2
-            if centroid = undefined
-                centroid = 0
+            if centroid <> undefined
+                centroid$ = fixed$(centroid, 2)
             endif
-            if sp_spread = undefined
-                sp_spread = 0
+            if sp_spread <> undefined
+                spread$ = fixed$(sp_spread, 2)
             endif
         endif
 
@@ -497,20 +623,20 @@ for iEv from 1 to nEvents
 
         # Append to sequences (semicolon-separated)
         if iFrame = 1
-            pitch_seq$       = fixed$(p,         3)
-            intensity_seq$   = fixed$(inten,     3)
-            hnr_seq$         = fixed$(h,         3)
+            pitch_seq$       = p$
+            intensity_seq$   = inten$
+            hnr_seq$         = h$
             voiced_seq$      = string$(v)
-            centroid_seq$    = fixed$(centroid,  2)
-            spread_seq$      = fixed$(sp_spread, 2)
+            centroid_seq$    = centroid$
+            spread_seq$      = spread$
             zcr_seq$         = fixed$(zcr_val,   4)
         else
-            pitch_seq$       = pitch_seq$       + ";" + fixed$(p,         3)
-            intensity_seq$   = intensity_seq$   + ";" + fixed$(inten,     3)
-            hnr_seq$         = hnr_seq$         + ";" + fixed$(h,         3)
+            pitch_seq$       = pitch_seq$       + ";" + p$
+            intensity_seq$   = intensity_seq$   + ";" + inten$
+            hnr_seq$         = hnr_seq$         + ";" + h$
             voiced_seq$      = voiced_seq$      + ";" + string$(v)
-            centroid_seq$    = centroid_seq$    + ";" + fixed$(centroid,  2)
-            spread_seq$      = spread_seq$      + ";" + fixed$(sp_spread, 2)
+            centroid_seq$    = centroid_seq$    + ";" + centroid$
+            spread_seq$      = spread_seq$      + ";" + spread$
             zcr_seq$         = zcr_seq$         + ";" + fixed$(zcr_val,   4)
         endif
     endfor
@@ -542,12 +668,18 @@ appendInfoLine: "  Wrote intermediate events file."
 
 appendInfoLine: ""
 appendInfoLine: "--- Stage 3: Running Python CNN engine ---"
-appendInfoLine: "  Form: ", compositional_form$
+appendInfoLine: "  Form: ", compositional_form$, "  |  Engine: ", engineArg$
+if compositional_form$ = "syntax"
+    appendInfoLine: "  Continuity: ", morphological_continuity, " (syntax uses descriptors; Engine affects clusters only)"
+endif
 
 pythonCall$ = detectedCmd$ + " """ + pythonScriptJ$ + """"
     ... + " """ + inputEventsCsvJ$ + """"
     ... + " """ + outputPlanCsvJ$ + """"
     ... + " --form " + compositional_form$
+    ... + " --engine " + engineArg$
+    ... + " --continuity " + fixed$(morphological_continuity, 3)
+    ... + " --frame-step " + fixed$(frame_step_s, 6)
     ... + " 2> """ + pythonLogFileJ$ + """"
 
 runSystem_nocheck: pythonCall$
@@ -568,13 +700,22 @@ if not fileReadable(outputPlanCsv$)
     else
         appendInfoLine: "(no Python log was written)"
     endif
+    removeObject: intensityObj, pitchObj, hnrObj, tgSilences
+    if analysisSoundOwned
+        removeObject: monoSound
+    endif
+    removeObject: workSound
     @cleanUpTempFiles
     exitScript: "Python engine failed. See the Info window for details."
 endif
 
 appendInfoLine: "  Python engine completed."
 
-# Print Python log (contains walk traversal + CNN progress) to Info
+# Print Python log (contains walk traversal + CNN progress) to Info, and
+# read which embedding engine was actually used.
+engineUsed$ = "unknown"
+sepFloor = undefined
+costAsym = undefined
 if fileReadable(pythonLogFile$)
     Read Strings from raw text file: pythonLogFile$
     pyLogStrings = selected("Strings")
@@ -582,6 +723,17 @@ if fileReadable(pythonLogFile$)
     for iLog from 1 to nLogLines
         selectObject: pyLogStrings
         logLine$ = Get string: iLog
+        if index(logLine$, "ENGINE=cnn")
+            engineUsed$ = "cnn"
+        elsif index(logLine$, "ENGINE=untrained")
+            engineUsed$ = "untrained"
+        elsif index(logLine$, "ENGINE=acoustic")
+            engineUsed$ = "acoustic"
+        endif
+        if index(logLine$, "SUMMARY ")
+            sepFloor = extractNumber(logLine$, "floor=")
+            costAsym = extractNumber(logLine$, "asym=")
+        endif
         appendInfoLine: "  ", logLine$
     endfor
     removeObject: pyLogStrings
@@ -611,61 +763,45 @@ plan_end#       = zero# (planCapacity)
 plan_cluster#   = zero# (planCapacity)
 plan_morph#     = zero# (planCapacity)
 plan_clustDist# = zero# (planCapacity)
+plan_cost#      = zero# (planCapacity)
+plan_target#    = zero# (planCapacity)
 
 for iLine from 2 to nPlanLines
     selectObject: planStrings
     rowStr$ = Get string: iLine
     rowStr$ = replace$(rowStr$, " ", "", 0)
     if rowStr$ <> ""
-        # Parse CSV: new_index,orig_event_id,orig_start,orig_end,
-        #            cluster_id,morph_score,cluster_distance
-        # Extract fields by successive comma finds
+        # Parse CSV: new_index, orig_event_id, orig_start, orig_end,
+        #   cluster_id, morph_score, cluster_distance, transition_cost,
+        #   transition_target   ("NA" -> undefined)
         remain$ = rowStr$
-
-        # field 1: new_index
-        cp = index(remain$, ",")
-        f1$ = left$(remain$, cp - 1)
-        remain$ = mid$(remain$, cp + 1, length(remain$))
-
-        # field 2: orig_event_id
-        cp = index(remain$, ",")
-        f2$ = left$(remain$, cp - 1)
-        remain$ = mid$(remain$, cp + 1, length(remain$))
-
-        # field 3: orig_start_time_s
-        cp = index(remain$, ",")
-        f3$ = left$(remain$, cp - 1)
-        remain$ = mid$(remain$, cp + 1, length(remain$))
-
-        # field 4: orig_end_time_s
-        cp = index(remain$, ",")
-        f4$ = left$(remain$, cp - 1)
-        remain$ = mid$(remain$, cp + 1, length(remain$))
-
-        # field 5: cluster_id
-        cp = index(remain$, ",")
-        f5$ = left$(remain$, cp - 1)
-        remain$ = mid$(remain$, cp + 1, length(remain$))
-
-        # field 6: morph_score
-        cp = index(remain$, ",")
-        f6$ = left$(remain$, cp - 1)
-        f7$ = mid$(remain$, cp + 1, length(remain$))
+        for iFld from 1 to 8
+            cp = index(remain$, ",")
+            fld$ [iFld] = left$(remain$, cp - 1)
+            remain$ = mid$(remain$, cp + 1, length(remain$) - cp)
+        endfor
+        fld$ [9] = remain$
 
         nPlan = nPlan + 1
-        plan_newIdx#  [nPlan] = number(f1$)
-        plan_evId#    [nPlan] = number(f2$)
-        plan_start#   [nPlan] = number(f3$)
-        plan_end#     [nPlan] = number(f4$)
-        plan_cluster# [nPlan] = number(f5$)
-        plan_morph#   [nPlan] = number(f6$)
-        plan_clustDist# [nPlan] = number(f7$)
+        plan_newIdx#    [nPlan] = number(fld$ [1])
+        plan_evId#      [nPlan] = number(fld$ [2])
+        plan_start#     [nPlan] = number(fld$ [3])
+        plan_end#       [nPlan] = number(fld$ [4])
+        plan_cluster#   [nPlan] = number(fld$ [5])
+        plan_morph#     [nPlan] = number(fld$ [6])
+        plan_clustDist# [nPlan] = number(fld$ [7])
+        plan_cost#      [nPlan] = number(fld$ [8])
+        plan_target#    [nPlan] = number(fld$ [9])
     endif
 endfor
 removeObject: planStrings
 
 appendInfoLine: "  Montage plan: ", nPlan, " events"
 if nPlan < 2
+    removeObject: intensityObj, pitchObj, hnrObj, tgSilences, workSound
+    if analysisSoundOwned
+        removeObject: monoSound
+    endif
     @cleanUpTempFiles
     exitScript: "Montage plan contains fewer than 2 events — refusing passthrough masquerading as recomposition."
 endif
@@ -701,7 +837,7 @@ for iRow from 1 to nPlan
     if chunkEnd <= chunkStart
         chunkEnd = min(dur, chunkStart + 0.001)
     endif
-    selectObject: origSound
+    selectObject: workSound
     chunk = Extract part: chunkStart, chunkEnd, "rectangular", 1, "no"
     chunkIds# [iRow] = chunk
 endfor
@@ -717,14 +853,14 @@ else
 endif
 
 recomposedSound = selected("Sound")
-Rename: origName$ + "_recomposed_CNN"
+Rename: outName$
 
 # Remove chunk objects
 for iRow from 1 to nPlan
     removeObject: chunkIds# [iRow]
 endfor
 
-appendInfoLine: "  Recomposed sound: ", origName$, "_recomposed_CNN"
+appendInfoLine: "  Recomposed sound: ", outName$
 
 # ============================================================
 # STAGE 6: Visualization
@@ -744,6 +880,8 @@ recompTG = selected("TextGrid")
 # Fill cluster tier. During each crossfade the label handover occurs at
 # the midpoint of the overlap, so the TextGrid remains a valid non-overlapping tier.
 audioStart = 0
+# juncT# [i] = time (recomposed) of the junction INTO montage row i
+juncT# = zero# (nPlan)
 for iRow from 1 to nPlan
     chunkDur = plan_end# [iRow] - plan_start# [iRow]
     clustId  = round(plan_cluster# [iRow])
@@ -751,6 +889,7 @@ for iRow from 1 to nPlan
     if iRow < nPlan
         nextAudioStart = audioStart + chunkDur - overlap_s
         boundaryTime = nextAudioStart + overlap_s / 2
+        juncT# [iRow + 1] = boundaryTime
         if boundaryTime > 0 and boundaryTime < recompDur
             Insert boundary: 1, boundaryTime
         endif
@@ -767,7 +906,7 @@ appendInfoLine: "  Cluster TextGrid created."
 # ── B. Summary Table ──────────────────────────────────────────────────────────
 
 Create Table with column names: "recomposer_summary", nPlan,
-    ... "new_index orig_event_id cluster_id morphology_score cluster_distance"
+    ... "new_index orig_event_id cluster_id morphology_score cluster_distance transition_cost transition_target"
 summaryTable = selected("Table")
 
 for iRow from 1 to nPlan
@@ -776,6 +915,8 @@ for iRow from 1 to nPlan
     Set numeric value: iRow, "cluster_id",         plan_cluster# [iRow]
     Set numeric value: iRow, "morphology_score",   plan_morph#   [iRow]
     Set numeric value: iRow, "cluster_distance",  plan_clustDist# [iRow]
+    Set numeric value: iRow, "transition_cost",   plan_cost# [iRow]
+    Set numeric value: iRow, "transition_target", plan_target# [iRow]
 endfor
 
 appendInfoLine: "  Summary Table created."
@@ -793,10 +934,14 @@ Colour: "Black"
 Text: 0.5, "centre", 0.6, "half", "##Recomposer — CNN Event Recomposition##"
 Font size: 8
 Colour: "{0.35, 0.35, 0.45}"
-Text: 0.5, "centre", -1.18, "half", origName$ + "  |  form: " + compositional_form$ + "  |  events: " + string$(nEvents)
+subForm$ = compositional_form$
+if compositional_form$ = "syntax"
+    subForm$ = "syntax, continuity " + fixed$(morphological_continuity, 0) + "/100"
+endif
+Text: 0.5, "centre", -1.18, "half", origNameDraw$ + "  |  form: " + subForm$ + "  |  events: " + string$(nEvents)
 
 # Shared symmetric waveform scale for a meaningful before/after comparison
-selectObject: origSound
+selectObject: workSound
 origPeak = Get absolute extremum: 0, 0, "Sinc70"
 selectObject: recomposedSound
 recompPeak = Get absolute extremum: 0, 0, "Sinc70"
@@ -808,7 +953,7 @@ endif
 # Original waveform with event boundaries
 Select outer viewport: 0, 8, 0.55, 1.55
 Select inner viewport: 0.6, 7.7, 0.60, 1.50
-selectObject: origSound
+selectObject: workSound
 Colour: "{0.50, 0.50, 0.55}"
 Draw: 0, 0, -wavePeak, wavePeak, "no", "Curve"
 Colour: "Black"
@@ -838,7 +983,7 @@ Colour: "Black"
 Draw inner box
 Font size: 7
 Text left: "yes", "Recomp."
-Text bottom: "yes", "Time (s)"
+Text top:  "no", "Recomposed sound  (" + fixed$(recompDur, 2) + " s)"
 
 # Cluster timeline: coloured bars over recomposed duration
 Select outer viewport: 0, 8, 2.70, 3.55
@@ -914,8 +1059,7 @@ Colour: "Black"
 Draw inner box
 Font size: 7
 Text left:   "yes", "Cluster"
-Text bottom: "yes", "Recomposed time (s)"
-Text top:    "no",  "Cluster timeline — " + compositional_form$ + " form"
+Text top:    "no",  "Cluster timeline over recomposed time — " + compositional_form$ + " form"
 
 # Morphology score bar chart (one bar per cluster)
 Select outer viewport: 0, 8, 3.65, 4.90
@@ -958,54 +1102,52 @@ Draw inner box
 Font size: 7
 Text left:   "yes", "Score"
 Text top:    "no",  "Corpus cluster morphology  (form-independent)"
-Text bottom: "yes", "Cluster"
 
-# Cluster-distance scatter (event distance to its learned centroid)
+# Transition-cost panel: one stem per junction of the recomposed sound, on
+# the same time axis as the cluster timeline above. Dot = achieved cost
+# (exit of the previous event -> entry of the next, descriptors only).
+# In syntax form a red dash marks the per-step target.
+# Fixed 0..1 axis: every cost term is bounded in [0,1] by construction, so
+# figures made at different Continuity settings can be compared directly.
+costTop = 1
+costStep = 0.25
+dashHalf = recompDur * 0.008
+
+Font size: 7
 Select outer viewport: 0, 8, 5.00, 6.15
 Select inner viewport: 0.6, 7.7, 5.10, 6.05
-
-# Find norm range
-normMin = plan_clustDist# [1]
-normMax = plan_clustDist# [1]
-for iRow from 1 to nPlan
-    if plan_clustDist# [iRow] < normMin
-        normMin = plan_clustDist# [iRow]
+Axes: 0, recompDur, 0, costTop
+Paint rectangle: "{0.96, 0.96, 0.98}", 0, recompDur, 0, costTop
+for iRow from 2 to nPlan
+    if plan_cost# [iRow] <> undefined
+        tJ = juncT# [iRow]
+        Colour: "{0.20, 0.45, 0.75}"
+        Line width: 1.5
+        Draw line: tJ, 0, tJ, plan_cost# [iRow]
+        Paint circle (mm): "{0.20, 0.45, 0.75}", tJ, plan_cost# [iRow], 0.9
     endif
-    if plan_clustDist# [iRow] > normMax
-        normMax = plan_clustDist# [iRow]
+    if plan_target# [iRow] <> undefined
+        tJ = juncT# [iRow]
+        Colour: "{0.80, 0.20, 0.20}"
+        Line width: 2.5
+        Draw line: tJ - dashHalf, plan_target# [iRow], tJ + dashHalf, plan_target# [iRow]
     endif
 endfor
-normRange = normMax - normMin
-if normRange < 0.01
-    normRange = 1
-endif
-
-Axes: 0, nPlan + 1, normMin - normRange * 0.1, normMax + normRange * 0.15
-Paint rectangle: "{0.96, 0.96, 0.98}", 0, nPlan + 1, normMin - normRange * 0.1, normMax + normRange * 0.15
-
-for iRow from 1 to nPlan
-    Select inner viewport: 0.6, 7.7, 5.10, 6.05
-    Axes: 0, nPlan + 1, normMin - normRange * 0.1, normMax + normRange * 0.15
-    cid    = round(plan_cluster# [iRow]) + 1
-    if cid < 1
-        cid = 1
-    endif
-    if cid > 6
-        cid = 6
-    endif
-    normV  = plan_clustDist# [iRow]
-    colStr$ = "{" + string$(clustR# [cid]) + "," + string$(clustG# [cid]) + "," + string$(clustB# [cid]) + "}"
-    Paint circle: colStr$, iRow, normV, 0.12
-endfor
-
-Select inner viewport: 0.6, 7.7, 5.10, 6.05
-Axes: 0, nPlan + 1, normMin - normRange * 0.1, normMax + normRange * 0.15
+Line width: 1
 Colour: "Black"
+Select inner viewport: 0.6, 7.7, 5.10, 6.05
+Axes: 0, recompDur, 0, costTop
 Draw inner box
-Font size: 7
-Text left:   "yes", "d(cluster)"
-Text bottom: "yes", "Montage position"
-Text top:    "no",  "Distance to learned cluster centroid  (lower = more central)"
+Marks left every: 1, costStep, "yes", "yes", "no"
+Text left:   "yes", "Cost"
+if compositional_form$ = "syntax"
+    costCaption$ = "Descriptor transition cost, exit to entry  (dot = achieved, red dash = target;  continuity "
+    ... + fixed$(morphological_continuity, 0) + "/100;  no CNN)"
+else
+    costCaption$ = "Descriptor transition cost, exit to entry, at each junction of this "
+    ... + compositional_form$ + " montage  (no CNN; reference only)"
+endif
+Text top:    "no",  costCaption$
 
 # Summary panel
 Select outer viewport: 0, 8, 6.25, 7.0
@@ -1017,20 +1159,45 @@ Colour: "Black"
 Text: 0.02, "left", 0.88, "half", "Summary:"
 Font size: 6
 Colour: "{0.25, 0.25, 0.35}"
-Text: 0.02, "left", 0.65, "half",
-    ... "Source: " + origName$ + "  |  Duration: " + fixed$(dur, 2) + " s"
-    ... + "  |  Events: " + string$(nEvents) + "  |  Clusters: " + string$(nClusters)
-Text: 0.02, "left", 0.42, "half",
-    ... "Frame step: " + fixed$(frame_step_s * 1000, 0) + " ms"
+Text: 0.02, "left", 0.69, "half",
+    ... "Source: " + origNameDraw$ + "  |  Duration: " + fixed$(dur, 2) + " s"
+    ... + "  |  Events: " + string$(nEvents)
+    ... + "  |  Frame step: " + fixed$(frame_step_s * 1000, 0) + " ms"
     ... + "  |  Pitch: " + string$(pitch_floor_hz) + "-" + string$(pitch_ceiling_hz) + " Hz"
     ... + "  |  Crossfade: " + fixed$(overlap_s * 1000, 1) + " ms"
-Text: 0.02, "left", 0.20, "half",
-    ... "CNN: multi-scale conv (k=9,21)  T=128  F=8  D=32"
-    ... + "  |  unit embeddings  |  K-means k=" + string$(nClusters)
+if engineUsed$ = "cnn"
+    engineText$ = "trained CNN, multi-scale conv (k=9,21)  T=128  F=8  D=32"
+elsif engineUsed$ = "untrained"
+    engineText$ = "untrained CNN (control), same architecture, random weights"
+elsif engineUsed$ = "acoustic" and engineArg$ = "trained"
+    engineText$ = "acoustic descriptors (trained CNN requested, unavailable: < 4 events or diverged)"
+elsif engineUsed$ = "acoustic"
+    engineText$ = "acoustic descriptors (mean, std, motion per feature)"
+else
+    engineText$ = "not reported by Python"
+endif
+Text: 0.02, "left", 0.51, "half",
+    ... "Engine layer: " + engineText$ + "  |  K-means k=" + string$(nClusters)
+    ... + "  (separation floor " + fixed$(sepFloor, 3) + ")"
+if engineUsed$ = "acoustic"
+    engineRole$ = "Engine drives clusters and walk; no CNN, so no activation-entropy term in sorted / braid / phase"
+else
+    engineRole$ = "Engine drives clusters, walk, and the activation-entropy term (15 percent) of the morphology score in sorted / braid / phase"
+endif
+Text: 0.02, "left", 0.33, "half", engineRole$
+syntaxText$ = "Syntax layer: descriptor exit-to-entry cost, no CNN, independent of Engine  |  asymmetry "
+    ... + fixed$(costAsym, 2) + " (0 = symmetric)"
+if compositional_form$ = "syntax"
+    syntaxText$ = syntaxText$ + "  |  continuity " + fixed$(morphological_continuity, 0) + "/100"
+endif
+Text: 0.02, "left", 0.15, "half", syntaxText$
 Colour: "Black"
 Draw rectangle: 0, 1, 0, 1
 Font size: 10
 Colour: "Black"
+# Leave the whole canvas selected so Save/Copy from the Picture window exports
+# every panel, not just the last one.
+Select outer viewport: 0, 8, 0, 7
 
 appendInfoLine: "  Visualization complete."
 
@@ -1039,11 +1206,27 @@ appendInfoLine: "  Visualization complete."
 # CLEANUP
 # ============================================================
 
-removeObject: intensityObj, pitchObj, hnrObj, tgSilences
-removeObject: recompTG, summaryTable
+removeObject: intensityObj, pitchObj, hnrObj
+if keep_analysis_objects
+    # Events TextGrid back on the ORIGINAL time base, so it lines up with the
+    # selected Sound even when that Sound does not start at 0.
+    selectObject: tgSilences
+    if origXmin <> 0
+        Shift times by: origXmin
+    endif
+    Rename: origName$ + "_events"
+    selectObject: recompTG
+    Rename: outName$
+    selectObject: summaryTable
+    Rename: origName$ + "_recomposer_plan"
+    appendInfoLine: "Kept: TextGrid ", origName$, "_events, TextGrid ", outName$, ", Table ", origName$, "_recomposer_plan"
+else
+    removeObject: tgSilences, recompTG, summaryTable
+endif
 if analysisSoundOwned
     removeObject: monoSound
 endif
+removeObject: workSound
 
 @cleanUpTempFiles
 
@@ -1055,10 +1238,14 @@ selectObject: recomposedSound
 
 appendInfoLine: ""
 appendInfoLine: "=== COMPLETE ==="
-appendInfoLine: "Output: ", origName$, "_recomposed_CNN"
+appendInfoLine: "Output: ", outName$
 appendInfoLine: "Events:   ", nEvents
 appendInfoLine: "Clusters: ", nClusters
 appendInfoLine: "Montage:  ", nPlan, " events"
+appendInfoLine: "Engine:   ", engineUsed$, " (requested ", engineArg$, ")"
+if compositional_form$ = "syntax"
+    appendInfoLine: "Syntax:   continuity ", morphological_continuity, "/100, descriptor-based, engine-independent"
+endif
 
 if play_result
     Play
