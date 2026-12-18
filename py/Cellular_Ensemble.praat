@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.2.0 (2026)
+# Version: 1.4.0 (2026)
 # Category: Hybrid Systems
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
@@ -29,6 +29,11 @@
 #   the engine or cut from the selected Sound.
 #
 # Operating modes:
+#   Live Corpus            (v1.3.0) the performer's microphone gestures become
+#                          successive material generations, developed by the
+#                          ensemble in real time (Demo window); v1.4.0 adds
+#                          loudspeaker leakage protection (Off / Adaptive /
+#                          Calibrated)
 #   Riley-Inspired Model   53 newly generated cells with a formal plan
 #   Generative Patterns    cells from user constraints (range, complexity,
 #                          cell length, repetition, harmonic stability)
@@ -46,6 +51,8 @@
 #         schedule) -> rendering -> analysis data
 #   [4/5] Import of the ensemble Sound (+ optional stems on disk)
 #   [5/5] Visualization from the simulation events, cleanup, playback
+#   Live Corpus: [1/3] settings, [2/3] Python + engine start, [3/3] Demo
+#   window performance (START / END / STOP) until the session ends
 #
 # Presets fill the detailed parameter pages (tick "Edit detailed
 # parameters" to see or change the applied values; Custom always opens
@@ -53,6 +60,58 @@
 # default"; any other choice overrides it). Presets never change tempo,
 # duration, number of performers/cells, seed, pulse on/off, output level,
 # stems, visualization or playback.
+#
+# Changelog v1.4.0 (2026) - Live Corpus loudspeaker leakage protection
+# (engine 1.4.0):
+#   - NEW "Feedback protection" on the Live Corpus page: Off (headphones;
+#     exactly the v1.3.0 behaviour), Adaptive, Calibrated. Musical engine,
+#     capture protocol, transitions, spatial behaviour, END / STOP and all
+#     offline modes are unchanged.
+#   - With protection on, the capture gate listens to the RESIDUAL: the
+#     microphone minus the leakage predicted, band by band, from what the
+#     loudspeakers actually played (final output after spatial mix, room,
+#     output level and limiter; delay, frequency-dependent coupling and
+#     reverberant decay are learned - the model of Bolero Delay Machine).
+#     GREEN starts a capture only on activity the playback does not
+#     explain; silence of the performer ends it while the ensemble plays on.
+#     The model learns from playback heard while nothing unexplained is
+#     heard (never during a capture, and not while a performer plays in RED).
+#   - Capture integrity: a completed capture whose energy is mostly the
+#     predicted playback is refused (GREEN again at once, no development;
+#     the ensemble is not touched).
+#   - Calibrated: a 1.35 s noise burst at START (stay silent); it never
+#     enters the corpus; the model keeps adapting afterwards.
+#   - Compact status line: Protection Off / Calibrating / Learning /
+#     Protection Active / Performer Detected (or: no loudspeaker heard);
+#     diagnostics line (predicted leakage, residual, delay, captures,
+#     contamination). Summary in the Info window at the end.
+#   - NOT echo cancellation: recordings are never modified, and an accepted
+#     gesture keeps whatever leakage sounded with it. Verified in a
+#     simulated room only - not yet on loudspeakers and microphones.
+#
+# Changelog v1.3.0 (2026) - Live Corpus (engine 1.3.0):
+#   - NEW Operating mode "Live Corpus": the performer's microphone gestures
+#     (about 2-7 s) become material generations. GREEN = ready / capturing:
+#     a gesture starts the capture by itself (never silence; 0.3 s pre-roll)
+#     and ends after a silence or at the maximum length. RED = developing:
+#     the gesture is segmented by the Audio Corpus analysis and the virtual
+#     ensemble develops it; no microphone material enters; after the minimum
+#     development time the light turns GREEN again while the ensemble plays on.
+#   - A new generation is adopted performer by performer at repetition
+#     boundaries, spread over the Material transition duration (leaders
+#     first); older generations sound on beside it and are released when no
+#     performer uses them. No target duration: the ensemble goes on until a
+#     new gesture or END (organic individual withdrawal) / STOP.
+#   - New parameters (Live Corpus page): Minimum / Maximum capture, Minimum
+#     development time, Material transition duration, Output level, devices.
+#     Not used in Live Corpus: Target duration, Audible pulse, Convergence
+#     phase, Organic ending (END is always organic), Output normalization
+#     (one fixed Output level + a -1 dBFS peak limiter), stems,
+#     visualization; Number of cells = the most cells kept from one gesture.
+#   - No feedback protection in this version: use HEADPHONES. The microphone
+#     is never sent to the output.
+#   - Offline modes unchanged (identical output for the same seed).
+#   - Requires for Live Corpus: Praat 6.4.34+, Python sounddevice.
 #
 # Changelog v1.2.0 (2026) - Praat side only, engine unchanged (1.1.0):
 #   - Audio at the centre: presets reorganised into three families, listed
@@ -96,7 +155,8 @@
 #     (the value is active now and 14 did not fit the default duration).
 #
 # Requires: Praat 6.3 or later; Python 3.8+ with numpy and scipy
-#           (pip install numpy scipy). cellular_ensemble.py must be in the
+#           (pip install numpy scipy); Live Corpus: Praat 6.4.34+ and
+#           pip install sounddevice soundfile. cellular_ensemble.py must be in the
 #           same folder as this script (or in a "py" subfolder).
 # ============================================================
 
@@ -135,6 +195,7 @@ form Cellular Ensemble - Collective Minimalism Engine
         option Generative Patterns
         option Audio Corpus
         option Adaptive Ensemble
+        option Live Corpus (microphone, real time)
     comment === Core configuration ===
     natural Number_of_performers 12
     natural Number_of_cells 53
@@ -180,10 +241,12 @@ modeKey$[1] = "riley"
 modeKey$[2] = "generative"
 modeKey$[3] = "corpus"
 modeKey$[4] = "adaptive"
+modeKey$[5] = "live"
 modeName$[1] = "Riley-Inspired Model"
 modeName$[2] = "Generative Patterns"
 modeName$[3] = "Audio Corpus"
 modeName$[4] = "Adaptive Ensemble"
+modeName$[5] = "Live Corpus"
 
 subdivValue[1] = 1
 subdivValue[2] = 2
@@ -802,6 +865,62 @@ if edit_detailed_parameters or presetFamily[preset] = 4
     endPause: "Run", 1
 endif
 
+# Live Corpus: its own short page (always shown); Standards = its defaults
+isLiveMode = opMode = 5
+procedure liveStandards
+    minimum_capture_s = 2.0
+    maximum_capture_s = 7.0
+    minimum_development_s = 15.0
+    material_transition_s = 10.0
+    output_level_dB = 0.0
+    feedback_protection = 1
+    input_device$ = "default"
+    output_device$ = "default"
+endproc
+if isLiveMode
+    if praatVersion < 6434
+        exitScript: "Live Corpus needs Praat 6.4.34 or newer (clock, sleep, Demo window input)." + newline$
+            ... + "This is Praat " + praatVersion$ + "."
+    endif
+    @liveStandards
+    lv = 2
+    while lv = 2
+        beginPause: "Cellular Ensemble - Live Corpus (" + presetName$[preset] + ")"
+            comment: "Loudspeakers: choose Adaptive or Calibrated protection. Off = headphones (as v1.3.0)."
+            comment: "GREEN: play a gesture of about 2-7 s (it starts the capture). RED: the ensemble develops it."
+            positive: "Minimum_capture_s", fixed$ (minimum_capture_s, 1)
+            positive: "Maximum_capture_s", fixed$ (maximum_capture_s, 1)
+            real: "Minimum_development_s", fixed$ (minimum_development_s, 1)
+            real: "Material_transition_s", fixed$ (material_transition_s, 1)
+            comment: "(about how long the ensemble takes to move to a new gesture's material)"
+            real: "Output_level_dB", fixed$ (output_level_dB, 1)
+            optionmenu: "Feedback_protection", feedback_protection
+                option: "Off (headphones)"
+                option: "Adaptive"
+                option: "Calibrated (noise burst at START)"
+            sentence: "Input_device", input_device$
+            sentence: "Output_device", output_device$
+        lv = endPause: "Cancel", "Standards", "Continue", 3, 1
+        if lv = 1
+            exitScript: "Cancelled."
+        elsif lv = 2
+            @liveStandards
+        endif
+    endwhile
+    if minimum_capture_s < 0.5 or minimum_capture_s > maximum_capture_s or maximum_capture_s > 30
+        exitScript: "Capture: minimum 0.5 s or more, not above the maximum; maximum 30 s at most."
+    endif
+    if minimum_development_s < 0 or minimum_development_s > 600
+        exitScript: "Minimum development time: 0 ... 600 s."
+    endif
+    if material_transition_s < 0 or material_transition_s > 300
+        exitScript: "Material transition duration: 0 ... 300 s."
+    endif
+    if output_level_dB < -40 or output_level_dB > 12
+        exitScript: "Output level: -40 ... +12 dB."
+    endif
+endif
+
 if synthesis_sample_rate = 1
     synthSR = 44100
 elsif synthesis_sample_rate = 2
@@ -884,7 +1003,9 @@ if modeSource$ = "preset default" and (presetFamily[preset] = 1 or presetFamily[
         ... + "To work without a Sound, choose a Synthesis preset, or set Operating mode explicitly" + newline$
         ... + "(Adaptive Ensemble then uses the Riley-inspired cells)."
 endif
-if opMode = 3
+if opMode = 5
+    useSound = 0
+elsif opMode = 3
     if nSel <> 1
         exitScript: "Audio Corpus mode needs exactly one selected Sound."
     endif
@@ -921,11 +1042,15 @@ else
     pulseSource$ = "off"
 endif
 
+if opMode = 5
+    pulseOn = 0
+    pulseSource$ = "not used in Live Corpus"
+endif
 modeTag$ = modeKey$[opMode]
 presetTag$ = replace$(presetName$[preset], " ", "_", 0)
 presetTag$ = replace$(presetTag$, "-", "_", 0)
 
-writeInfoLine: "=== Cellular Ensemble - Collective Minimalism Engine v1.2.0 ==="
+writeInfoLine: "=== Cellular Ensemble - Collective Minimalism Engine v1.4.0 ==="
 familyName$[1] = "Audio Corpus"
 familyName$[2] = "Adaptive Audio"
 familyName$[3] = "Synthesis"
@@ -935,6 +1060,17 @@ if useSound
     appendInfoLine: "Source: ", soundName$, " (", fixed$(soundDur, 2), " s, ", soundCh, " ch, ", soundSR, " Hz)"
 elsif opMode = 4
     appendInfoLine: "Source: none (Riley-inspired cells)"
+elsif opMode = 5
+    protKey$[1] = "off"
+    protKey$[2] = "adaptive"
+    protKey$[3] = "calibrated"
+    appendInfoLine: "Source: the microphone (", input_device$, "), output ", output_device$,
+        ... if feedback_protection = 1 then " - HEADPHONES (protection off)" else " - loudspeaker leakage protection: " + protKey$[feedback_protection] fi
+    appendInfoLine: "Live Corpus: capture ", fixed$ (minimum_capture_s, 1), "-", fixed$ (maximum_capture_s, 1),
+        ... " s, development ", fixed$ (minimum_development_s, 1), " s, transition ", fixed$ (material_transition_s, 1),
+        ... " s, output level ", fixed$ (output_level_dB, 1), " dB (peak limiter -1 dBFS)"
+    appendInfoLine: "  not used in Live Corpus: Target duration, Audible pulse, Convergence phase, Organic ending (END is",
+        ... " always organic), Output normalization, stems, visualization; Number of cells = most cells per gesture"
 endif
 appendInfoLine: "Core: ", number_of_performers, " performers, ", number_of_cells, " cells, target ", fixed$(target_duration_s, 0), " s, ", fixed$(tempo_BPM, 1), " BPM x ", subdivValue[pulse_subdivision], ", seed ", random_seed
 appendInfoLine: "Applied values:"
@@ -1061,14 +1197,15 @@ else
 endif
 
 marker$ = workDir$ + "/probe.ok"
+probeArg$ = if opMode = 5 and environment$ ("AUDIOTOOLS_CE_SIMULATE") = "" then "--probe-live" else "--probe" fi
 pythonExe$ = ""
 pythonArg$ = ""
 for i from 1 to nPy
     if pythonExe$ = ""
         if pyArg$[i] = ""
-            nocheck runSubprocess: pyExe$[i], pyScript$, "--probe", marker$
+            nocheck runSubprocess: pyExe$[i], pyScript$, probeArg$, marker$
         else
-            nocheck runSubprocess: pyExe$[i], pyArg$[i], pyScript$, "--probe", marker$
+            nocheck runSubprocess: pyExe$[i], pyArg$[i], pyScript$, probeArg$, marker$
         endif
         if fileReadable(marker$)
             pythonExe$ = pyExe$[i]
@@ -1079,9 +1216,9 @@ for i from 1 to nPy
 endfor
 if pythonExe$ = ""
     nocheck deleteFile: workDir$
-    exitScript: "No Python with numpy and scipy was found." + newline$
+    exitScript: "No Python with numpy and scipy" + if opMode = 5 then " and sounddevice" else "" fi + " was found." + newline$
         ... + "Tried: python, py -3, python3 and the usual install folders." + newline$
-        ... + "Install the packages with:  pip install numpy scipy"
+        ... + "Install the packages with:  pip install numpy scipy" + if opMode = 5 then " sounddevice soundfile" else "" fi
 endif
 appendInfoLine: "[2/5] Python: ", pythonExe$, " ", pythonArg$
 
@@ -1181,8 +1318,35 @@ appendFileLine: paramsFile$, "  ", q$, "peak_db", q$, ": ", fixed$(peak_ceiling_
 appendFileLine: paramsFile$, "  ", q$, "timbral_balance", q$, ": ", timbral_loudness_balancing, ","
 appendFileLine: paramsFile$, "  ", q$, "limiter", q$, ": ", safety_limiter, ","
 appendFileLine: paramsFile$, "  ", q$, "export_stems", q$, ": ", export_performer_stems, ","
+if opMode = 5
+    @jsonPath: input_device$
+    jInDev$ = jsonPath.s$
+    @jsonPath: output_device$
+    jOutDev$ = jsonPath.s$
+    appendFileLine: paramsFile$, "  ", q$, "live_min_capture", q$, ": ", fixed$ (minimum_capture_s, 3), ","
+    appendFileLine: paramsFile$, "  ", q$, "live_max_capture", q$, ": ", fixed$ (maximum_capture_s, 3), ","
+    appendFileLine: paramsFile$, "  ", q$, "live_min_development", q$, ": ", fixed$ (minimum_development_s, 3), ","
+    appendFileLine: paramsFile$, "  ", q$, "live_transition", q$, ": ", fixed$ (material_transition_s, 3), ","
+    appendFileLine: paramsFile$, "  ", q$, "live_out_db", q$, ": ", fixed$ (output_level_dB, 3), ","
+    appendFileLine: paramsFile$, "  ", q$, "live_protection", q$, ": ", q$, protKey$[feedback_protection], q$, ","
+    appendFileLine: paramsFile$, "  ", q$, "in_device", q$, ": ", q$, jInDev$, q$, ","
+    appendFileLine: paramsFile$, "  ", q$, "out_device", q$, ": ", q$, jOutDev$, q$, ","
+    if environment$ ("AUDIOTOOLS_CE_SIMULATE") <> ""
+        # tests without audio hardware: a WAV file plays the microphone
+        @jsonPath: environment$ ("AUDIOTOOLS_CE_SIMULATE")
+        appendFileLine: paramsFile$, "  ", q$, "simulate", q$, ": ", q$, jsonPath.s$, q$, ","
+        appendFileLine: paramsFile$, "  ", q$, "sim_speed", q$, ": ", if environment$ ("AUDIOTOOLS_CE_SIM_SPEED") = "" then "1" else environment$ ("AUDIOTOOLS_CE_SIM_SPEED") fi, ","
+        if environment$ ("AUDIOTOOLS_CE_SIM_LEAK_DB") <> ""
+            appendFileLine: paramsFile$, "  ", q$, "sim_leak_db", q$, ": ", environment$ ("AUDIOTOOLS_CE_SIM_LEAK_DB"), ","
+        endif
+    endif
+endif
 appendFileLine: paramsFile$, "  ", q$, "sample_rate", q$, ": ", synthSR
 appendFileLine: paramsFile$, "}"
+if opMode = 5
+    @livePerformance
+    exitScript: ""
+endif
 
 # ==============================================================================
 # [3/5] Python engine
@@ -1209,6 +1373,9 @@ procedure cleanupWork
         nocheck deleteFile: workDir$ + "/report.txt"
         nocheck deleteFile: workDir$ + "/status.txt"
         nocheck deleteFile: workDir$ + "/error.txt"
+        nocheck deleteFile: workDir$ + "/summary.txt"
+        nocheck deleteFile: workDir$ + "/praat_alive.txt"
+        nocheck deleteFile: workDir$ + "/engine_stderr.txt"
         # the engine removes the (now empty) folder itself, safely
         if pythonArg$ = ""
             nocheck runSubprocess: pythonExe$, pyScript$, "--cleanup", workDir$
@@ -1576,3 +1743,384 @@ if play_result
     Play
 endif
 selectObject: result
+
+# ==============================================================================
+# LIVE CORPUS (v1.3.0): the performance in the Demo window
+# ==============================================================================
+
+procedure liveSafeRead: .path$
+    .ok = 0
+    .text$ = ""
+    selectObject ( )
+    nocheck Read Strings from raw text file: .path$
+    if numberOfSelected ("Strings") = 1
+        .n = Get number of strings
+        for .i to .n
+            .line$ = Get string: .i
+            .text$ = .text$ + .line$ + newline$
+        endfor
+        Remove
+        .ok = 1
+    endif
+endproc
+
+procedure liveField: .key$
+    .v$ = extractLine$ (lst$, newline$ + .key$ + "=")
+endproc
+
+procedure liveText: .x, .y, .size, .colour$, .txt$
+    demo Font size: .size
+    demo Select inner viewport: 0, 100, 0, 100
+    demo Axes: 0, 100, 0, 100
+    demo Colour: .colour$
+    demo Text: .x, "centre", .y, "half", .txt$
+endproc
+
+procedure liveBox: .colour$, .x0, .x1, .y0, .y1
+    demo Select inner viewport: 0, 100, 0, 100
+    demo Axes: 0, 100, 0, 100
+    demo Paint rectangle: .colour$, .x0, .x1, .y0, .y1
+endproc
+
+procedure liveGenColour: .g
+    .k = (.g - 1) mod 4
+    .c$ = if .k = 0 then "{0.20, 0.40, 0.80}" else if .k = 1 then "{0.85, 0.45, 0.15}"
+        ... else if .k = 2 then "{0.55, 0.30, 0.70}" else "{0.50, 0.40, 0.30}" fi fi fi
+endproc
+
+procedure liveHit
+    # START (button, Space / Enter), END (button, E), STOP (button, Esc / S)
+    .start = 0
+    .end = 0
+    .stop = 0
+    demo Select inner viewport: 0, 100, 0, 100
+    demo Axes: 0, 100, 0, 100
+    if demoClicked ()
+        .start = demoClickedIn (10, 32, 3, 11)
+        .end = demoClickedIn (39, 61, 3, 11)
+        .stop = demoClickedIn (68, 90, 3, 11)
+    elsif demoKeyPressed ()
+        .key$ = demoKey$ ()
+        .stop = .key$ = unicode$ (27) or .key$ = "s" or .key$ = "S"
+        .end = .key$ = "e" or .key$ = "E"
+        .start = .key$ = " " or .key$ = unicode$ (13) or .key$ = unicode$ (10)
+    endif
+endproc
+
+procedure livePoll
+    if liveRunning and not liveStopSent
+        .n = 0
+        repeat
+            .n += 1
+            demo Select inner viewport: 0, 100, 0, 100
+            demo Axes: 0, 100, 0, 100
+            .any = demoPeekInput ()
+            if .any
+                @liveHit
+                if liveHit.stop
+                    nocheck writeFileLine: sess$ + "/stop.request", "stop"
+                    liveStopSent = 1
+                    liveTStop = clock ()
+                elsif liveHit.start and livePhase$ = "idle" and not liveStartSent
+                    nocheck writeFileLine: sess$ + "/start.request", "start"
+                    liveStartSent = 1
+                elsif liveHit.end and not liveEndSent and livePhase$ <> "idle"
+                    nocheck writeFileLine: sess$ + "/end.request", "end"
+                    liveEndSent = 1
+                endif
+            endif
+        until not .any or liveStopSent or .n >= 20
+    endif
+endproc
+
+procedure liveDraw: .final
+    demo Erase all
+    demo Select inner viewport: 0, 100, 0, 100
+    demo Axes: 0, 100, 0, 100
+    demo Paint rectangle: "{0.97, 0.97, 0.97}", 0, 100, 0, 100
+    @liveText: 50, 96, 13, "{0.20, 0.20, 0.30}", "##Cellular Ensemble - Live Corpus##"
+    @liveField: "guard_state"
+    .gs$ = liveField.v$
+    if .gs$ = "" or .gs$ = "off"
+        @liveText: 50, 92.3, 8, "{0.80, 0.20, 0.18}", "Protection Off - use headphones (the microphone is not monitored)"
+    else
+        if .gs$ = "calibrating"
+            .gsl$ = "Calibrating - stay silent"
+            .gsc$ = "{0.85, 0.55, 0.15}"
+        elsif .gs$ = "learning"
+            .gsl$ = "Protection: Learning"
+            .gsc$ = "{0.85, 0.55, 0.15}"
+        elsif .gs$ = "active"
+            .gsl$ = "Protection Active"
+            .gsc$ = "{0.20, 0.40, 0.80}"
+        elsif .gs$ = "performer"
+            .gsl$ = "Performer Detected"
+            .gsc$ = "{0.05, 0.45, 0.45}"
+        else
+            .gsl$ = "Protection: no loudspeaker heard (headphones?)"
+            .gsc$ = "{0.55, 0.55, 0.60}"
+        endif
+        @liveText: 50, 92.3, 9, .gsc$, "##" + .gsl$ + "##"
+    endif
+    @liveField: "phase"
+    .ph$ = liveField.v$
+    @liveField: "countdown"
+    .cd$ = liveField.v$
+    @liveField: "capture"
+    .cap = number (liveField.v$)
+    if .cap = undefined
+        .cap = 0
+    endif
+    @liveField: "capture_s"
+    .caps$ = liveField.v$
+    # ---- the traffic light ----
+    if .final or liveState$ = "stopped" or liveState$ = "error"
+        .col$ = "{0.55, 0.55, 0.60}"
+        .big$ = if liveState$ = "error" then "ERROR" else "ENDED" fi
+        .small$ = liveMsg$
+    elsif liveState$ = "starting"
+        .col$ = "{0.55, 0.55, 0.60}"
+        .big$ = "STARTING ..."
+        .small$ = "opening the audio devices"
+    elsif .ph$ = "idle"
+        .col$ = "{0.55, 0.55, 0.60}"
+        .big$ = "START"
+        .small$ = "press START (or Space) - the ensemble is silent until your first gesture"
+    elsif .ph$ = "calibrating"
+        .col$ = "{0.85, 0.55, 0.15}"
+        .big$ = "CALIBRATING"
+        .small$ = "a short noise burst from the loudspeakers - please stay silent"
+    elsif .ph$ = "ready"
+        .col$ = "{0.15, 0.62, 0.30}"
+        .big$ = "READY"
+        .small$ = "play a gesture when you wish (about " + fixed$ (minimum_capture_s, 0) + "-" + fixed$ (maximum_capture_s, 0) + " s) - or listen"
+    elsif .ph$ = "recording"
+        .col$ = "{0.15, 0.62, 0.30}"
+        .big$ = "CAPTURING " + .caps$ + " s"
+        .small$ = "a silence ends the gesture (after " + fixed$ (minimum_capture_s, 0) + " s)"
+    elsif .ph$ = "analysing"
+        .col$ = "{0.80, 0.20, 0.18}"
+        .big$ = "ANALYSING"
+        .small$ = "the gate is closed"
+    elsif .ph$ = "developing"
+        .col$ = "{0.80, 0.20, 0.18}"
+        .big$ = "DEVELOPING  " + fixed$ (number (.cd$), 0)
+        .small$ = "the gate is closed - GREEN again in " + fixed$ (number (.cd$), 0) + " s"
+    elsif .ph$ = "ending"
+        .col$ = "{0.85, 0.55, 0.15}"
+        .big$ = "ENDING"
+        .small$ = "the performers withdraw one by one"
+    else
+        .col$ = "{0.55, 0.55, 0.60}"
+        .big$ = "ENDED"
+        .small$ = ""
+    endif
+    @liveBox: .col$, 12, 88, 56, 89
+    @liveText: 50, 75, 36, "{1.00, 1.00, 1.00}", "##" + .big$ + "##"
+    if .ph$ = "recording"
+        @liveBox: "{1.00, 1.00, 1.00}", 18, 82, 60.5, 63.5
+        @liveBox: "{0.10, 0.40, 0.20}", 18, 18 + 64 * .cap, 60.5, 63.5
+        .xm = 18 + 64 * minimum_capture_s / maximum_capture_s
+        demo Colour: "{0.20, 0.20, 0.30}"
+        demo Line width: 2
+        demo Draw line: .xm, 60, .xm, 64
+        demo Line width: 1
+    endif
+    @liveText: 50, 52.5, 11, "{0.25, 0.25, 0.35}", .small$
+    # ---- elapsed / performers / generation ----
+    @liveField: "elapsed"
+    .el = number (liveField.v$)
+    .el$ = if .el = undefined then "0:00" else string$ (floor (.el / 60)) + ":" + right$ ("0" + string$ (floor (.el mod 60)), 2) fi
+    @liveField: "active"
+    .ac$ = liveField.v$
+    @liveField: "performers"
+    .np$ = liveField.v$
+    @liveField: "generation"
+    .gn$ = liveField.v$
+    @liveText: 50, 46, 15, "{0.20, 0.20, 0.30}", .el$ + "      |      " + .ac$ + " / " + .np$ + " performers playing      |      material " + .gn$
+    # ---- the ensemble: one square per performer, coloured by its material ----
+    @liveField: "perf_gens"
+    .pg$ = liveField.v$
+    .n = length (.pg$)
+    if .n > 0
+        .w = min (6, 76 / .n)
+        .x0 = 50 - .n * .w / 2
+        for .i to .n
+            .c$ = mid$ (.pg$, .i, 1)
+            .xa = .x0 + (.i - 1) * .w + 0.4
+            .xb = .xa + .w - 0.8
+            if index ("0123456789", .c$) > 0 and .c$ <> "-"
+                @liveGenColour: number (.c$)
+                @liveBox: liveGenColour.c$, .xa, .xb, 29, 39
+                @liveText: (.xa + .xb) / 2, 34, 11, "{1.00, 1.00, 1.00}", .c$
+            elsif .c$ = "r"
+                @liveBox: "{0.86, 0.86, 0.88}", .xa, .xb, 29, 39
+            else
+                demo Colour: "{0.75, 0.75, 0.78}"
+                demo Draw rectangle: .xa, .xb, 29, 39
+            endif
+        endfor
+        @liveText: 50, 25.5, 8, "{0.45, 0.45, 0.52}", "each square = a performer; number = the gesture (material) it plays; light grey = resting; empty = not playing"
+    endif
+    @liveField: "live_message"
+    if liveField.v$ <> ""
+        @liveText: 50, 20, 9, "{0.45, 0.45, 0.52}", liveField.v$
+    endif
+    @liveField: "in_db"
+    .in$ = liveField.v$
+    @liveField: "out_db"
+    .od$ = liveField.v$
+    @liveField: "underflows"
+    .uf$ = liveField.v$
+    @liveText: 50, 15.5, 8, "{0.55, 0.55, 0.60}", "input " + .in$ + " dB   |   output " + .od$ + " dB   |   audio dropouts " + .uf$
+    if .gs$ <> "" and .gs$ <> "off"
+        @liveField: "guard_leak_db"
+        .lk$ = liveField.v$
+        @liveField: "guard_det_db"
+        .rs$ = liveField.v$
+        @liveField: "guard_delay_ms"
+        .dl$ = liveField.v$
+        @liveField: "captures_accepted"
+        .ca$ = liveField.v$
+        @liveField: "captures_playback_refused"
+        .cr$ = liveField.v$
+        @liveField: "last_contamination"
+        .lc$ = liveField.v$
+        .lk$ = if number (.lk$) < -150 then "-" else .lk$ fi
+        .rs$ = if number (.rs$) < -150 then "-" else .rs$ fi
+        @liveText: 50, 12.6, 7, "{0.55, 0.55, 0.60}", "predicted leakage " + .lk$ + " dB  |  residual " + .rs$ + " dB  |  delay " + .dl$ + " ms  |  captures " + .ca$ + " accepted, " + .cr$ + " playback-only refused  |  last contamination " + .lc$
+    endif
+    # ---- buttons ----
+    @liveBox: if .ph$ = "idle" and not liveStartSent then "{0.15, 0.62, 0.30}" else "{0.70, 0.78, 0.72}" fi, 10, 32, 3, 11
+    @liveText: 21, 7, 14, "{1.00, 1.00, 1.00}", "##START##"
+    @liveBox: if liveEndSent or .ph$ = "idle" then "{0.85, 0.80, 0.72}" else "{0.85, 0.55, 0.15}" fi, 39, 61, 3, 11
+    @liveText: 50, 7, 14, "{1.00, 1.00, 1.00}", "##END## (E)"
+    @liveBox: "{0.80, 0.20, 0.18}", 68, 90, 3, 11
+    @liveText: 79, 7, 14, "{1.00, 1.00, 1.00}", "##STOP## (Esc)"
+    demo Font size: 10
+    demo Colour: "Black"
+    demoShow ()
+endproc
+
+procedure livePerformance
+    sess$ = workDir$
+    appendInfoLine: "[2/3] Starting the live engine ..."
+    if pythonArg$ = ""
+        nocheck runSubprocess: pythonExe$, pyScript$, "--live-launch", paramsFile$
+    else
+        nocheck runSubprocess: pythonExe$, pythonArg$, pyScript$, "--live-launch", paramsFile$
+    endif
+    appendInfoLine: "[3/3] Performance in the Demo window: START, then play; END for an ending, STOP to stop."
+    liveHeadless = environment$ ("AUDIOTOOLS_CE_HEADLESS") = "1"
+    liveEndAfter = number (environment$ ("AUDIOTOOLS_CE_END_AFTER"))
+    liveStartSent = 0
+    liveEndSent = 0
+    liveStopSent = 0
+    liveTStop = 0
+    liveRunning = 1
+    liveState$ = "starting"
+    liveMsg$ = ""
+    livePhase$ = ""
+    lst$ = newline$ + "state=starting" + newline$
+    liveT0 = clock ()
+    liveBeat = -10
+    liveGot = 0
+    liveLastGood = liveT0
+    liveLastDraw = -10
+    liveLastFrame$ = ""
+    liveDrawEvery = 0.2
+    liveNote$ = ""
+    while liveRunning
+        sleep (0.05)
+        .now = clock ()
+        if .now - liveBeat >= 1
+            nocheck writeFileLine: sess$ + "/praat_alive.txt", fixed$ (.now - liveT0, 2)
+            liveBeat = .now
+        endif
+        @liveSafeRead: sess$ + "/status.txt"
+        .got = 0
+        if liveSafeRead.ok
+            .raw$ = newline$ + liveSafeRead.text$
+            if index (.raw$, newline$ + "state=") > 0 and index (.raw$, newline$ + "end=1") > 0
+                lst$ = .raw$
+                .got = 1
+            endif
+        endif
+        if .got
+            liveGot = 1
+            liveLastGood = .now
+            liveState$ = extractLine$ (lst$, newline$ + "state=")
+            liveMsg$ = extractLine$ (lst$, newline$ + "message=")
+            livePhase$ = extractLine$ (lst$, newline$ + "phase=")
+            if liveState$ = "stopped" or liveState$ = "error"
+                liveRunning = 0
+            endif
+        elsif liveGot and .now - liveLastGood > 30
+            liveState$ = "error"
+            liveNote$ = "the engine status could not be read for 30 s"
+            nocheck writeFileLine: sess$ + "/stop.request", "stop"
+            liveRunning = 0
+        elsif not liveGot and .now - liveT0 > 20
+            liveState$ = "error"
+            liveNote$ = "the engine process never ran (no status after 20 s)"
+            nocheck writeFileLine: sess$ + "/stop.request", "stop"
+            liveRunning = 0
+        endif
+        if liveStopSent and liveRunning and .now - liveTStop > 15
+            liveNote$ = "the engine did not confirm the stop within 15 s"
+            liveRunning = 0
+        endif
+        if liveHeadless
+            if liveState$ = "running" and livePhase$ = "idle" and not liveStartSent
+                nocheck writeFileLine: sess$ + "/start.request", "start"
+                liveStartSent = 1
+            endif
+            if liveEndAfter <> undefined and .now - liveT0 > liveEndAfter and not liveEndSent and livePhase$ <> "idle"
+                nocheck writeFileLine: sess$ + "/end.request", "end"
+                liveEndSent = 1
+            endif
+        else
+            @livePoll
+            .frame$ = replace_regex$ (lst$, "heartbeat=[^" + newline$ + "]*", "", 0)
+            if .frame$ <> liveLastFrame$ and clock () - liveLastDraw >= liveDrawEvery
+                .td = clock ()
+                @liveDraw: 0
+                liveLastFrame$ = .frame$
+                liveLastDraw = clock ()
+                liveDrawEvery = max (0.2, min (1.5, 5 * (liveLastDraw - .td)))
+                @livePoll
+            else
+                demoShow ()
+            endif
+        endif
+    endwhile
+    if not liveHeadless
+        @liveDraw: 1
+    endif
+    .sm$ = ""
+    @liveSafeRead: sess$ + "/summary.txt"
+    if liveSafeRead.ok
+        .sm$ = liveSafeRead.text$
+    endif
+    .err$ = ""
+    if liveState$ = "error"
+        @liveSafeRead: sess$ + "/engine_stderr.txt"
+        if liveSafeRead.ok
+            .err$ = liveSafeRead.text$
+            if length (.err$) > 1500
+                .err$ = "..." + right$ (.err$, 1500)
+            endif
+        endif
+    endif
+    appendInfoLine: ""
+    appendInfoLine: "=== Live Corpus: ", if liveState$ = "error" then "STOPPED - ERROR" else "STOPPED" fi, " ==="
+    appendInfoLine: liveMsg$, if liveNote$ <> "" then " | " + liveNote$ else "" fi
+    appendInfo: .sm$
+    if .err$ <> ""
+        appendInfoLine: "Python engine error output:"
+        appendInfoLine: .err$
+    endif
+    # the engine has stopped (or was told to): remove the session folder
+    sleep (0.5)
+    @cleanupWork
+endproc

@@ -4,7 +4,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.1.0 (2026)
+# Version: 1.4.0 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -27,7 +27,67 @@
 #   4. Analysis     spans / occupancy / collective metrics from the
 #                   simulation events (never from the audio)
 #
-# Category: Generative & Synthesis (Praat front-end + Python engine)
+#   6. Live Corpus  (v1.3.0) incremental, causal path: microphone gestures
+#                   -> material generations -> the same decisions taken cell
+#                   boundary by cell boundary -> voices on a sample clock;
+#                   (v1.4.0) optional loudspeaker leakage protection of the
+#                   capture gate (section 8)
+#
+# Category: Hybrid Systems (Praat front-end + Python engine)
+#
+# Changelog v1.4.0 (2026) - Live Corpus loudspeaker leakage protection:
+#   - live_protection: "off" (default; the v1.3.0 code path, sample for
+#     sample), "adaptive", "calibrated".  Musical engine, capture protocol,
+#     transitions, spatial behaviour, END / STOP and the offline modes are
+#     unchanged.
+#   - LeakGuard (section 8): Bolero Delay Machine's EchoGate (multiband
+#     envelope model: speaker->mic delay, per-band L / R / Mid coupling, two
+#     reverberant decay terms, lower-envelope non-negative fit, rate-limited
+#     adaptation, calibration floor) driven frame by frame; reference = the
+#     final output as sent to the device (output callback, wall clock); plus
+#     Groove Memory Delay's short-window delay votes (periodic playback) -
+#     made stricter: a vote against the current delay must correlate clearly
+#     better - and its no-loudspeaker-path test.  Bolero's phrase acceptance
+#     is not used.
+#   - Capture gate with protection: decisions on the residual level.  Start:
+#     residual >= predicted leakage - 2 dB for 60 ms, or >= leakage - 4 dB for
+#     200 ms (plus the v1.3.0 floor / absolute thresholds); end: residual below
+#     leakage - 12 dB / the model's error for 0.6 s.  Model fitted but not yet
+#     trusted: residual - 6 dB; no model yet: level 10 dB above recent
+#     playback-only level; nothing playing or no path heard: v1.3.0 rule.
+#     Adaptation is suspended during a capture and for 0.25 s after any
+#     unexplained activity (RED included).
+#   - Capture integrity: contamination = share of the capture's band energy
+#     explained by predicted leakage; >= 0.6 -> refused as playback-only (back
+#     to GREEN at once, no development, material untouched).  The audio is
+#     never modified (no echo cancellation).
+#   - Calibrated: phase "calibrating" plays calibration_burst() through the
+#     output gain at START, waits for the slowest echo, fits, then GREEN.
+#   - Status keys (guard_state off / calibrating / learning / active /
+#     performer / nopath, leakage, residual, delay, coupling, captures,
+#     contamination); summary lines.  --simulate accepts sim_leak_db (SimLeak).
+#   - GATE_JITTER 2 -> 3 frames (timing tolerance of the prediction).
+#   - --leak-test [--quick] [--original13 <cellular_ensemble.py v1.3.0>]:
+#     simulated-room tests 1-17.
+#
+# Changelog v1.3.0 (2026) - Live Corpus:
+#   - NEW mode "live" (LiveCorpus / LiveSim / LiveShell): capture gate
+#     (GREEN ready / recording: started by sound above the noise floor, never
+#     by silence, 0.3 s pre-roll, ended by a silence after the minimum or at
+#     the maximum capture; RED analysing / developing for the minimum
+#     development time); each gesture is segmented by build_corpus_cells and
+#     becomes a material generation; performers adopt it one by one over the
+#     Material transition duration at repetition boundaries; unused older
+#     generations are released (never while they sound). No target duration:
+#     a generation's cells form a circle (laps), with cohesion and the maximum
+#     pattern distance on the unwrapped position. END = individual organic
+#     withdrawal; STOP = immediate safe stop. Output: fixed Output level,
+#     ensemble room (block convolution), -1 dBFS peak limiter. No feedback
+#     protection (headphones).
+#   - The offline modes (riley / generative / corpus / adaptive) are untouched
+#     and give identical output for the same seed.
+#   - Commands: --live-launch / --live <params.json>, --probe-live <marker>,
+#     --live-test [--original <cellular_ensemble.py v1.1.0>].
 #
 # Changelog v1.1.0 (2026):
 #   - FIX: per-repetition dynamic shapes extrapolated beyond the planned
@@ -44,7 +104,8 @@
 #   python cellular_ensemble.py --probe <marker file>
 #   python cellular_ensemble.py --cleanup <temporary folder>
 #
-# Requires: Python 3.8+, numpy, scipy (standard library otherwise).
+# Requires: Python 3.8+, numpy, scipy (standard library otherwise);
+#           Live Corpus also sounddevice (and soundfile for its self-test).
 # ============================================================
 
 import sys
@@ -55,8 +116,9 @@ import time
 import heapq
 import shutil
 import traceback
+import collections
 
-VERSION = "1.1.0"
+VERSION = "1.4.0"
 REQUIRED = ("numpy", "scipy")
 TEMP_PREFIX = "AudioTools_CellularEnsemble_"
 
@@ -152,10 +214,17 @@ DEFAULTS = {
     "normalization": "loudness", "target_lufs": -18.0, "peak_db": -1.0,
     "timbral_balance": 1, "limiter": 0, "export_stems": 0,
     "sample_rate": 44100,
+    # Live Corpus (v1.3.0)
+    "live_min_capture": 2.0, "live_max_capture": 7.0, "live_min_development": 15.0,
+    "live_transition": 10.0, "live_out_db": 0.0, "in_device": "default",
+    "out_device": "default", "session_minutes": 120.0, "heartbeat": 1,
+    "simulate": "", "sim_speed": 1.0, "sim_seconds": 0.0, "sim_out": "",
+    # v1.4.0 loudspeaker leakage protection (off = v1.3.0 exactly)
+    "live_protection": "off", "sim_leak_db": -200.0,
 }
 
 CHOICES = {
-    "mode": ("riley", "generative", "corpus", "adaptive"),
+    "mode": ("riley", "generative", "corpus", "adaptive", "live"),
     "pitch_collection": ("major", "minor", "dorian", "mixolydian", "lydian",
                          "pentatonic_major", "pentatonic_minor", "whole_tone",
                          "harmonic_minor", "octatonic", "chromatic",
@@ -166,6 +235,7 @@ CHOICES = {
                  "random"),
     "spatial_behaviour": ("drift", "group", "progression"),
     "normalization": ("loudness", "peak", "none"),
+    "live_protection": ("off", "adaptive", "calibrated"),
 }
 
 
@@ -192,8 +262,11 @@ def load_params(path):
               "canon_probability", "dynamic_independence", "microtiming",
               "pitch_transform", "time_transform", "spectral_transform",
               "spatial_spread", "spatial_movement", "pulse_level", "room",
-              "peak_db", "target_lufs"):
+              "peak_db", "target_lufs", "live_min_capture", "live_max_capture",
+              "live_min_development", "live_transition", "live_out_db", "session_minutes",
+              "sim_speed", "sim_seconds", "sim_leak_db"):
         P[k] = float(P[k])
+    P["heartbeat"] = int(round(float(P["heartbeat"])))
     for k, opts in CHOICES.items():
         P[k] = str(P[k]).strip().lower()
         if P[k] not in opts:
@@ -234,6 +307,16 @@ def load_params(path):
         raise ParamError("Rest probability above 0.6 leaves the ensemble mostly silent; use 0-0.6.")
     if P["mode"] == "corpus" and not P["input_wav"]:
         raise ParamError("Audio Corpus mode needs a selected Sound.")
+    if P["mode"] == "live":
+        lc = [(0.5 <= P["live_min_capture"] <= P["live_max_capture"],
+               "Minimum capture must be at least 0.5 s and not above the maximum."),
+              (P["live_max_capture"] <= 30, "Maximum capture must be at most 30 s."),
+              (0 <= P["live_min_development"] <= 600, "Minimum development time must be 0-600 s."),
+              (0 <= P["live_transition"] <= 300, "Material transition duration must be 0-300 s."),
+              (-40 <= P["live_out_db"] <= 12, "Output level must be between -40 and +12 dB.")]
+        for ok, msg in lc:
+            if not ok:
+                raise ParamError(msg)
     return P
 
 
@@ -2401,6 +2484,3120 @@ def run(P):
     return R
 
 
+# ----------------------------------------------------------------------------
+# 6) LIVE CORPUS (v1.3.0): an incremental, causal execution path
+#
+# The performer's microphone gestures become successive material
+# GENERATIONS.  Each gesture is segmented by the Audio Corpus analysis
+# (build_corpus_cells, unchanged); its cells are given global ids so the
+# existing per-performer machinery (geom, choose_offset, coincidence_probe,
+# CorpusVoice) works across generations.  The ensemble is the offline
+# Simulation's decision logic run incrementally, cell boundary by cell
+# boundary, with the fixed-duration controllers replaced by local ones:
+#   - no target duration, no schedule, no convergence phase;
+#   - a generation's sequence is a circle: after its last cell a performer
+#     goes on with the first one (a new "lap"); distances, cohesion and the
+#     maximum pattern distance use the unwrapped position (lap x n + cell);
+#   - a new generation is adopted by each performer at its own time, spread
+#     over the Material transition duration (leaders early, persistent
+#     performers late), at a repetition boundary; until then it goes on with
+#     the previous material.
+# Capture gate: GREEN (ready -> recording, started by sound, never by
+# silence, with a pre-roll) / RED (analysing, then developing for the
+# minimum development time).  Audio: the decisions run a little ahead of
+# playback; every repetition becomes a voice placed on the sample clock;
+# the mixer (voices + ensemble room + output level + peak limiter) runs in
+# a worker thread and fills a short buffer that the output callback copies.
+# No feedback protection in this version: use headphones.
+# ----------------------------------------------------------------------------
+
+LIVE_VERSION = VERSION
+LIVE_DWELL_S = 6.0            # mean playing time per cell (the offline schedule's role)
+LIVE_LOOKAHEAD_S = 0.35       # decisions are taken this far ahead of playback
+LIVE_BLOCK = 1024             # mixer block (samples)
+LIVE_BUFFER_S = 0.5           # mixed audio kept ready for the output callback (covers an analysis)
+LIVE_FRAME_S = 0.01           # capture-gate analysis frame
+LIVE_PREROLL_S = 0.30         # kept before the trigger
+LIVE_ON_DB = 15.0             # trigger: this far above the noise floor ...
+LIVE_ON_ABS_DB = -55.0        # ... and above this absolute level ...
+LIVE_ON_FRAMES = 3            # ... for this many frames in a row (30 ms)
+LIVE_OFF_DB = 8.0             # silence (end of a gesture): below floor + this
+LIVE_END_SILENCE_S = 0.6      # silence that ends a gesture after its minimum length
+LIVE_MIN_SOUND_S = 0.5        # shorter gestures (after trimming) are refused
+LIVE_TARGET_RMS_DB = -26.0    # each gesture's median cell level is set to this
+LIVE_END_S = 12.0             # END: the ensemble withdraws over about this long
+LIVE_LIMIT = 10 ** (-1.0 / 20.0)    # peak ceiling of the limiter (-1 dBFS)
+LIVE_HEARTBEAT_S = 20.0
+
+
+def _db(v):
+    return 20.0 * math.log10(max(float(v), 1e-12))
+
+
+class LiveSim(Simulation):
+    """The offline Simulation's musical decisions, run incrementally."""
+
+    def __init__(self, P, perf, rng, sr):
+        import numpy as np
+        self.P, self.perf, self.rng, self.synth = P, perf, rng, False
+        self.np = np
+        self.sr = sr
+        self.N = len(perf)
+        self.pulse = 60.0 / (P["tempo"] * P["subdivision"])
+        self.adaptive = False
+        self.D = P["max_distance"]
+        self.enforce = bool(P["enforce_distance"])
+        self.coh = P["cohesion"]
+        self.cells = {}            # global cell id -> Cell
+        self.gens = {}             # generation -> dict(base, n, ref_rms, t)
+        self.newest = 0
+        self.queue = []
+        self._ctr = 0
+        self._geom = {}
+        self.dens_hist = []
+        self.events = []           # not kept (bounded): only counters
+        self.spans, self.pos = [], []
+        self.canon_offsets = self.cell_starts = self.coinc_hits = self.coinc_total = 0
+        self.rests = 0
+        self.decisions = 0
+        self.t_conv = None
+        self.t_all = None
+        self.ending = False
+        self.dwell = LIVE_DWELL_S / self.pulse
+        self.out = []              # emitted (perf, cell, tick, gain, variant) not yet voiced
+        self.n_events = 0
+        self.adoptions = 0
+        self.adopt_log = []
+        for p in perf:
+            p.state = "wait"
+            p.gen = 0
+            p.idx = 0
+            p.lap = 0
+            p.cell = -1
+            p.reps = 0
+            p.planned = 1
+            p.variant = 0
+            p.span_start = None
+            p.pos_start = None
+            p.cur_start = 0
+            p.fade_db = 0.0
+            p.just_returned = False
+            p.pan = p.pan0
+            p.adopt_tick = None
+            p.next_tick = None
+
+    # ---- positions --------------------------------------------------------
+    def n_of(self, g):
+        return self.gens[g]["n"]
+
+    def upos(self, p):
+        return p.lap * self.n_of(p.gen) + p.idx
+
+    def set_pos(self, p, g, u):
+        n = self.n_of(g)
+        p.gen = g
+        p.lap = int(u // n)
+        p.idx = int(u % n)
+        p.cell = self.gens[g]["base"] + p.idx
+
+    def active(self):
+        return [p for p in self.perf if p.state in ("play", "rest")]
+
+    def same_gen(self, p, act):
+        return [q for q in act if q.gen == p.gen]
+
+    # ---- material ---------------------------------------------------------
+    def add_generation(self, cells, t_now, transition_s):
+        """A new gesture: its cells get global ids; each performer receives
+        an adoption time inside the transition (leaders first)."""
+        import numpy as np
+        g = self.newest + 1
+        base = (max(self.cells) + 1) if self.cells else 0
+        for k, c in enumerate(cells):
+            self.cells[base + k] = c
+            c.onset_set = set(op % c.length for op in c.onset_pulses)
+        rms = np.array([c.feat["rms"] for c in cells])
+        self.gens[g] = dict(base=base, n=len(cells), ref_rms=float(np.median(rms)), t=t_now)
+        self.newest = g
+        W = max(0.0, transition_s) / self.pulse
+        keys = sorted(self.perf, key=lambda q: -q.leadership + 0.8 * q.persistence + 0.5 * self.rng.random())
+        for r, q in enumerate(keys):
+            frac = (r / float(max(1, self.N - 1))) ** 1.3
+            if g == 1 and not self.P["staggered"]:
+                frac = 0.0
+            q.adopt_tick = int(round(t_now + W * frac + (self.rng.uniform(0, 0.25) * self.P["subdivision"] if r else 0)))
+            if q.state == "wait":
+                heapq.heappush(self.queue, (q.adopt_tick, self.counter(), q.i))
+        return g
+
+    def drop_unused(self, live_cells):
+        """Generations older than the newest that no performer plays or rests
+        on, and no sounding voice uses, are removed."""
+        used = set(p.gen for p in self.perf if p.state in ("play", "rest"))
+        gone = []
+        for g in sorted(self.gens):
+            if g == self.newest or g in used:
+                continue
+            G = self.gens[g]
+            ids = range(G["base"], G["base"] + G["n"])
+            if any(i in live_cells for i in ids):
+                continue
+            for i in ids:
+                self.cells.pop(i, None)
+            self._geom = {k: v for k, v in self._geom.items() if k[1] not in ids}
+            del self.gens[g]
+            gone.append((g, ids))
+        return gone
+
+    # ---- decisions (offline logic, local controllers) ----------------------
+    def plan_reps(self, p, cell_idx, t):
+        mean_reps = max(1.0, self.dwell / self.geom(p, cell_idx)[0])
+        mean_reps *= 2.0 ** ((p.persistence - 0.5) * 1.6)
+        mean_reps /= p.rate
+        shape = 1.0 / (0.8 * p.rep_var ** 2 + 0.04)
+        r = self.rng.gamma(shape, mean_reps / shape)
+        return max(1, int(round(r)))
+
+    def in_convergence(self, t):
+        return False
+
+    def can_advance(self, p, act):
+        if not self.enforce:
+            return True
+        sg = self.same_gen(p, act)
+        lo = min(self.upos(q) for q in sg) if sg else self.upos(p)
+        return (self.upos(p) + 1) - lo <= self.D
+
+    def is_bottleneck(self, p, act):
+        sg = self.same_gen(p, act)
+        if len(sg) < 2:
+            return False
+        us = [self.upos(q) for q in sg]
+        return self.upos(p) == min(us) and (max(us) - min(us)) >= self.D
+
+    def reference_u(self, p, act):
+        others = [q for q in self.same_gen(p, act) if q is not p]
+        if not others:
+            return float(self.upos(p))
+        glob = sum(self.upos(q) for q in others) / float(len(others))
+        win = max(2, self.D)
+        me = self.upos(p)
+        near = [self.upos(q) for q in others if abs(self.upos(q) - me) <= win]
+        loc = (sum(near) / float(len(near))) if near else float(me)
+        return self.coh * glob + (1.0 - self.coh) * loc
+
+    def update_pan(self, p, t):
+        P = self.P
+        sec = t * self.pulse
+        mv = P["spatial_movement"]
+        drift = 0.35 * mv * math.sin(2 * math.pi * sec / p.pan_period + p.pan_phase)
+        beh = P["spatial_behaviour"]
+        target = p.pan0 + drift
+        if beh == "group" and p.state in ("play", "rest") and p.gen in self.gens:
+            act = self.same_gen(p, self.active())
+            occ = sorted(set(self.upos(q) for q in act))
+            if len(occ) > 1:
+                r = occ.index(min(occ, key=lambda c: abs(c - self.upos(p))))
+                gx = -1.0 + 2.0 * r / (len(occ) - 1)
+            else:
+                gx = 0.0
+            target = P["spatial_spread"] * (0.75 * gx) + 0.25 * p.pan0 + drift
+        elif beh == "progression" and p.state in ("play", "rest") and p.gen in self.gens:
+            prog = -1.0 + 2.0 * p.idx / max(1, self.n_of(p.gen) - 1)
+            target = P["spatial_spread"] * 0.6 * prog + 0.4 * p.pan0 + drift
+        dt = max(0.0, sec - getattr(p, "pan_time", sec))
+        a = 1.0 - math.exp(-dt / 4.0) if hasattr(p, "pan_time") else 1.0
+        p.pan = float(max(-1.0, min(1.0, p.pan + a * (target - p.pan))))
+        p.pan_time = sec
+
+    def emit(self, p, c, t, gain):
+        self.out.append((p.i, p.cell, t, gain, p.variant))
+        self.n_events += 1
+
+    def close_span(self, p, t_end):
+        p.span_start = None
+
+    def close_pos(self, p, t_end):
+        p.pos_start = None
+
+    def start_in(self, p, t, g, u, joined):
+        self.set_pos(p, g, u)
+        p.reps = 0
+        p.planned = self.plan_reps(p, p.cell, t)
+        p.state = "play"
+        off = self.choose_offset(p, p.cell, t) if (joined or p.just_returned) else 0
+        p.just_returned = False
+        p.variant = 0
+        p.cur_start = t + off
+        p.span_start = t + off
+        p.span_joined = joined and off == 0
+        self.cell_starts += 1
+        self.play_rep(p, p.cur_start)
+
+    def play_rep(self, p, t):
+        c = self.cells[p.cell]
+        p.cur_start = t
+        rep = p.reps
+        L = max(1, p.planned)
+        x = min(1.0, max(0.0, rep / float(L - 1))) if L > 1 else 0.0
+        shape_db = {"flat": 0.0, "cresc": -3 + 6 * x, "dim": 3 - 6 * x,
+                    "swell": -3 + 6 * math.sin(math.pi * x)}[p.dyn_shape]
+        db = p.base_db + 1.2 * p.dyn_indep * shape_db + p.fade_db
+        self.emit(p, c, t, 10.0 ** (db / 20.0))
+        self.coincidence_probe(p, t)
+        p.next_tick = t + self.geom(p, p.cell)[0]
+        heapq.heappush(self.queue, (p.next_tick, self.counter(), p.i))
+
+    def adopt(self, p, t):
+        """switch to the newest generation, near the others already there"""
+        act = [q for q in self.active() if q.gen == self.newest and q is not p]
+        start = 0
+        if act and self.enforce:
+            start = max(0, max(self.upos(q) for q in act) - self.D)
+        p.just_returned = True
+        self.adoptions += 1
+        if len(self.adopt_log) < 20000:
+            self.adopt_log.append((p.i, self.newest, t))
+        self.start_in(p, t, self.newest, start, joined=False)
+
+    def end_rest(self, p, t):
+        act = self.active()
+        p.state = "play"
+        p.just_returned = True
+        if p.gen != self.newest and p.adopt_tick is not None and t >= p.adopt_tick and not self.ending:
+            self.adopt(p, t)
+            return
+        u = self.upos(p)
+        others = [q for q in self.same_gen(p, act) if q is not p]
+        if others and self.reference_u(p, act) - u > 1.0 and self.can_advance(p, act):
+            u += 1
+        self.start_in(p, t, p.gen, u, joined=False)
+
+    def maybe_rest(self, p, t, act):
+        if self.ending or self.is_bottleneck(p, act):
+            return False
+        pr = max(0.0, min(0.8, p.silence))
+        if self.rng.random() < pr:
+            cl = self.geom(p, p.cell)[0]
+            length = int(cl * self.rng.integers(1, 4) + self.rng.integers(0, max(1, cl)))
+            length = max(self.P["subdivision"], length)
+            p.state = "rest"
+            p.rest_end = t + length
+            self.rests += 1
+            heapq.heappush(self.queue, (t + length, self.counter(), p.i))
+            return True
+        return False
+
+    def finish(self, p, t):
+        p.state = "done"
+
+    def request_end(self, t):
+        """END: an organic ending - individual withdrawals with diminuendo"""
+        if self.ending:
+            return
+        self.ending = True
+        E = LIVE_END_S / self.pulse
+        act = self.active()
+        ranks = sorted(act, key=lambda q: q.persistence + 0.35 * self.rng.random())
+        for r, q in enumerate(ranks):
+            u = 0.3 + 0.7 * (r + 1) / float(max(1, len(ranks)))
+            q.stop_at = t + E * u
+            q.end_start = t
+        for q in self.perf:
+            if q.state == "wait":
+                q.state = "done"
+
+    def decide(self, p, t):
+        rng = self.rng
+        act = self.active()
+        if self.ending:
+            stop = getattr(p, "stop_at", t)
+            if t >= stop:
+                self.finish(p, t)
+                return
+            start = getattr(p, "end_start", t)
+            frac = (t - start) / max(1.0, stop - start)
+            p.fade_db = -9.0 * max(0.0, min(1.0, frac))
+            if p.state == "play":
+                self.play_rep(p, t)
+            else:
+                self.end_rest(p, t)
+            return
+        if p.gen != self.newest and p.adopt_tick is not None and t >= p.adopt_tick:
+            self.adopt(p, t)
+            return
+        Lc = self.geom(p, p.cell)[0]
+        f = min(2.0, Lc / 4.0)
+
+        def per_time(pr):
+            pr = max(0.0, min(0.999, pr))
+            return 1.0 - (1.0 - pr) ** f
+        advance = p.reps >= p.planned
+        u = self.upos(p)
+        gap = self.reference_u(p, act) - u
+        pull = self.coh * p.conformity * gap * (0.3 + 0.7 * p.listening)
+        if gap > 0 and not advance:
+            if rng.random() < per_time(min(0.9, 0.35 * pull)):
+                advance = True
+        elif gap < 0 and advance:
+            if rng.random() < min(0.9, 0.4 * (-pull) * (1.0 - 0.7 * p.leadership)):
+                advance = False
+        sg = self.same_gen(p, act)
+        if sg and u == max(self.upos(q) for q in sg) and not advance:
+            if rng.random() < per_time(0.15 * p.leadership):
+                advance = True
+        if self.is_bottleneck(p, act) and p.reps >= 1:
+            waited = p.reps * Lc
+            if waited >= 8 or rng.random() < per_time(0.5 + 0.5 * p.listening):
+                advance = True
+        if advance and not self.can_advance(p, act):
+            advance = False
+        if not advance and p.reps >= 1:
+            if self.maybe_rest(p, t, act):
+                return
+        if advance:
+            self.start_in(p, t, p.gen, u + 1, joined=True)
+        else:
+            self.play_rep(p, t)
+
+    def step(self, until_tick):
+        """process every decision up to until_tick"""
+        while self.queue and self.queue[0][0] <= until_tick:
+            t, _, i = heapq.heappop(self.queue)
+            p = self.perf[i]
+            self.decisions += 1
+            self.update_pan(p, t)
+            if p.state == "done":
+                continue
+            if p.state == "wait":
+                if self.newest == 0 or self.ending:
+                    continue
+                self.adopt(p, t)
+                continue
+            if p.state == "rest":
+                if self.ending:
+                    p.state = "play"
+                    self.decide(p, t)
+                else:
+                    self.end_rest(p, t)
+                continue
+            p.reps += 1
+            self.decide(p, t)
+
+
+class LiveCorpus(object):
+    """The whole live instrument without audio devices: feed() microphone
+    blocks, render() output blocks.  The device shell (LiveShell) and the
+    tests drive it the same way."""
+
+    def __init__(self, P, sr):
+        import numpy as np
+        self.np, self.P, self.sr = np, P, int(sr)
+        seed = P["seed"] or (int(time.time() * 1000) % 2147483647 or 1)
+        self.seed = seed
+        ss = np.random.SeedSequence(seed)
+        self.rng_cells, rng_agents, rng_sim, self.rng_render = [np.random.default_rng(s) for s in ss.spawn(4)]
+        self.perf = make_performers(P, rng_agents, [], False)
+        self.sim = LiveSim(P, self.perf, rng_sim, sr)
+        self.cv = CorpusVoice(self.sr, P)
+        self.pulse = self.sim.pulse
+        self.t = 0                         # output samples rendered
+        self.voices = []                   # [start, y, gl, gr, cell]
+        self.density_gain = 1.0 / math.sqrt(max(1.0, len(self.perf) / 6.0))
+        self.jitter = 0.012 * P["microtiming"]
+        self.out_gain = 10 ** (P["live_out_db"] / 20.0)
+        self.lim = 1.0
+        self.n_clip_blocks = 0
+        self.peak_out = 0.0
+        # room (ensemble_room): block overlap-add convolution
+        self.room = None
+        if P["room"] > 0:
+            ir = ensemble_room_ir(self.sr, P["room"], np.random.default_rng(self.rng_render.integers(0, 2 ** 31)))
+            L = ir.shape[0]
+            nfft = 1
+            while nfft < LIVE_BLOCK + L - 1:
+                nfft *= 2
+            self.room = dict(H=np.fft.rfft(ir, nfft, axis=0), nfft=nfft,
+                             tail=np.zeros((nfft, 2)), wet=0.45 * P["room"], dry=1.0 - 0.3 * P["room"])
+        # capture gate
+        self.min_cap = P["live_min_capture"]
+        self.max_cap = P["live_max_capture"]
+        self.min_dev = P["live_min_development"]
+        self.transition = P["live_transition"]
+        self.phase = "idle"                # idle / ready / recording / analysing / developing / ending / ended
+        self.fr = max(1, int(round(LIVE_FRAME_S * self.sr)))
+        self.pend = np.zeros(0)
+        self.pre = collections.deque(maxlen=max(1, int(round(LIVE_PREROLL_S / LIVE_FRAME_S))))
+        self.floor = None
+        self.above = 0
+        self.armed = False
+        self.rec = []
+        self.rec_len = 0
+        self.silent_run = 0
+        self.tin = 0                       # microphone samples received
+        self.in_db = -120.0
+        self.dev_end = None
+        self.pending = None                # gesture waiting for analysis
+        self.message = ""
+        self.gestures = []                 # one dict per accepted / refused gesture
+        self.n_refused = 0
+        self.gen_log = []
+        self.max_cells_held = 0
+        self.max_voices = 0
+        self.ended = False
+        self.t_start_live = None
+        self.phase_log = []
+        self._last_phase = None
+        self.n_missing = 0
+        # v1.4.0 loudspeaker leakage protection (None = Off: the v1.3.0 path)
+        self.protection = P.get("live_protection", "off")
+        self.guard = None
+        if self.protection != "off":
+            self.guard = LeakGuard(self.sr, np, self.protection)
+            self.auto_ref = True           # render() is the reference (tests, simulation);
+                                           #   the device shell pushes from its output callback
+            self.pre_g = collections.deque(maxlen=self.pre.maxlen)
+            self.rec_g = []
+            self.g_hang = 0                # frames: unexplained activity was heard
+            self.above_slow = 0
+            self.above_burst = 0
+            self.thr_burst = 1e9
+            self.slow_run = 0
+            self.fast_run = 0
+            self.burst_run = 0
+            self.performer_hang = 0
+            self.det_db = -200.0
+            self.thr_on = self.thr_off = -200.0
+            self.det_mode = "raw"
+            self.n_playback_refused = 0
+            self.n_red_activity = 0        # RED frames with unexplained activity
+            self.cal_burst = None
+            self.cal_pos = 0
+            self.cal_first = None
+            self.cal_t0 = None
+            self.cal_msg = ""
+
+    # ---- control ---------------------------------------------------------
+    def start(self):
+        if self.phase == "idle":
+            self.phase = "ready"
+            self.t_start_live = self.t
+            if self.guard is not None and self.protection == "calibrated":
+                # the calibration sound goes through the output gain like the ensemble;
+                # the performer stays silent; nothing of it reaches the corpus
+                self.cal_burst = calibration_burst(self.sr).astype("float64") * self.out_gain
+                self.cal_pos = 0
+                self.cal_first = None
+                self.cal_t0 = self.tin
+                self.phase = "calibrating"
+                self.message = "calibrating the loudspeakers - stay silent"
+
+    def end(self):
+        if self.phase in ("ended",):
+            return
+        if self.phase == "calibrating":
+            self.cal_burst = None
+        self.phase = "ending"
+        self.pending = None
+        self.sim.request_end(self.now_tick())
+        if self.sim.newest == 0:
+            self.phase = "ended"
+            self.ended = True
+
+    def now_tick(self):
+        return self.t / float(self.sr) / self.pulse
+
+    # ---- microphone: the capture gate ---------------------------------------
+    def feed(self, x, t_end=None):
+        """t_end: time of the block's last sample on the clock of push_out()
+        (protection only; default: the sample clock of render())"""
+        np = self.np
+        x = np.asarray(x, dtype=np.float64)
+        self.tin += len(x)
+        buf = np.concatenate([self.pend, x])
+        nf = len(buf) // self.fr
+        if self.guard is None:
+            for j in range(nf):
+                fr = buf[j * self.fr:(j + 1) * self.fr]
+                self._frame(fr)
+        else:
+            if t_end is None:
+                t_end = self.tin / float(self.sr)
+            for j in range(nf):
+                fr = buf[j * self.fr:(j + 1) * self.fr]
+                self._frame_p(fr, t_end - (len(buf) - (j + 1) * self.fr) / float(self.sr))
+                self._log_phase()
+        self.pend = buf[nf * self.fr:]
+
+    def push_out(self, y, t_end):
+        """what the loudspeakers played (final output), last sample at t_end"""
+        if self.guard is not None:
+            self.guard.push_out(y, t_end)
+
+    def _log_phase(self):
+        if self.phase != self._last_phase:
+            self._last_phase = self.phase
+            if len(self.phase_log) < 5000:
+                self.phase_log.append((self.t / float(self.sr), self.tin / float(self.sr), self.phase))
+
+    def _frame(self, fr):
+        self._frame_(fr)
+        self._log_phase()
+
+    def _frame_(self, fr):
+        np = self.np
+        lv = _db(math.sqrt(float(np.mean(fr * fr)) + 1e-24))
+        self.in_db = lv
+        if self.floor is None:
+            self.floor = lv
+        if self.phase != "recording":
+            # noise floor: follows quiet frames down at once, up slowly
+            self.floor = lv if lv < self.floor else self.floor + 0.02
+        if self.phase == "ready":
+            self.pre.append(fr.copy())
+            if not self.armed:
+                # a gesture must START in GREEN: after a quiet moment
+                if lv < max(self.floor + LIVE_OFF_DB, LIVE_ON_ABS_DB - 5.0):
+                    self.armed = True
+                return
+            on = lv >= max(self.floor + LIVE_ON_DB, LIVE_ON_ABS_DB)
+            self.above = self.above + 1 if on else 0
+            if self.above >= LIVE_ON_FRAMES:
+                self.phase = "recording"
+                self.rec = list(self.pre)
+                self.rec_len = sum(len(a) for a in self.rec)
+                self.silent_run = 0
+                self.rec_floor = self.floor
+                self.above = 0
+            return
+        if self.phase == "recording":
+            self.rec.append(fr.copy())
+            self.rec_len += len(fr)
+            quiet = lv < max(self.rec_floor + LIVE_OFF_DB, LIVE_ON_ABS_DB - 5.0)
+            self.silent_run = self.silent_run + 1 if quiet else 0
+            dur = self.rec_len / float(self.sr)
+            if (dur >= self.min_cap and self.silent_run * LIVE_FRAME_S >= LIVE_END_SILENCE_S) or dur >= self.max_cap:
+                self._close_gesture(dur >= self.max_cap)
+            return
+        # analysing / developing / ending: the gate is closed - level only
+
+    # ---- v1.4.0: the same gate, listening to the residual -----------------------
+    def _detector(self, G):
+        """level the gate listens to and its thresholds, from one guard frame:
+        (mode, det, on_fast, on_slow, off).  Uncertain states are reported
+        (status) and handled conservatively, never by muting the performer."""
+        g = self.guard
+        st = g.state()
+        base_on = max(self.floor + LIVE_ON_DB, LIVE_ON_ABS_DB)
+        base_off = max(self.floor + LIVE_OFF_DB, LIVE_ON_ABS_DB - 5.0)
+        if not G["playing"] or st == "nopath":
+            # nothing playing / no loudspeaker path heard: exactly the v1.3.0 gate
+            return ("raw" if not G["playing"] else "nopath"), G["raw"], base_on, 1e9, base_off
+        if G["learned"]:
+            mode = "residual" if st == "active" else "residual+"
+            det = G["resid"] - (0.0 if st == "active" else GUARD_LEARN_MARGIN_DB)
+            lk, lift = G["leak_db"], G["lift"]
+            self.thr_burst = max(base_on, lift, lk + GUARD_ON_BURST_DB)
+            return (mode, det, max(base_on, lift, lk + GUARD_ON_FAST_DB),
+                    max(base_on, lift, lk + GUARD_ON_SLOW_DB), max(base_off, lift, lk + GUARD_OFF_DB))
+        # no model yet: louder than what playback alone has produced here
+        ref = float(self.np.percentile(g.play_raw, 90)) if len(g.play_raw) >= 100 else G["raw"] + 1.0
+        lift = ref + GUARD_LEARN_RAW_DB
+        # 'off' (= suspend learning) already 4 dB lower than the trigger
+        return "level", G["raw"], max(base_on, lift), 1e9, max(base_off, lift - 4.0)
+
+    def _frame_p(self, fr, t_end):
+        np = self.np
+        g = self.guard
+        G = g.frame(fr, t_end, hold=(self.phase == "recording" or
+                                     (self.g_hang > 0 and self.phase != "calibrating")),
+                    recording=self.phase in ("recording", "calibrating"))
+        lv = G["raw"]
+        self.in_db = lv
+        if self.floor is None:
+            self.floor = lv
+        if self.phase != "recording" and not G["playing"]:
+            # noise floor of the room: measured while nothing plays
+            self.floor = lv if lv < self.floor else self.floor + 0.02
+        mode, det, on, on_slow, off = self._detector(G)
+        if self.phase == "recording":
+            off = max(off, self.rec_off_min)
+        self.det_mode, self.det_db, self.thr_on, self.thr_off = mode, det, on, off
+        unexplained = det >= off and mode != "nopath"
+        self.g_hang = int(round(GUARD_HANG_S / LIVE_FRAME_S)) if unexplained else max(0, self.g_hang - 1)
+        self.slow_run = self.slow_run + 1 if det >= on_slow else 0
+        self.fast_run = self.fast_run + 1 if det >= on else 0
+        self.burst_run = self.burst_run + 1 if (mode.startswith("residual") and det >= self.thr_burst) else 0
+        fast_n = LIVE_ON_FRAMES if mode in ("raw", "nopath", "level") else GUARD_ON_FAST_FRAMES
+        if self.fast_run >= fast_n or self.slow_run >= GUARD_ON_SLOW_FRAMES or self.burst_run >= LIVE_ON_FRAMES:
+            self.performer_hang = 30
+        else:
+            self.performer_hang = max(0, self.performer_hang - 1)
+        if self.phase in ("developing", "analysing", "ending") and self.performer_hang == 30:
+            self.n_red_activity += 1          # heard - never captured (RED)
+        frame_g = (G["tot"], G["expl"], det >= off)
+        if self.phase == "calibrating":
+            self._calibration_step()
+            return
+        if self.phase == "ready":
+            self.pre.append(fr.copy())
+            self.pre_g.append(frame_g)
+            if not self.armed:
+                if det < off:
+                    self.armed = True
+                return
+            self.above = self.above + 1 if det >= on else 0
+            self.above_slow = self.above_slow + 1 if det >= on_slow else 0
+            burst = mode.startswith("residual") and det >= self.thr_burst
+            self.above_burst = self.above_burst + 1 if burst else 0
+            if self.above >= fast_n or self.above_slow >= GUARD_ON_SLOW_FRAMES or \
+                    self.above_burst >= LIVE_ON_FRAMES:
+                self.phase = "recording"
+                self.rec = list(self.pre)
+                self.rec_g = list(self.pre_g)
+                self.rec_len = sum(len(a) for a in self.rec)
+                self.silent_run = 0
+                self.rec_floor = self.floor
+                # the end threshold cannot fall below the room noise at the start
+                self.rec_off_min = self.floor + LIVE_OFF_DB
+                self.above = self.above_slow = self.above_burst = 0
+            return
+        if self.phase == "recording":
+            self.rec.append(fr.copy())
+            self.rec_g.append(frame_g)
+            self.rec_len += len(fr)
+            # silence = no RESIDUAL activity: the ensemble playing on does not hold it open
+            self.silent_run = self.silent_run + 1 if det < off else 0
+            dur = self.rec_len / float(self.sr)
+            if (dur >= self.min_cap and self.silent_run * LIVE_FRAME_S >= LIVE_END_SILENCE_S) or dur >= self.max_cap:
+                self._close_gesture_p(dur >= self.max_cap)
+
+    def _calibration_step(self):
+        g = self.guard
+        gt = g.gate
+        if self.cal_first is None:
+            if gt.ref_idle == 0:
+                self.cal_first = g.frames
+            elif (self.tin - self.cal_t0) / float(self.sr) > 8.0:
+                self._calibration_done(False, "no calibration sound reached the reference")
+            return
+        if self.cal_burst is None or self.cal_pos < len(self.cal_burst):
+            return
+        # the burst has played: wait for its slowest echo, then fit
+        if gt.ref_idle * g.hop_s >= GATE_MAX_DELAY_S + 0.5:
+            ok = g.calibrate(g.frames - self.cal_first + 2)
+            self._calibration_done(ok, "" if ok else "no loudspeaker path heard")
+
+    def _calibration_done(self, ok, why):
+        g = self.guard
+        self.cal_burst = None
+        if ok:
+            self.cal_msg = "calibrated: delay %.0f ms, coupling %s dB" % (
+                1000 * g.gate.d * g.gate.hop_s,
+                "?" if g.gate.coupling_db is None else "%.1f" % g.gate.coupling_db)
+        else:
+            self.cal_msg = "calibration failed (%s) - adaptive learning instead" % why
+        self.message = self.cal_msg
+        self.phase = "ready"
+        self.armed = False
+        self.above = 0
+        self.pre.clear()
+        self.pre_g.clear()
+
+    def _close_gesture_p(self, at_max):
+        np = self.np
+        x = np.concatenate(self.rec) if self.rec else np.zeros(0)
+        gg = self.rec_g
+        self.rec, self.rec_g = [], []
+        cut = max(0, self.silent_run - int(round(0.1 / LIVE_FRAME_S)))
+        keep = len(x) - cut * self.fr
+        x = x[:max(0, keep)]
+        gg = gg[:max(0, len(gg) - cut)]
+        info = dict(t=self.t / float(self.sr), dur=len(x) / float(self.sr),
+                    ended_by="maximum duration" if at_max else "silence")
+        # sounding = frames with residual (unexplained) activity
+        snd = sum(1 for a in gg if a[2]) * LIVE_FRAME_S
+        tot = sum(a[0] for a in gg)
+        contam = (sum(a[1] for a in gg) / tot) if tot > 0 else 0.0
+        tot_a = sum(a[0] for a in gg if a[2])
+        contam_a = (sum(a[1] for a in gg if a[2]) / tot_a) if tot_a > 0 else 1.0
+        info["sounding_s"] = snd
+        info["contamination"] = contam
+        info["contamination_active"] = contam_a
+        refuse = None
+        # playback-dominated: even its 'active' frames are mostly predicted
+        # playback, or it is mostly playback overall with little activity (a
+        # sparse percussive gesture over a loud ensemble is mostly playback
+        # by energy, yet its own frames are clearly the performer's)
+        if contam_a >= GUARD_CONTAM_ACTIVE_MAX or (contam >= GUARD_CONTAM_MAX and snd < GUARD_CONTAM_MIN_S):
+            refuse = "playback only"
+            self.n_playback_refused += 1
+            self.message = "the capture was mostly loudspeaker playback (%.0f %%) - play again" % (100 * contam)
+        elif snd < LIVE_MIN_SOUND_S:
+            refuse = "too short"
+            self.message = "gesture too short (%.1f s sounding) - play again" % snd
+        if refuse:
+            info["state"] = "refused (%s)" % refuse
+            self.gestures.append(info)
+            self.n_refused += 1
+            self.phase = "ready"            # GREEN again at once: no development period
+            self.armed = False
+            self.pre.clear()
+            self.pre_g.clear()
+            return
+        self.pending = (x, info)
+        self.phase = "analysing"
+        self.message = "analysing the gesture"
+
+    def _close_gesture(self, at_max):
+        np = self.np
+        x = np.concatenate(self.rec) if self.rec else np.zeros(0)
+        self.rec = []
+        # trim the trailing silence (keep 0.1 s)
+        keep = len(x) - max(0, self.silent_run * self.fr - int(0.1 * self.sr))
+        x = x[:max(0, keep)]
+        info = dict(t=self.t / float(self.sr), dur=len(x) / float(self.sr),
+                    ended_by="maximum duration" if at_max else "silence")
+        # sounding duration: frames above the floor
+        frames = len(x) // self.fr
+        snd = sum(1 for j in range(frames)
+                  if _db(math.sqrt(float(np.mean(x[j * self.fr:(j + 1) * self.fr] ** 2)) + 1e-24))
+                  >= self.rec_floor + LIVE_OFF_DB) * LIVE_FRAME_S
+        info["sounding_s"] = snd
+        if snd < LIVE_MIN_SOUND_S:
+            info["state"] = "refused (too short)"
+            self.gestures.append(info)
+            self.n_refused += 1
+            self.message = "gesture too short (%.1f s sounding) - play again" % snd
+            self.phase = "ready"
+            self.armed = False
+            return
+        self.pending = (x, info)
+        self.phase = "analysing"
+        self.message = "analysing the gesture"
+
+    def analyse_pending(self):
+        """outside the audio callback: segmentation, then a new generation"""
+        if self.pending is None or self.phase != "analysing":
+            return False
+        np = self.np
+        x, info = self.pending
+        self.pending = None
+        t0 = time.perf_counter()
+        notes = []
+        try:
+            cells, cinfo = build_corpus_cells(x, self.sr, self.P, self.pulse, self.rng_cells, notes)
+        except ParamError as ex:
+            info["state"] = "refused (%s)" % ex
+            self.gestures.append(info)
+            self.n_refused += 1
+            self.message = "no usable segments - play again"
+            self.phase = "ready"
+            self.armed = False
+            return False
+        # one level per gesture: the median cell at LIVE_TARGET_RMS_DB
+        med = float(np.median([c.feat["rms"] for c in cells]))
+        g_lin = 10 ** (LIVE_TARGET_RMS_DB / 20.0) / max(med, 1e-9)
+        for c in cells:
+            c.audio = c.audio * g_lin
+            c.feat["rms"] *= g_lin
+        g = self.sim.add_generation(cells, self.now_tick(), self.transition)
+        info.update(state="generation %d" % g, gen=g, cells=len(cells),
+                    analysis_ms=1000 * (time.perf_counter() - t0), strategy=cinfo["strategy"],
+                    gain_db=_db(g_lin))
+        self.gestures.append(info)
+        self.gen_log.append((g, self.t / float(self.sr), len(cells)))
+        self.dev_end = self.t + int(self.min_dev * self.sr)
+        self.phase = "developing"
+        self.message = "generation %d: %d cells" % (g, len(cells))
+        return True
+
+    # ---- the ensemble and the mixer -------------------------------------------
+    def _voice(self, ev):
+        np = self.np
+        i, ci, tick, gain, variant = ev
+        p = self.perf[i]
+        sim = self.sim
+        c = sim.cells.get(ci)
+        if c is None:
+            self.n_missing += 1
+            return
+        g = sim.gens.get(next((gg for gg, G in sim.gens.items() if G["base"] <= ci < G["base"] + G["n"]), None))
+        y, rms = self.cv.render(p, ci, c, variant)
+        ref = g["ref_rms"] if g else rms
+        lev = min((ref / rms) ** 0.5 if rms > 0 else 1.0, 4.0)
+        t0 = tick * self.pulse + p.phase_ms / 1000.0 + float(self.rng_render.normal(0, self.jitter))
+        k0 = int(round(t0 * self.sr))
+        pan = p.pan
+        a = gain * self.density_gain * lev * 0.5
+        self.voices.append([k0, y, a * math.cos((pan + 1) * math.pi / 4),
+                            a * math.sin((pan + 1) * math.pi / 4), ci])
+
+    def render(self, n):
+        np = self.np
+        out = np.zeros((n, 2))
+        i = 0
+        while i < n:
+            m = min(LIVE_BLOCK, n - i)
+            out[i:i + m] = self._block(m)
+            i += m
+        return out
+
+    def _block(self, n):
+        if self.guard is not None:
+            if self.phase == "calibrating":
+                y = self._cal_block(n)
+            else:
+                y = self._block_(n)
+            if self.auto_ref:
+                self.guard.push_out(y, self.t / float(self.sr))
+            return y
+        return self._block_(n)
+
+    def _cal_block(self, n):
+        np = self.np
+        y = np.zeros((n, 2))
+        if self.cal_burst is not None and self.cal_pos < len(self.cal_burst):
+            m = min(n, len(self.cal_burst) - self.cal_pos)
+            y[:m] = self.cal_burst[self.cal_pos:self.cal_pos + m]
+            self.cal_pos += m
+        y = np.clip(y, -LIVE_LIMIT, LIVE_LIMIT)
+        self.t += n
+        self.out_db = _db(math.sqrt(float(np.mean(y * y)) + 1e-24))
+        return y
+
+    def _block_(self, n):
+        np = self.np
+        sim = self.sim
+        T0 = self.t
+        horizon = (T0 + n) / float(self.sr) + LIVE_LOOKAHEAD_S
+        sim.step(horizon / self.pulse)
+        if sim.out:
+            for ev in sim.out:
+                self._voice(ev)
+            sim.out = []
+        dry = np.zeros((n, 2))
+        keep = []
+        for v in self.voices:
+            k0, y, gl, gr, ci = v
+            a = max(T0, k0)
+            b = min(T0 + n, k0 + len(y))
+            if b > a:
+                seg = y[a - k0:b - k0]
+                dry[a - T0:b - T0, 0] += gl * seg
+                dry[a - T0:b - T0, 1] += gr * seg
+            if k0 + len(y) > T0 + n:
+                keep.append(v)
+        self.voices = keep
+        self.max_voices = max(self.max_voices, len(keep))
+        y = dry
+        if self.room is not None:
+            R = self.room
+            Y = np.fft.irfft(np.fft.rfft(dry, R["nfft"], axis=0) * R["H"], R["nfft"], axis=0)
+            R["tail"][:R["nfft"]] += Y
+            wet = R["tail"][:n].copy()
+            R["tail"] = np.concatenate([R["tail"][n:], np.zeros((n, 2))])
+            y = dry * R["dry"] + wet * R["wet"]
+        y = y * self.out_gain
+        # peak limiter: instant attack, 0.5 s release, ceiling -1 dBFS
+        pk = float(np.max(np.abs(y))) if n else 0.0
+        need = min(1.0, LIVE_LIMIT / pk) if pk > 0 else 1.0
+        if need < self.lim:
+            self.lim = need
+            self.n_clip_blocks += 1
+            y = y * need
+        else:
+            rel = math.exp(-n / (0.5 * self.sr))
+            g1 = min(need, 1.0 - (1.0 - self.lim) * rel)
+            y = y * np.linspace(self.lim, g1, n, endpoint=False)[:, None]
+            self.lim = g1
+        y = np.clip(y, -1.0, 1.0)
+        self.peak_out = max(self.peak_out, float(np.max(np.abs(y))) if n else 0.0)
+        self.t += n
+        # material management
+        live_cells = set(v[4] for v in self.voices)
+        gone = sim.drop_unused(live_cells)
+        for g, ids in gone:
+            self.cv.cache = {k: v for k, v in self.cv.cache.items() if k[0] not in ids}
+            self.gen_log.append(("dropped", g, self.t / float(self.sr)))
+        self.max_cells_held = max(self.max_cells_held, len(sim.cells))
+        # gate timing
+        if self.phase == "developing" and self.t >= self.dev_end:
+            self.phase = "ready"
+            self.armed = False
+            self.above = 0
+            self.pre.clear()
+            self.message = ""
+        if self.phase == "ending" and not self.voices and all(p.state == "done" for p in self.perf):
+            self.phase = "ended"
+            self.ended = True
+        self.out_db = _db(math.sqrt(float(np.mean(y * y)) + 1e-24))
+        self._log_phase()
+        return y
+
+    # ---- what the Praat window shows -----------------------------------------
+    def status_pairs(self):
+        sim = self.sim
+        sr = float(self.sr)
+        perf_gen = ""
+        for p in self.perf:
+            if p.state == "play":
+                perf_gen += str(min(9, p.gen % 10)) if p.gen else "-"
+            elif p.state == "rest":
+                perf_gen += "r"
+            elif p.state == "done":
+                perf_gen += "x"
+            else:
+                perf_gen += "."
+        act = sum(1 for p in self.perf if p.state == "play")
+        cap = 0.0
+        if self.phase == "recording":
+            cap = min(1.0, self.rec_len / sr / self.max_cap)
+        cd = max(0.0, (self.dev_end - self.t) / sr) if (self.phase == "developing" and self.dev_end) else 0.0
+        el = (self.t - self.t_start_live) / sr if self.t_start_live is not None else 0.0
+        gens_now = sorted(set(p.gen for p in self.perf if p.state in ("play", "rest")))
+        return [("phase", self.phase), ("elapsed", "%.1f" % el), ("countdown", "%.1f" % cd),
+                ("generation", sim.newest), ("active", act), ("performers", len(self.perf)),
+                ("capture", "%.3f" % cap), ("capture_s", "%.1f" % (self.rec_len / sr if self.phase == "recording" else 0.0)),
+                ("perf_gens", perf_gen), ("gens_sounding", ",".join(str(g) for g in gens_now)),
+                ("in_db", "%.1f" % self.in_db), ("out_db", "%.1f" % self.out_db),
+                ("live_message", self.message), ("min_capture", self.min_cap),
+                ("max_capture", self.max_cap)] + self.protection_pairs()
+
+    def protection_label(self):
+        """compact indicator: off / calibrating / learning / active / performer / nopath"""
+        g = self.guard
+        if g is None:
+            return "off"
+        if self.phase == "calibrating":
+            return "calibrating"
+        if self.performer_hang > 0:
+            return "performer"
+        st = g.state()
+        if st == "idle":
+            return "active" if (g.gate.calibrated or g.ever_trusted) else "learning"
+        return st
+
+    def protection_pairs(self):
+        g = self.guard
+        if g is None:
+            return [("protection", "off"), ("guard_state", "off")]
+        acc = sum(1 for gi in self.gestures if "gen" in gi)
+        last = next((gi["contamination"] for gi in reversed(self.gestures) if "contamination" in gi), None)
+        return [("protection", self.protection), ("guard_state", self.protection_label()),
+                ("guard_detector", self.det_mode), ("guard_det_db", "%.1f" % self.det_db),
+                ("guard_on_db", "%.1f" % self.thr_on)] + g.status() + [
+                ("guard_cal_message", self.cal_msg), ("captures_accepted", acc),
+                ("captures_playback_refused", self.n_playback_refused),
+                ("last_contamination", "" if last is None else "%.2f" % last)]
+
+    def summary_lines(self):
+        L = ["seed=%d" % self.seed, "generations=%d" % self.sim.newest,
+             "gestures_refused=%d" % self.n_refused,
+             "events=%d" % self.sim.n_events, "adoptions=%d" % self.sim.adoptions,
+             "max_cells_held=%d" % self.max_cells_held, "voices_missing=%d" % self.n_missing, "max_voices=%d" % self.max_voices,
+             "limiter_blocks=%d" % self.n_clip_blocks, "peak_out_db=%.1f" % _db(self.peak_out)]
+        if self.guard is not None:
+            L += [self.guard.summary(), "calibration=" + (self.cal_msg or "none"),
+                  "captures_playback_refused=%d" % self.n_playback_refused,
+                  "red_activity_frames=%d" % self.n_red_activity]
+        for k, gi in enumerate(self.gestures):
+            L.append("gesture%d=%.1f s | %.1f s long (%.1f s sounding), ended by %s | %s%s%s" % (
+                k + 1, gi["t"], gi["dur"], gi["sounding_s"], gi["ended_by"], gi["state"],
+                (" | %d cells, %s" % (gi["cells"], gi["strategy"])) if "cells" in gi else "",
+                (" | contamination %.2f (active frames %.2f)" % (gi["contamination"], gi["contamination_active"]))
+                if "contamination" in gi else ""))
+        return L
+
+
+# ----------------------------------------------------------------------------
+# 8) LOUDSPEAKER LEAKAGE PROTECTION (v1.4.0) - Live Corpus only
+#
+# Taken from Bolero Delay Machine (EchoGate, calibration_burst, the Ring
+# output reference) and Groove Memory Delay (the transient guard's delay
+# votes against periodic playback, the no-path test); the phrase
+# acceptance of Bolero is NOT used.  What changes for Cellular Ensemble is
+# what the capture gate listens to: with protection on, every 10 ms frame
+# is judged on its RESIDUAL - the microphone minus the leakage predicted
+# from what the loudspeakers actually played (the final output: spatial
+# mix, room, output level, limiter), per band, with a margin.  GREEN starts
+# a capture only on residual activity (above the noise floor AND above the
+# model's own residual error, 'lift'); a capture ends when the residual
+# falls silent, even while the ensemble plays on.  RED frames feed the model
+# only while nothing unexplained is heard (a performer playing during RED
+# suspends adaptation); a capture also suspends it.  Before a gesture
+# becomes a generation, its contamination (the share of its microphone
+# energy the predicted leakage explains) is measured: mostly playback ->
+# refused, back to GREEN at once, the ensemble untouched.
+# The audio itself is NOT echo-cancelled: an accepted gesture keeps the
+# loudspeaker leakage that sounded with it.
+# ----------------------------------------------------------------------------
+
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def raised_cosine(n, rising=True):
+    import numpy as np
+    if n <= 0:
+        return np.zeros(0, np.float32)
+    w = 0.5 - 0.5 * np.cos(np.pi * (np.arange(n) + 0.5) / n)
+    return (w if rising else w[::-1]).astype(np.float32)
+
+
+import threading  # noqa: E402  (the Ring's lock)
+
+class Ring:
+    """Mono float32 history with the wall-clock time of its newest sample
+    (copied from bolero_delay.py: the output reference of the guard)."""
+
+    def __init__(self, sr, seconds):
+        import numpy as np
+        self.np = np
+        self.sr = sr
+        self.n = int(sr * seconds)
+        self.buf = np.zeros(self.n, np.float32)
+        self.w = 0
+        self.t_last = None
+        self.lock = threading.Lock()
+
+    def append(self, mono, t_end):
+        m = len(mono)
+        with self.lock:
+            if m >= self.n:
+                mono, m = mono[-self.n:], self.n
+            i = self.w % self.n
+            k = min(m, self.n - i)
+            self.buf[i:i + k] = mono[:k]
+            if m > k:
+                self.buf[:m - k] = mono[k:]
+            self.w += m
+            self.t_last = t_end
+
+    def segment(self, t_end, dur):
+        np = self.np
+        L = int(round(dur * self.sr))
+        out = np.zeros(max(L, 0), np.float32)
+        with self.lock:
+            if self.t_last is None or L <= 0:
+                return out
+            end = self.w - int(round((self.t_last - t_end) * self.sr))
+            start = end - L
+            lo, hi = max(start, self.w - self.n, 0), min(end, self.w)
+            if hi > lo:
+                idx = np.arange(lo, hi) % self.n
+                out[lo - start:hi - start] = self.buf[idx]
+        return out
+
+# ============================================================
+# v0.4.13 ADAPTIVE ENVELOPE GATE  (speaker-aware phrase detection)
+#   The microphone hears the performer AND the answers the engine plays.
+#   The legacy guard looked for a delayed, scaled COPY of the output in the
+#   input waveform; loudspeaker colouration, reverberation and clock drift
+#   destroy that correlation.  This gate works on BAND-POWER ENVELOPES:
+#     mic[b, t]  ~  gL[b] * L[b, t-d] + gR[b] * R[b, t-d] + gM[b] * Mid[b, t-d]
+#                   + r1[b] * decay_40ms(L+R)[b, t-d] + r2[b] * decay_120ms(...)
+#   (8 bands, 10 ms frames, 40 ms Hann windows; all coefficients >= 0).
+#   - frequency-dependent attenuation: one coefficient set per band
+#   - acoustic + device delay d: envelope cross-correlation (0-0.8 s)
+#   - reverberant energy: the two decaying terms
+#   - timing jitter / moderate drift: the reference is dilated by +-20 ms
+#     for the gate, and d is re-estimated; the engine aligns input and
+#     output by wall-clock time, so different device clocks cannot drift apart
+#   - stereo: L, R and Mid (coherent sum of a panned mono voice)
+#   What the detector receives is the level of the RESIDUAL: the input
+#   minus GATE_MARGIN_DB x the predicted leakage, per band.  A performer
+#   who adds energy that the playback does not explain (in ANY band) opens
+#   the gate; playback alone does not.  Without playback the residual IS
+#   the input (offset 0 dB): detection is exactly v0.4.12.
+#   Adaptation never learns the performer as leakage by construction:
+#   leakage is the LOWER envelope of the relation (playing only ADDS
+#   energy), fitted by asymmetric least squares (expectile, non-negative),
+#   only from frames with playback, rate-limited once the model is mature.
+#   This is NOT echo cancellation: the recorded audio is never modified.
+# ============================================================
+GATE_BANDS_HZ = (60.0, 110.0, 160.0, 220.0, 280.0, 355.0, 450.0, 560.0, 710.0, 900.0, 1120.0,
+                 1400.0, 1800.0, 2240.0, 2800.0, 3550.0, 4500.0, 5600.0, 7100.0, 9000.0,
+                 11200.0, 16000.0)   # ~1/3 octave above 220 Hz (25 Hz bins below)
+GATE_SMOOTH = 3                # frames of input averaged for the residual (30 ms)
+GATE_WIN_HOPS = 4              # analysis window = 4 detector frames (40 ms)
+GATE_MAX_DELAY_S = 0.8         # speaker -> microphone delay search (device latency included)
+GATE_FIT_S = 10.0              # the model is fitted on the last 10 s
+GATE_FIT_EVERY_S = 0.5
+GATE_MARGIN_DB = 6.0           # residual = input - margin x predicted leakage
+GATE_JITTER = 3                # frames (+-20 ms) of timing tolerance
+GATE_TAUS_S = (0.04, 0.12)     # energy decay constants of the reverberant terms
+GATE_W_POS = 0.15              # weight of frames ABOVE the prediction recorded inside a
+                               #   phrase (the performer may be playing: lower envelope)
+GATE_YOUNG_FRAMES = 100        # ... until 1 s of playback WITHOUT a phrase was seen; then
+                               #   phrase frames are not used for the model at all
+GATE_W_POS_IDLE = 0.7          # ... outside a phrase (no residual activity was detected)
+GATE_TIE = 0.1                 # prior gL = gR (relative to the data term)
+GATE_MID_RIDGE = 0.02          # prior: little coherent (Mid) leakage
+GATE_RF0_DB = -6.0             # residual floor before it has been measured: leakage - 6 dB
+GATE_RF_PCT = 97.0             # residual floor = this percentile of (residual - leakage)
+GATE_HEADROOM_DB = 3.0         # a gesture's residual must stand this far above it
+GATE_TRIM_LEAD_S = 0.4         # a phrase over playback: leading / trailing stretches
+GATE_TRIM_TAIL_S = 0.6         #   without residual activity longer than this are cut
+GATE_MATURE_FITS = 10          # after this many fits the model changes slowly
+GATE_RISE_DB = 1.0             # ... at most +1 dB per fit (2 dB / s)
+GATE_RELEASE_DB_S = 150.0     # v0.6: predicted leakage falls at most 1.5 dB / 10 ms
+GATE_CAL_FLOOR_DB = 6.0      # v0.6: prediction never below calibration - 6 dB
+GATE_FALL_DB = 3.0             # ... at most -3 dB per fit
+GATE_MIN_FIT_FRAMES = 40
+GATE_TAIL_S = 1.0              # playback counts as present this long after it stops
+GATE_NOVEL_RUN = 3             # residual frames in a row that count as activity
+GATE_NOVEL_MIN_S = 0.12        # a phrase with less residual activity is playback only
+GATE_PLAY_SHARE = 0.25         # ... if playback was present in this share of it
+GATE_SPARSE = 0.2              # ... or the activity fills less than this of its own span,
+GATE_SPARSE_MIN_S = 0.4        #   or lasts less than this in all,
+GATE_SPARSE_LEAK = 0.6         #   while this share of that span is predicted leakage
+GATE_SPAN_LEAK = 0.85          # ... or this share of the energy around that activity is
+                               #   predicted leakage (the gesture > 7.5 dB below the leakage)
+GATE_W_POS_LOCAL = 0.3         # the phrase verdict's local model: lower envelope
+GATE_LOCAL_MAX = 10.0          # ... no band more than 10 dB above the known strong bands
+CONTAM_LIGHT = 0.10            # share of the phrase energy that is predicted leakage
+CONTAM_FOLLOW = 0.25           # above: not counted by the live-level follower
+CONTAM_HEAVY = 0.50            # above: not stored in Corpus A / influence history
+
+
+class EchoGate:
+    """Multiband envelope predictor of speaker leakage + residual gate.
+    Fed once per detector frame with the microphone block and the two
+    output-channel blocks of the SAME wall-clock interval.  Owned by the
+    detect thread; the status writer reads plain attributes."""
+
+    def __init__(self, sr, hop, max_phrase_s=12.0, margin_db=GATE_MARGIN_DB):
+        import numpy as np
+        self.np = np
+        self.sr, self.hop = int(sr), int(hop)
+        self.hop_s = self.hop / float(sr)
+        self.N = GATE_WIN_HOPS * self.hop
+        self.win = np.hanning(self.N)
+        fq = np.fft.rfftfreq(self.N, 1.0 / sr)
+        top = min(GATE_BANDS_HZ[-1], 0.5 * sr)
+        self.edges = [f for f in GATE_BANDS_HZ[:-1] if f < 0.8 * top] + [top]
+        self.idx = np.searchsorted(fq, self.edges[:-1])
+        self.hi = int(np.searchsorted(fq, self.edges[-1]))
+        self.B = len(self.edges) - 1
+        self.norm = 2.0 / (self.N * float(np.sum(self.win ** 2)))
+        self.beta = 10 ** (margin_db / 10.0)
+        self.J = GATE_JITTER
+        self.Dmax = int(round(GATE_MAX_DELAY_S / self.hop_s))
+        self.fit_n = int(round(GATE_FIT_S / self.hop_s))
+        self.fit_every = max(1, int(round(GATE_FIT_EVERY_S / self.hop_s)))
+        self.H = int(round((max(GATE_FIT_S, max_phrase_s) + 10.0) / self.hop_s))
+        self.M, self.RL, self.RR, self.RM, self.E1, self.E2 = (
+            np.zeros((2 * self.H, self.B)) for _ in range(6))
+        self.LV = np.full(2 * self.H, -200.0)
+        self.PH = np.zeros(2 * self.H, bool)       # frame recorded inside a phrase
+        self.REL = np.full(2 * self.H, np.nan)     # residual - predicted leakage (dB)
+        self.rel_hist = collections.deque(maxlen=3000)   # ... of playback-only frames
+        self.rf = GATE_RF0_DB                      # residual floor rel. to the leakage
+        self.lift = -200.0
+        self.p = self.H
+        self.frames = 0
+        self.wm, self.wl, self.wr = (np.zeros(self.N) for _ in range(3))
+        self.ak = [1.0 - math.exp(-self.hop_s / t) for t in GATE_TAUS_S]
+        self.e1, self.e2 = np.zeros(self.B), np.zeros(self.B)
+        self.ref_idle = 10 ** 9
+        self.d, self.d_cand, self.d_corr = None, None, 0.0
+        self._corr_at_d = 0.0
+        self.g = np.zeros((self.B, 5))
+        self.learned = False
+        self.calibrated = False
+        self.band_seen = np.zeros(self.B, bool)
+        self.g_cal = None
+        self.cal_floor = 10 ** (-GATE_CAL_FLOOR_DB / 10.0)
+        self.ph = None
+        self.pred_db = -200.0
+        self.rel_k = 10 ** (-GATE_RELEASE_DB_S * self.hop_s / 10.0)
+        self.n_idle = 0                # frames of playback seen outside phrases
+        self.nb = np.zeros(self.B)
+        self.nb_set = False
+        self.fits = 0
+        self.since_fit = 0
+        self.coupling_db = None
+        self.playing = False
+        self.frozen = False            # the detector is inside a phrase: do not adapt
+        self.raw_db, self.leak_db, self.resid_db, self.frac = -200.0, -200.0, -200.0, 1.0
+
+    # ---------------- analysis ----------------
+    def _bands(self, x):
+        np = self.np
+        X = np.fft.rfft(x * self.win)
+        return np.add.reduceat((X.real ** 2 + X.imag ** 2)[:self.hi], self.idx) * self.norm, X
+
+    def feed(self, mic, rl, rr, quiet=False, in_phrase=False):
+        """One frame.  Returns (offset_db <= 0, playback_present): the
+        detector adds the offset to the frame level (= level of the
+        residual) and holds its noise floor while playback is present."""
+        np = self.np
+        h = self.hop
+        self.frozen = bool(in_phrase)
+        mic = np.asarray(mic, np.float64)
+        rl = np.asarray(rl, np.float64)
+        rr = np.asarray(rr, np.float64)
+        raw = 20 * math.log10(math.sqrt(float(np.mean(mic * mic)) + 1e-20) + 1e-12)
+        ref_on = len(rl) == h and len(rr) == h and \
+            max(float(np.max(np.abs(rl))), float(np.max(np.abs(rr)))) > 1e-6
+        self.ref_idle = 0 if ref_on else self.ref_idle + 1
+        for w, x in ((self.wm, mic), (self.wl, rl), (self.wr, rr)):
+            w[:-h] = w[h:].copy()
+            w[-h:] = x if len(x) == h else 0.0
+        M, _ = self._bands(self.wm)
+        if self.ref_idle <= GATE_WIN_HOPS:
+            RL, XL = self._bands(self.wl)
+            RR, XR = self._bands(self.wr)
+            Xm = 0.5 * (XL + XR)
+            RM = np.add.reduceat((Xm.real ** 2 + Xm.imag ** 2)[:self.hi], self.idx) * self.norm
+            s = RL + RR
+        else:
+            RL = RR = RM = s = np.zeros(self.B)
+        self.e1 += self.ak[0] * (s - self.e1)
+        self.e2 += self.ak[1] * (s - self.e2)
+        if self.ref_idle > 500:
+            self.e1[:] = 0.0
+            self.e2[:] = 0.0
+        p = self.p
+        self.M[p], self.RL[p], self.RR[p], self.RM[p] = M, RL, RR, RM
+        self.E1[p], self.E2[p], self.LV[p] = self.e1, self.e2, raw
+        self.PH[p] = self.frozen
+        self.p += 1
+        if self.p == 2 * self.H:
+            for a in (self.M, self.RL, self.RR, self.RM, self.E1, self.E2, self.LV, self.PH,
+                      self.REL):
+                a[:self.H] = a[self.H:]
+            self.p = self.H
+        self.frames += 1
+        tail = (self.d if self.d is not None else self.Dmax) + int(GATE_TAIL_S / self.hop_s)
+        self.playing = self.ref_idle < tail
+        if not self.playing:
+            self.ph = None
+        if quiet and not self.playing:
+            if not self.nb_set:
+                self.nb[:] = M
+                self.nb_set = True
+            else:
+                # v0.6: in dB, rising by at most 0.05 dB per frame.  A 10 ms
+                # frame can be quiet while the 40 ms band window still holds
+                # the end of a word: the linear update let one such frame
+                # lift the noise estimate by 30 dB (and the leakage that
+                # followed was then taken as "below the noise")
+                dd = 10 * np.log10(np.maximum(M, 1e-30) / np.maximum(self.nb, 1e-30))
+                step = np.where(dd < 0, 0.2 * dd, np.minimum(0.02 * dd, 0.05))
+                self.nb *= 10 ** (step / 10.0)
+        frac, leak = 1.0, 0.0
+        if self.playing and self.learned:
+            pred = self._pred_now()
+            # v0.6 release: the room keeps sounding after the loudspeakers
+            # stop - the predicted leakage decays no faster than
+            # GATE_RELEASE_DB_S (the residual of a note's end is not "new")
+            if self.ph is not None:
+                pred = np.maximum(pred, self.ph * self.rel_k)
+            self.ph = pred
+            Ms = self.M[self.p - GATE_SMOOTH:self.p].mean(axis=0)
+            # the leakage in a band cannot exceed what the microphone hears there
+            leak = float(np.minimum(pred, Ms).sum())
+            self.pred_db = 10 * math.log10(float(pred.sum()) + 1e-20)
+            tot = float(Ms.sum())
+            if tot > 1e-30:
+                frac = min(1.0, float(np.maximum(Ms - self.beta * pred, 0.0).sum()) / tot)
+        off = 10 * math.log10(max(frac, 1e-20))
+        self.raw_db, self.frac = raw, frac
+        self.leak_db = 10 * math.log10(leak + 1e-20)
+        self.resid_db = max(raw + off, -200.0)
+        # RESIDUAL FLOOR: what the model leaves over when only playback
+        # sounds (measured outside phrases and on phrases judged playback
+        # only).  A gesture must stand above it - the gate is exactly as
+        # sensitive as the prediction is good in this room, for this material.
+        self.REL[p] = np.nan
+        self.lift = -200.0
+        if leak > 4.0 * max(float(self.nb.sum()), 1e-12):
+            rel = self.resid_db - self.leak_db
+            self.REL[p] = rel
+            if not self.frozen:
+                self.rel_hist.append(rel)
+                self.n_idle += 1
+            self.lift = self.leak_db + self.rf + GATE_HEADROOM_DB
+        if self.playing:
+            self.since_fit += 1
+            if self.since_fit >= self.fit_every and not (self.frozen and self.learned):
+                # the model is not adapted while a phrase is being recorded
+                # (the performer is probably playing); it is refitted, with
+                # that phrase in view, when the phrase is judged
+                self.fit()
+        return off, self.playing, self.lift
+
+    def young(self):
+        """True until the model has seen 1 s of playback outside any phrase
+        (or in a phrase judged playback-only)."""
+        return self.n_idle < GATE_YOUNG_FRAMES
+
+    def _update_rf(self):
+        if len(self.rel_hist) >= 50:
+            self.rf = clamp(float(self.np.percentile(self.rel_hist, GATE_RF_PCT)), -20.0, 0.0)
+
+    def _pred_now(self):
+        c = self.p - 1 - self.d
+        J = self.J
+        RL = self.RL[c - J:c + J + 1].max(axis=0)
+        RR = self.RR[c - J:c + J + 1].max(axis=0)
+        RM = self.RM[c - J:c + J + 1].max(axis=0)
+
+        def pred(g):
+            return (g[:, 0] * RL + g[:, 1] * RR + g[:, 2] * RM +
+                    g[:, 3] * self.E1[c] + g[:, 4] * self.E2[c])
+        p = pred(self.g)
+        if self.g_cal is not None:
+            # v0.6: the calibrated room is a floor for the prediction (frame
+            # by frame, band by band).  Material that rarely excites a band
+            # (a sung line) lets the adaptive fit drop that band's gains -
+            # above all its reverberant terms - and the leakage of the
+            # next note there would pass as new material.
+            p = self.np.maximum(p, self.cal_floor * pred(self.g_cal))
+        return p
+
+    def _feat(self, lo, hi, mode):
+        """(n, B, 5) features of frames [lo, hi): the delayed reference,
+        dilated (mode 'max', the gate) or smoothed (mode 'mean', the fit)
+        over +-GATE_JITTER frames, and the two decaying terms."""
+        np = self.np
+        from scipy.ndimage import maximum_filter1d, uniform_filter1d
+        f = maximum_filter1d if mode == "max" else uniform_filter1d
+        d, J = self.d, self.J
+        out = np.empty((hi - lo, self.B, 5))
+        for k, R in enumerate((self.RL, self.RR, self.RM)):
+            out[:, :, k] = f(R[lo - d - J:hi - d + J], size=2 * J + 1, axis=0,
+                             mode="nearest")[J:-J]
+        out[:, :, 3] = self.E1[lo - d:hi - d]
+        out[:, :, 4] = self.E2[lo - d:hi - d]
+        return out
+
+    # ---------------- adaptation ----------------
+    def _delay(self, lo, hi):
+        """Speaker -> microphone delay in frames: cross-correlation of the
+        ONSET functions (positive changes of the band amplitude envelopes;
+        reverberation smears a level, not the moment it rises), weighted by
+        the input's band energy.  Returns (lag, correlation at that lag)."""
+        np = self.np
+        D = self.Dmax
+        A = np.sqrt(self.RL[lo - D - 1:hi] + self.RR[lo - D - 1:hi])
+        A = np.maximum(np.diff(A, axis=0), 0.0)
+        Mx = np.sqrt(np.maximum(self.M[lo - 1:hi] - self.nb, 0.0))
+        Mx = np.maximum(np.diff(Mx, axis=0), 0.0)
+        n = hi - lo
+        Mc = Mx - Mx.mean(axis=0)
+        em = (Mc * Mc).sum(axis=0)
+        if float(em.sum()) <= 1e-30:
+            return None, 0.0
+        w = em / em.sum()
+        corr = np.zeros(D + 1)
+        for lag in range(D + 1):
+            S = A[D - lag:D - lag + n]
+            Sc = S - S.mean(axis=0)
+            den = np.sqrt((Sc * Sc).sum(axis=0) * em) + 1e-30
+            corr[lag] = float((w * (Sc * Mc).sum(axis=0) / den).sum())
+        b = int(np.argmax(corr))
+        self._corr_at_d = float(corr[self.d]) if self.d is not None and self.d <= D else 0.0
+        return b, float(corr[b])
+
+    def fit(self, calibration=False, frames=None):
+        """Refit the leakage model on the recent frames with playback."""
+        np = self.np
+        from scipy.optimize import nnls
+        from scipy.ndimage import uniform_filter1d
+        self.since_fit = 0
+        J = self.J
+        k = min(self.frames - J, frames or self.fit_n, self.H - self.Dmax - 4 * J - 4)
+        lo, hi = self.p - k - J, self.p - J
+        if k < GATE_MIN_FIT_FRAMES or float(self.E2[lo - self.Dmax:hi].sum()) <= 0.0:
+            return False
+        cand, c = self._delay(lo, hi)
+        self.d_corr = c
+        if cand is not None and (c >= 0.35 or (self.d is None and c >= 0.2)
+                                 or (calibration and c >= 0.2)):
+            cand = max(J, cand)
+            if self.d is None or calibration:
+                self.d = cand
+            elif abs(cand - self.d) >= 2 and self.d_cand is not None \
+                    and abs(cand - self.d_cand) <= 1 and c >= 0.5 \
+                    and c - self._corr_at_d >= 0.15:
+                # a changed delay: seen twice, clearly, and clearly better
+                # than the current one (a held tone has no onsets to go by)
+                self.d = cand
+            self.d_cand = cand
+        if self.d is None:
+            return False
+        F = self._feat(lo, hi, "mean")
+        Y = np.maximum(uniform_filter1d(self.M[lo - J:hi + J], size=2 * J + 1, axis=0,
+                                        mode="nearest")[J:-J] - self.nb, 0.0)
+        act = F.sum(axis=(1, 2))
+        sel = act > max(1e-11, 1e-4 * float(act.max()))
+        if int(sel.sum()) < GATE_MIN_FIT_FRAMES:
+            return False
+        # frames recorded inside a phrase: while the model is young they are
+        # fitted as a lower envelope (the first answer IS a phrase); later
+        # they are NOT used at all - the performer may be in them, and a
+        # lower envelope of fluctuating leakage would drag the model down.
+        # The model then learns from playback heard outside phrases and
+        # from phrases judged playback-only (which count as idle).
+        if not self.young() and not calibration:
+            sel &= ~self.PH[lo:hi]
+            if int(sel.sum()) < GATE_MIN_FIT_FRAMES:
+                return False
+        Fs, Ys = F[sel], Y[sel]
+        wpos = np.where(self.PH[lo:hi][sel], GATE_W_POS, GATE_W_POS_IDLE)
+        if calibration:
+            wpos = np.full(len(Fs), GATE_W_POS_IDLE)
+        g_new, fitted = self._solve(Fs, Ys, wpos, self.g if self.learned else None, True)
+        # bands without playback in this window keep what they had; bands
+        # never seen take the median of the known ones (a typical gain), so
+        # the first sound with energy there is neither ignored nor inflated
+        keep = ~fitted & self.band_seen
+        g_new[keep] = self.g[keep]
+        self.band_seen |= fitted
+        if self.band_seen.any() and not self.band_seen.all():
+            g_new[~self.band_seen] = np.median(g_new[self.band_seen], axis=0)
+        pn = np.einsum("tbk,bk->b", Fs, g_new) / len(Fs)
+        if self.learned and not calibration and self.fits >= GATE_MATURE_FITS:
+            # a mature model moves slowly: the room does not change in half a
+            # second, a performer playing along with the answer does
+            po = np.einsum("tbk,bk->b", Fs, self.g) / len(Fs)
+            for b in range(self.B):
+                if fitted[b] and po[b] > 1e-30 and pn[b] > 1e-30:
+                    r = pn[b] / po[b]
+                    lim = clamp(r, 10 ** (-GATE_FALL_DB / 10.0), 10 ** (GATE_RISE_DB / 10.0))
+                    g_new[b] *= lim / r
+                    pn[b] *= lim / r
+        if self.g_cal is not None and not calibration:
+            # a calibrated model is trusted: later fits may not predict more
+            # than +3 dB above what the calibration sound measured
+            pc = np.einsum("tbk,bk->b", Fs, self.g_cal) / len(Fs)
+            for b in range(self.B):
+                if fitted[b] and pc[b] > 1e-30 and pn[b] > 2.0 * pc[b]:
+                    g_new[b] *= 2.0 * pc[b] / pn[b]
+        self.g = g_new
+        self.learned = True
+        self.fits += 1
+        self._update_rf()
+        # broadband coupling = leakage power / output power for a white,
+        # uncorrelated stereo reference (independent of what was played)
+        gm = float(np.median((0.5 * (g_new[:, 0] + g_new[:, 1]) + 0.25 * g_new[:, 2] +
+                              g_new[:, 3] + g_new[:, 4])[self.band_seen]))
+        if gm > 1e-30:
+            self.coupling_db = 10 * math.log10(gm)
+        return True
+
+    def _solve(self, Fs, Ys, wpos, g0, strict):
+        """Per band: non-negative, asymmetric least squares of the input
+        band power Ys (n, B) on the reference features Fs (n, B, 5).
+        wpos = weight of frames ABOVE the fit (scalar or (n,)); g0 = a model
+        to start the weights from.  strict = the rules of the session model:
+        a band counts as fitted only where the playback had real energy
+        (within 20 dB of its strongest band - the skirts of a tone in the
+        neighbouring bands say nothing) and its leakage rose 6 dB above the
+        microphone noise (otherwise its gain is UNKNOWN, not zero).
+        Returns (g (B, 5), fitted (B,) bool)."""
+        np = self.np
+        from scipy.optimize import nnls
+        g_new = np.zeros((self.B, 5))
+        fitted = np.zeros(self.B, bool)
+        wpos = np.broadcast_to(np.asarray(wpos, float), (len(Fs),))
+        bref = np.sqrt(np.mean(Fs[:, :, 3] ** 2, axis=0))
+        bmin = (1e-2 if strict else 1e-3) * float(bref.max())
+        for b in range(self.B):
+            A, y = Fs[:, b, :], Ys[:, b]
+            sc = np.sqrt(np.mean(A * A, axis=0))
+            ok = sc > 1e-30
+            if bref[b] <= bmin or not ok.any():
+                continue
+            if strict and float(np.percentile(y, 95)) <= 3.0 * float(self.nb[b]):
+                continue
+            fitted[b] = True
+            if float(y.max()) <= 0.0:
+                continue
+            An = A[:, ok] / sc[ok]
+            w = np.ones(len(y))
+            if g0 is not None:
+                w = np.where(y - A @ g0[b] > 0, wpos, 1.0)
+            # PRIOR for what the data cannot tell: one voice at one pan
+            # position makes L, R and Mid proportional - then both speakers
+            # are assumed to leak alike (gL = gR) and incoherently (little
+            # Mid), so the model also holds for the next voice elsewhere in
+            # the stereo image.  Weak: independent L / R material overrides it.
+            idx = np.cumsum(ok) - 1
+            reg = []
+            if ok[0] and ok[1]:
+                s0 = 0.5 * (sc[0] + sc[1])
+                r = np.zeros(int(ok.sum()))
+                r[idx[0]], r[idx[1]] = s0 / sc[0], -s0 / sc[1]
+                reg.append(r * math.sqrt(GATE_TIE * len(y)))
+            if ok[2]:
+                r = np.zeros(int(ok.sum()))
+                r[idx[2]] = math.sqrt(GATE_MID_RIDGE * len(y))
+                reg.append(r)
+            R = np.array(reg) if reg else np.zeros((0, int(ok.sum())))
+            x = np.zeros(int(ok.sum()))
+            for _ in range(4):
+                sw = np.sqrt(w)
+                x, _r = nnls(np.vstack([An * sw[:, None], R]),
+                             np.concatenate([y * sw, np.zeros(len(R))]))
+                w = np.where(y - An @ x > 0, wpos, 1.0)
+            g_new[b, ok] = x / sc[ok]
+        return g_new, fitted
+
+    def calibrate(self, frames):
+        """Fit from the calibration sound (nothing else was playing)."""
+        ok = self.fit(calibration=True, frames=frames)
+        self.calibrated = bool(ok)
+        if ok:
+            self.n_idle = max(self.n_idle, GATE_YOUNG_FRAMES)
+            self.g_cal = self.g.copy()
+            self.fits = max(self.fits, GATE_MATURE_FITS)   # trusted from the start
+        return ok
+
+    def state(self, in_phrase=False):
+        if not self.playing:
+            return "idle (no playback)"
+        if not self.learned:
+            return "learning"
+        if in_phrase or self.frac >= 0.5:
+            return "open (residual activity)"
+        return "holding (playback explained)"
+
+
+
+
+def calibration_burst(sr, level=0.3, seed=20413):
+    """v0.4.13 optional start-up calibration sound, (n, 2) float32, 1.35 s:
+    0.6 s of pulsed pink noise from the LEFT channel, 0.15 s pause, 0.6 s
+    from the RIGHT.  Irregular pulses give the delay; the two halves give
+    each speaker's own path."""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    part, gap = int(0.6 * sr), int(0.15 * sr)
+
+    def noise(n):
+        X = np.fft.rfft(rng.standard_normal(n))
+        f = np.fft.rfftfreq(n, 1.0 / sr)
+        X[(f < 60) | (f > min(16000.0, 0.45 * sr))] = 0
+        X[1:] /= np.sqrt(np.maximum(f[1:], 60.0))
+        x = np.fft.irfft(X, n)
+        return x / np.max(np.abs(x))
+
+    def pulses(n, pattern):
+        env = np.zeros(n)
+        pos, k = 0, 0
+        e = int(0.004 * sr)
+        while pos < n:
+            on, off = pattern[k % len(pattern)]
+            a, b = pos, min(n, pos + int(on * sr))
+            if b - a > 2 * e:
+                env[a:b] = 1.0
+                env[a:a + e] = raised_cosine(e, True)
+                env[b - e:b] = raised_cosine(e, False)
+            pos = b + int(off * sr)
+            k += 1
+        return env
+    out = np.zeros((2 * part + gap, 2), np.float32)
+    out[:part, 0] = level * noise(part) * pulses(part, [(0.07, 0.03), (0.05, 0.04), (0.09, 0.03),
+                                                        (0.06, 0.05), (0.08, 0.04)])
+    out[part + gap:, 1] = level * noise(part) * pulses(part, [(0.06, 0.04), (0.09, 0.03),
+                                                              (0.05, 0.05), (0.08, 0.03),
+                                                              (0.07, 0.04)])
+    return out
+
+GUARD_MARGIN_DB = 6.0         # residual = input - margin x predicted leakage (per band)
+GUARD_FRAC = 0.6              # unexplained share above which the model is not adapted
+GUARD_HANG_S = 0.25           # ... for this long after unexplained energy
+GUARD_VOTE_S = 3.0            # delay votes: onset correlation over the last 3 s ...
+GUARD_VOTE_EVERY_S = 0.5      # ... every 0.5 s
+GUARD_VOTES = 3               # ... 3 successive winners within one frame confirm a delay
+GUARD_VOTE_CORR = 0.4         # ... each with at least this correlation
+GUARD_VOTE_BETTER = 0.15      # ... and, against the current delay, this much better than it
+GUARD_VOTE_BETTER_TRUSTED = 0.3   # ... once the model is trusted: much better ...
+GUARD_VOTE_CORR_TRUSTED = 0.6     # ... and clearly correlated (reverberant rooms, held tones)
+GUARD_SETTLE_FITS = 3         # uncalibrated: fits on a confirmed delay before it is trusted
+GUARD_NOPATH_S = 4.0          # this long playing with every recent vote ...
+GUARD_NOPATH_CORR = 0.2       # ... below this correlation = no loudspeaker path heard
+GUARD_NOPATH_VOTES = 6        # ... over at least this many votes
+GUARD_LEARN_MARGIN_DB = 6.0   # model fitted but not yet trusted: the residual needs this much more
+GUARD_LEARN_RAW_DB = 10.0     # no model yet: the microphone must exceed recent playback by this
+GUARD_CONTAM_MAX = 0.6        # a capture explained this much by playback ...
+GUARD_CONTAM_MIN_S = 0.75     # ... with less than this much residual activity is refused
+GUARD_CONTAM_ACTIVE_MAX = 0.7 # ... as is one whose active frames are this much playback
+# while playback is predicted a capture starts on residual activity that the
+# model's own errors do not reach.  Measured in the simulated room (300 s of
+# playback-only GREEN per material, tonal / noisy / gliding gestures): model
+# errors at note onsets reach about the predicted leakage level for up to
+# 30-40 ms, and leakage - 4 dB for up to 120 ms:
+GUARD_ON_FAST_DB = -2.0       # residual >= predicted leakage - 2 dB ...
+GUARD_ON_FAST_FRAMES = 6      # ... for 60 ms (attacks, percussive), or
+GUARD_ON_SLOW_DB = -4.0       # residual >= predicted leakage - 4 dB ...
+GUARD_ON_SLOW_FRAMES = 20     # ... for 200 ms (soft, sustained, gradual entrances)
+GUARD_ON_BURST_DB = 6.0       # residual >= predicted leakage + 6 dB for LIVE_ON_FRAMES (30 ms):
+                              #   short percussive attacks
+GUARD_OFF_DB = -6.0           # residual below leakage - 6 dB (and the model's error) = silence
+
+
+class LeakGuard(object):
+    """EchoGate driven frame by frame by the capture gate.
+    frame() returns the frame's raw level, its residual level, the model's
+    residual error ('lift'), whether playback was present and how much of
+    the frame's band energy the predicted leakage explains."""
+
+    def __init__(self, sr, np, mode="adaptive"):
+        self.np, self.sr, self.mode = np, int(sr), mode
+        self.hop = max(1, int(round(0.01 * sr)))
+        self.hop_s = self.hop / float(sr)
+        self.gate = EchoGate(sr, self.hop, max_phrase_s=8.0, margin_db=GUARD_MARGIN_DB)
+        self.beta = 10 ** (GUARD_MARGIN_DB / 10.0)
+        self.ref_l = Ring(sr, 8.0)
+        self.ref_r = Ring(sr, 8.0)
+        self.frames = 0
+        self.hang = 0
+        self.floor = None
+        self.votes = collections.deque(maxlen=GUARD_VOTES)
+        self.recent_c = collections.deque(maxlen=GUARD_NOPATH_VOTES)
+        self.delay_ok = False
+        self.n_redelay = 0
+        self.play_frames = 0
+        self.play_raw = collections.deque(maxlen=1000)      # raw mic level while playing (10 s)
+        self.calibrated_ok = None
+        self.last = None
+        self.n_hold = 0
+        self.ever_trusted = False
+        self.last_hold = -10 ** 9
+        self.d_locked = None
+        self.n_delay_vetoed = 0
+
+    def push_out(self, y, t_end):
+        """what the loudspeakers just played (n, 2), its last sample at t_end"""
+        self.ref_l.append(self.np.asarray(y[:, 0], self.np.float32), t_end)
+        self.ref_r.append(self.np.asarray(y[:, 1], self.np.float32), t_end)
+
+    def trusted(self):
+        g = self.gate
+        return g.learned and (g.calibrated or (self.delay_ok and g.fits >= GUARD_SETTLE_FITS))
+
+    def nopath(self):
+        return (not self.gate.calibrated and not self.delay_ok and
+                self.play_frames * self.hop_s >= GUARD_NOPATH_S and
+                len(self.recent_c) >= GUARD_NOPATH_VOTES and max(self.recent_c) < GUARD_NOPATH_CORR)
+
+    def _delay_vote(self):
+        """the periodic repetitions of the ensemble alias the delay estimate:
+        short-window votes must agree (Groove Memory Delay's transient guard)"""
+        gt = self.gate
+        n = int(round(GUARD_VOTE_S / self.hop_s))
+        if gt.frames < n + gt.Dmax + 8 or not gt.playing or self.frames - self.last_hold < n + gt.Dmax:
+            return                         # the window must be free of unexplained activity
+        cand, c = gt._delay(gt.p - n - gt.J, gt.p - gt.J)
+        self.recent_c.append(0.0 if (cand is None or c is None) else float(c))
+        if cand is None or c < GUARD_VOTE_CORR:
+            return
+        cand = max(gt.J, cand)
+        # a vote against the current delay counts only if clearly better there
+        # (held tones and repeated cells give ambiguous lags)
+        need = GUARD_VOTE_BETTER if not self.trusted() else GUARD_VOTE_BETTER_TRUSTED
+        if gt.d is not None and abs(cand - gt.d) >= 2 and (c - gt._corr_at_d < need or
+                                                            (self.trusted() and c < GUARD_VOTE_CORR_TRUSTED)):
+            self.votes.clear()
+            if abs(cand - gt.d) >= 2 and gt._corr_at_d >= GUARD_VOTE_CORR:
+                self.delay_ok = True       # the current delay is itself well supported
+            return
+        self.votes.append(cand)
+        if len(self.votes) == GUARD_VOTES and max(self.votes) - min(self.votes) <= 1:
+            lag = sorted(self.votes)[GUARD_VOTES // 2]
+            if gt.d is None or abs(gt.d - lag) >= 2:
+                gt.d = lag
+                gt.d_cand = lag
+                gt.fits = 0
+                gt.learned = False
+                gt.fit()
+                self.n_redelay += 1
+            self.delay_ok = True
+            self.d_locked = gt.d
+
+    def calibrate(self, n_frames):
+        ok = self.gate.calibrate(n_frames)
+        self.calibrated_ok = bool(ok)
+        if ok:
+            self.d_locked = self.gate.d
+        return ok
+
+    def frame(self, fr, t_end, hold, recording=False):
+        """one 10 ms microphone frame whose last sample is at t_end;
+        hold = do not adapt the model (a capture is running)"""
+        np = self.np
+        gt = self.gate
+        rl = self.ref_l.segment(t_end, self.hop_s)
+        rr = self.ref_r.segment(t_end, self.hop_s)
+        raw = 20 * math.log10(math.sqrt(float(np.mean(fr * fr)) + 1e-20) + 1e-12)
+        if self.floor is None or raw < self.floor:
+            self.floor = raw
+        else:
+            self.floor += 0.02
+        quiet = raw < self.floor + 6.0
+        frozen = bool(hold) or self.hang > 0
+        if frozen:
+            self.n_hold += 1
+        if frozen:
+            # nothing is fitted (not even a first model / delay) while
+            # unexplained activity is heard: the performer is not learned
+            saved, gt.since_fit = gt.since_fit, -10 ** 9
+            self.last_hold = self.frames
+        _off, playing, lift = gt.feed(fr, rl, rr, quiet=quiet, in_phrase=frozen)
+        if frozen:
+            gt.since_fit = saved
+        if self.d_locked is not None and gt.d != self.d_locked:
+            # the delay changes only by the guard's votes (periodic material
+            # misleads a single correlation): undo the gate's own re-estimate
+            gt.d = gt.d_cand = self.d_locked
+            self.n_delay_vetoed += 1
+        pred = gt.ph.copy() if (playing and gt.learned and gt.ph is not None) else None
+        M = gt.M[gt.p - 1]
+        tot = float(M.sum())
+        expl = float(np.minimum(M, pred).sum()) if pred is not None else 0.0
+        if pred is not None and gt.frac >= GUARD_FRAC:
+            self.hang = max(self.hang, int(round(GUARD_HANG_S / self.hop_s)))
+        else:
+            self.hang = max(0, self.hang - 1)
+        if playing:
+            self.play_frames += 1
+            if not recording:
+                # level of playback as heard (only the no-model fallback uses it;
+                # it may include a performer playing in RED - that only makes the
+                # fallback more conservative, and it can never lock itself)
+                self.play_raw.append(raw)
+        self.frames += 1
+        every = max(1, int(round(GUARD_VOTE_EVERY_S / self.hop_s)))
+        if self.frames % every == 0:
+            self._delay_vote()
+        if not self.ever_trusted and self.trusted():
+            self.ever_trusted = True
+        self.last = dict(raw=raw, resid=gt.resid_db, lift=lift, playing=playing,
+                         learned=bool(gt.learned), tot=tot, expl=expl,
+                         leak_db=gt.leak_db if playing else -200.0,
+                         pred_db=gt.pred_db if (playing and gt.learned) else -200.0)
+        return self.last
+
+    def state(self):
+        """Learning / Protection Active / No loudspeaker path heard / Idle"""
+        if not self.gate.playing:
+            return "idle"
+        if self.trusted():
+            return "active"
+        if self.nopath():
+            return "nopath"
+        return "learning"
+
+    def status(self):
+        gt = self.gate
+        L = self.last or {}
+        return [("guard_state", self.state()),
+                ("guard_delay_ms", "" if gt.d is None else "%.0f" % (1000 * gt.d * gt.hop_s)),
+                ("guard_coupling_db", "" if gt.coupling_db is None else "%.1f" % gt.coupling_db),
+                ("guard_calibrated", "" if self.calibrated_ok is None else int(self.calibrated_ok)),
+                ("guard_leak_db", "%.1f" % L.get("leak_db", -200.0)),
+                ("guard_resid_db", "%.1f" % L.get("resid", -200.0))]
+
+    def summary(self):
+        gt = self.gate
+        return ("protection mode=%s trusted=%d calibrated=%s delay_ms=%s delay_reset=%d coupling_db=%s fits=%d "
+                "no_path=%d delay_vetoed=%d" % (self.mode, int(self.trusted()),
+                                "n/a" if self.calibrated_ok is None else int(self.calibrated_ok),
+                                "none" if gt.d is None else "%.0f" % (1000 * gt.d * gt.hop_s), self.n_redelay,
+                                "none" if gt.coupling_db is None else "%.1f" % gt.coupling_db, gt.fits,
+                                int(self.nopath()), self.n_delay_vetoed))
+
+
+class SimLeak(object):
+    """Simulated loudspeaker -> microphone path (NOT a real room; tests and
+    --simulate only): left / right paths 25 / 29 ms, the right one darker,
+    a 0.25 s dark reverberant tail, coupling in dB."""
+
+    def __init__(self, sr, coupling_db=-20.0, delay_s=0.025, rt=0.25, seed=5, scale=1.0):
+        import numpy as np
+        self.np = np
+        rng = np.random.default_rng(seed)
+        L = int(0.6 * sr)
+        self.L = L
+        self.nfft = 1
+        while self.nfft < L + 4096:
+            self.nfft *= 2
+        self.H = []
+        g = 10 ** (coupling_db / 20.0)
+        for dd, lp in ((delay_s, 0.0), (delay_s + 0.004, 0.6)):
+            ir = np.zeros(L)
+            k = int(dd * sr)
+            ir[k] = g
+            if lp:
+                ir[k + 1] = g * lp
+                ir[k + 2] = g * lp * lp
+            k0 = k + int(0.005 * sr)
+            n = L - k0
+            tail = rng.standard_normal(n) * 0.16 * g * np.exp(-np.arange(n) * 6.9 / (rt * sr))
+            ir[k0:] += np.convolve(tail, np.ones(6) / 6.0, "same")
+            self.H.append(np.fft.rfft(ir, self.nfft))
+        self.acc = np.zeros(self.nfft)
+        self.scale = scale
+
+    def step(self, y):
+        np = self.np
+        n = len(y)
+        Y = sum(np.fft.irfft(np.fft.rfft(y[:, ch], self.nfft) * self.H[ch], self.nfft) for ch in range(2))
+        self.acc[:n + self.L] += Y[:n + self.L] * self.scale
+        out = self.acc[:n].copy()
+        self.acc = np.concatenate([self.acc[n:], np.zeros(n)])
+        return out
+
+
+# ---- the device shell (Praat session protocol, after Bolero / GMD) -----------
+
+def _write_kv(path, pairs):
+    tmp = path + ".tmp"
+    for _ in range(50):
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                for k, v in pairs:
+                    fh.write("%s=%s\n" % (k, str(v).replace("\n", " ").replace("\r", " ")))
+                fh.write("end=1\n")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            time.sleep(0.02)
+    return False
+
+
+def resolve_device(sd, spec, kind="input"):
+    spec = (spec or "").strip()
+    if spec == "" or spec.lower() in ("default", "none"):
+        return None
+    if spec.lstrip("-").isdigit():
+        return int(spec)
+    key = "max_input_channels" if kind == "input" else "max_output_channels"
+    hits = [i for i, d in enumerate(sd.query_devices())
+            if d.get(key, 0) > 0 and spec.lower() in d["name"].lower()]
+    if not hits:
+        raise RuntimeError("no %s device matches '%s'" % (kind, spec))
+    return hits[0]
+
+
+class LiveShell(object):
+    """Audio devices, threads and the session files around LiveCorpus.
+    START / END / STOP arrive as start.request / end.request / stop.request;
+    praat_alive.txt is Praat's heartbeat."""
+
+    def __init__(self, P, session, simulate="", sim_speed=1.0, sim_out=""):
+        import threading
+        self.P, self.session = P, session
+        self.sr = int(P["sample_rate"])
+        self.eng = LiveCorpus(P, self.sr)
+        self.simulate, self.sim_speed, self.sim_out = simulate, sim_speed, sim_out
+        self.in_q = collections.deque()
+        self.out_q = collections.deque()
+        self.out_fill = 0
+        self.out_part = None
+        self.lock = threading.Lock()
+        self.state, self.message = "starting", ""
+        self.errors = self.under = self.over = 0
+        self.t0 = time.time()
+
+    def status(self, extra=()):
+        pairs = [("state", self.state), ("message", self.message), ("version", VERSION),
+                 ("heartbeat", "%.3f" % time.time()), ("underflows", self.under),
+                 ("overflows", self.over), ("errors", self.errors)]
+        pairs += self.eng.status_pairs()
+        pairs += list(extra)
+        _write_kv(os.path.join(self.session, "status.txt"), pairs)
+
+    def _in_cb(self, indata, frames, tinfo, st):
+        try:
+            if st and getattr(st, "input_overflow", False):
+                self.over += 1
+            x = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
+            if self.eng.guard is not None:
+                # wall-clock time of the block's last sample: the guard aligns
+                # microphone and loudspeaker output by time (its delay search
+                # absorbs the device latencies, 0-0.8 s)
+                self.in_q.append((x.astype("float64").copy(), time.time()))
+            else:
+                self.in_q.append(x.astype("float64").copy())
+        except Exception:                                    # noqa: BLE001
+            self.errors += 1
+
+    def _out_cb(self, outdata, frames, tinfo, st):
+        np = self.eng.np
+        try:
+            if st and getattr(st, "output_underflow", False):
+                self.under += 1
+            y = np.zeros((frames, 2))
+            k = 0
+            while k < frames:
+                if self.out_part is None:
+                    if not self.out_q:
+                        self.under += 1
+                        break
+                    self.out_part = self.out_q.popleft()
+                    self.out_pos = 0
+                m = min(frames - k, len(self.out_part) - self.out_pos)
+                y[k:k + m] = self.out_part[self.out_pos:self.out_pos + m]
+                k += m
+                self.out_pos += m
+                self.out_fill -= m
+                if self.out_pos >= len(self.out_part):
+                    self.out_part = None
+            if self.eng.guard is not None:
+                # the leakage reference: exactly what goes to the device now
+                self.eng.push_out(y, time.time())
+            if outdata.shape[1] == 1:
+                outdata[:, 0] = 0.5 * (y[:, 0] + y[:, 1])
+            else:
+                outdata[:, 0] = y[:, 0]
+                outdata[:, 1] = y[:, 1]
+                if outdata.shape[1] > 2:
+                    outdata[:, 2:] = 0
+        except Exception:                                    # noqa: BLE001
+            self.errors += 1
+            outdata[:] = 0
+
+    def _work(self):
+        """worker thread: microphone frames, analysis, mixing ahead"""
+        e = self.eng
+        while self.in_q:
+            item = self.in_q.popleft()
+            if isinstance(item, tuple):
+                e.feed(item[0], item[1])
+            else:
+                e.feed(item)
+        e.analyse_pending()
+        target = int(LIVE_BUFFER_S * self.sr)
+        while self.out_fill < target:
+            y = e.render(LIVE_BLOCK)
+            self.out_q.append(y)
+            self.out_fill += len(y)
+
+    def _requests(self):
+        s = self.session
+        for nm in ("start", "end"):
+            p = os.path.join(s, nm + ".request")
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                if nm == "start":
+                    self.eng.start()
+                else:
+                    self.eng.end()
+        if os.path.exists(os.path.join(s, "stop.request")):
+            return "stopped by the user"
+        return ""
+
+    def run(self):
+        import threading
+        e = self.eng
+        stop_ev = threading.Event()
+        streams = []
+        outs = []
+        try:
+            if not self.simulate:
+                import sounddevice as sd
+                ind = resolve_device(sd, self.P.get("in_device", ""), "input")
+                outd = resolve_device(sd, self.P.get("out_device", ""), "output")
+                info = sd.query_devices(outd) if outd is not None else sd.query_devices(kind="output")
+                och = 2 if int(info.get("max_output_channels", 2)) >= 2 else 1
+                if e.guard is not None:
+                    e.auto_ref = False         # the output callback pushes the reference
+                streams = [sd.InputStream(samplerate=self.sr, channels=1, dtype="float32", blocksize=512,
+                                          device=ind, callback=self._in_cb),
+                           sd.OutputStream(samplerate=self.sr, channels=och, dtype="float32", blocksize=512,
+                                           latency="high", device=outd, callback=self._out_cb)]
+        except Exception as ex:                              # noqa: BLE001
+            return self.finish("error", "cannot open the audio devices: %s" % ex)
+        sim_x = None
+        if self.simulate:
+            import soundfile as sf
+            sim_x, ssr = sf.read(self.simulate, dtype="float64", always_2d=True)
+            sim_x = sim_x.mean(axis=1)
+            if ssr != self.sr:
+                return self.finish("error", "the simulation file must be %d Hz" % self.sr)
+
+        def worker():
+            while not stop_ev.is_set():
+                try:
+                    with self.lock:
+                        self._work()
+                except Exception as ex:                      # noqa: BLE001
+                    self.errors += 1
+                    self.message = "engine error: %s" % ex
+                    import traceback
+                    sys.stderr.write(traceback.format_exc())
+                time.sleep(0.005)
+
+        leak = None
+        if self.simulate and self.P.get("sim_leak_db", -200.0) > -150:
+            leak = SimLeak(self.sr, self.P["sim_leak_db"])
+
+        def simulator():
+            i = 0
+            blk = 512
+            t0 = time.time()
+            while not stop_ev.is_set():
+                seg = sim_x[i:i + blk]
+                if len(seg) < blk:
+                    seg = self.eng.np.concatenate([seg, self.eng.np.zeros(blk - len(seg))])
+                with self.lock:
+                    if leak is not None:
+                        # simulated loudspeaker -> microphone path (tests only)
+                        y = e.render(blk)
+                        e.feed(seg + leak.step(y))
+                        e.analyse_pending()
+                    else:
+                        e.feed(seg)
+                        e.analyse_pending()
+                        y = e.render(blk)
+                if self.sim_out:
+                    outs.append(y)
+                i += blk
+                wait = t0 + i / float(self.sr) / max(self.sim_speed, 0.01) - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+        th = threading.Thread(target=simulator if self.simulate else worker, daemon=True)
+        try:
+            for s in streams:
+                s.start()
+            th.start()
+        except Exception as ex:                              # noqa: BLE001
+            return self.finish("error", "cannot start the audio: %s" % ex)
+        self.state = "running"
+        reason, state = "", "stopped"
+        try:
+            while True:
+                time.sleep(0.05)
+                reason = self._requests()
+                now = time.time()
+                if not reason and self.P.get("heartbeat", 1):
+                    try:
+                        beat = os.path.getmtime(os.path.join(self.session, "praat_alive.txt"))
+                    except OSError:
+                        beat = self.t0
+                    if now - beat > LIVE_HEARTBEAT_S:
+                        reason = "Praat stopped responding (no heartbeat)"
+                if not reason and e.ended:
+                    reason = "the ensemble ended (END)"
+                if not reason and self.P.get("session_minutes", 0) > 0 and now - self.t0 > 60 * self.P["session_minutes"]:
+                    reason = "session length reached"
+                if not reason and self.simulate and self.P.get("sim_seconds", 0) > 0 and \
+                        e.t / float(self.sr) >= self.P["sim_seconds"]:
+                    reason = "simulation length reached"
+                if reason:
+                    break
+                with self.lock:
+                    self.status()
+        except KeyboardInterrupt:
+            reason = "stopped (Ctrl+C)"
+        self.state, self.message = "stopping", reason
+        stop_ev.set()
+        th.join(5)
+        for s in streams:
+            try:
+                s.stop()
+                s.close()
+            except Exception:                                # noqa: BLE001
+                pass
+        if self.sim_out and outs:
+            import soundfile as sf
+            sf.write(self.sim_out, self.eng.np.concatenate(outs).astype("float32"), self.sr, subtype="FLOAT")
+        return self.finish(state, reason)
+
+    def finish(self, state, reason):
+        self.state, self.message = state, reason
+        L = ["state=" + state, "reason=" + reason, "seconds=%.1f" % (time.time() - self.t0),
+             "underflows=%d" % self.under, "overflows=%d" % self.over, "errors=%d" % self.errors]
+        L += self.eng.summary_lines()
+        try:
+            write_text(os.path.join(self.session, "summary.txt"), "\n".join(L) + "\nend=1\n")
+        except OSError:
+            pass
+        self.status()
+        return 0 if state != "error" else 1
+
+
+def live_serve(params_path):
+    """the detached engine process (--live <params.json>)"""
+    sess = os.path.dirname(os.path.abspath(params_path))
+    try:
+        sys.stderr = open(os.path.join(sess, "engine_stderr.txt"), "a", encoding="utf-8", buffering=1)
+    except OSError:
+        pass
+    _write_kv(os.path.join(sess, "status.txt"), [("state", "starting"), ("message", "Python started"),
+                                                 ("version", VERSION)])
+    try:
+        P = load_params(params_path)
+        sh = LiveShell(P, sess, simulate=P.get("simulate", ""), sim_speed=float(P.get("sim_speed", 1.0)),
+                       sim_out=P.get("sim_out", ""))
+        return sh.run()
+    except Exception as ex:                                  # noqa: BLE001
+        _write_kv(os.path.join(sess, "status.txt"), [("state", "error"),
+                                                     ("message", "%s: %s" % (type(ex).__name__, ex)),
+                                                     ("version", VERSION)])
+        sys.stderr.write(traceback.format_exc())
+        return 1
+
+
+def live_launch(params_path):
+    """start the engine as a detached process and return at once"""
+    import subprocess
+    sess = os.path.dirname(os.path.abspath(params_path))
+    argv = [sys.executable, os.path.abspath(__file__), "--live", os.path.abspath(params_path)]
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              close_fds=True, cwd=sess)
+    if sys.platform.startswith("win"):
+        kw["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000
+    else:
+        kw["start_new_session"] = True
+    try:
+        subprocess.Popen(argv, **kw)
+    except Exception as ex:                                  # noqa: BLE001
+        _write_kv(os.path.join(sess, "status.txt"), [("state", "error"),
+                                                     ("message", "cannot start the engine: %s" % ex)])
+        return 1
+    return 0
+
+
+# ----------------------------------------------------------------------------
+# 7) Live Corpus self-test (--live-test [--original <old cellular_ensemble.py>])
+#    simulated microphone, three distinguishable gestures separated by silence
+# ----------------------------------------------------------------------------
+
+def _live_gestures(sr, rng):
+    """A: a melodic phrase of harmonic tones (3.5 s, ends by silence);
+    B: noisy high-band rhythmic bursts (3 s); C: a long vowel-like glide
+    (9 s, ended by the maximum capture duration)."""
+    import numpy as np
+
+    def tone(f, d, amp=0.3):
+        t = np.arange(int(d * sr)) / sr
+        y = sum(np.sin(2 * np.pi * f * k * t) / k for k in range(1, 7)) * amp
+        e = np.minimum(1, t / 0.01) * np.exp(-t * 1.5)
+        return y * e
+    A = np.concatenate([np.concatenate([tone(f, 0.38), np.zeros(int(0.06 * sr))])
+                        for f in (220, 247, 277, 330, 294, 262, 247, 220)])
+    B = np.zeros(int(3.0 * sr))
+    for k in range(12):
+        p = int((0.05 + 0.24 * k) * sr)
+        n = int(0.09 * sr)
+        b = np.diff(rng.standard_normal(n + 1)) * np.exp(-np.arange(n) / (0.02 * sr)) * 0.25
+        B[p:p + n] += b
+    t = np.arange(int(9.0 * sr)) / sr
+    f = 180 + 120 * np.sin(2 * np.pi * 0.15 * t)
+    ph = 2 * np.pi * np.cumsum(f) / sr
+    C = (np.sin(ph) + 0.5 * np.sin(2 * ph) + 0.3 * np.sin(3 * ph)) * 0.25 * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))
+    C *= np.minimum(1, t / 0.05) * np.minimum(1, (t[-1] - t) / 0.05)
+    return A, B, C
+
+
+def _live_scene(sr, rng, onsets, burst_at=None, total=0.0):
+    import numpy as np
+    A, B, C = _live_gestures(sr, rng)
+    n = int(total * sr)
+    x = 3e-4 * rng.standard_normal(n)        # microphone noise (about -70 dBFS)
+    for g, t0 in zip((A, B, C), onsets):
+        i = int(t0 * sr)
+        x[i:i + len(g)] += g[:max(0, n - i)]
+    if burst_at is not None:
+        i = int(burst_at * sr)
+        x[i:i + int(1.5 * sr)] += 0.3 * np.sin(2 * np.pi * 440 * np.arange(int(1.5 * sr)) / sr)
+    return x, (A, B, C)
+
+
+def _live_params(**kw):
+    P = dict(DEFAULTS)
+    P.update(mode="live", seed=7, n_performers=12, tempo=120.0, subdivision=2, room=0.15,
+             live_min_capture=2.0, live_max_capture=7.0, live_min_development=15.0,
+             live_transition=10.0, live_out_db=0.0)
+    P.update(kw)
+    return P
+
+
+def live_selftest(argv):
+    import numpy as np
+    sr = 44100
+    res = []
+
+    def check(name, ok, info=""):
+        res.append(bool(ok))
+        print("%s  %s%s" % ("PASS" if ok else "FAIL", name, ("  [" + info + "]") if info else ""))
+        sys.stdout.flush()
+
+    rng = np.random.default_rng(3)
+    on = (1.0, 34.0, 62.0)
+    END_AT, TOTAL = 100.0, 125.0
+    x, (A, B, C) = _live_scene(sr, rng, on, burst_at=10.0, total=TOTAL)
+    eng = LiveCorpus(_live_params(), sr)
+    eng.start()
+    blk = 512
+    act_hist, out_env, gens_hist = [], [], []
+    t_end_req = None
+    for i in range(0, len(x), blk):
+        tt = i / float(sr)
+        if t_end_req is None and tt >= END_AT:
+            eng.end()
+            t_end_req = tt
+        eng.feed(x[i:i + blk])
+        eng.analyse_pending()
+        y = eng.render(blk)
+        out_env.append(float(np.sqrt(np.mean(y * y))))
+        if (i // blk) % 43 == 0:
+            st = dict(eng.status_pairs())
+            act_hist.append((tt, int(st["active"]), st["perf_gens"], st["phase"]))
+        if eng.ended:
+            break
+    t_stop = eng.t / float(sr)
+    G = eng.gestures
+    gen_ok = [g for g in G if "gen" in g]
+    starts = [g["t"] for g in gen_ok]
+    # 1 / 2: silence never starts a capture; each gesture starts one promptly
+    rec_starts = [a for (a, ti, ph) in eng.phase_log if ph == "recording"]
+    lat = [min(abs(r - o) for r in rec_starts) for o in on]
+    check("1-2  silence never starts a capture; each of the three gestures starts one "
+          "(the 1.5 s tone during RED is ignored)",
+          len(rec_starts) == 3 and max(lat) < 0.1 and len(gen_ok) == 3,
+          "captures started at %s s (gestures at %s; trigger latency max %.0f ms), %d generations"
+          % (", ".join("%.2f" % r for r in rec_starts), ", ".join("%.1f" % o for o in on),
+             1000 * max(lat), len(gen_ok)))
+    # 3: termination
+    ends = [g["ended_by"] for g in gen_ok]
+    durs = [g["dur"] for g in gen_ok]
+    check("3    a gesture ends after a silence (A 3.5 s, B 3.0 s) or at the maximum (C 9 s -> 7 s)",
+          ends == ["silence", "silence", "maximum duration"] and abs(durs[2] - 7.0) < 0.05
+          and 3.0 < durs[0] < 4.6 and 2.0 <= durs[1] < 4.2,
+          "durations %s s, ended by %s" % (", ".join("%.2f" % d for d in durs), ", ".join(ends)))
+    # 4 / 5: gate
+    ph = eng.phase_log
+    burst_phase = [p for (a, ti, p) in ph if a <= 10.0][-1]
+    reopen = [(a, p) for (a, ti, p) in ph if p == "ready" and a > 1.0]
+    dev = [(a, p) for (a, ti, p) in ph if p == "developing"]
+    gap = [r[0] - d[0] for d, r in zip(dev, reopen)]
+    check("4-5  RED admits nothing (the tone at 10 s falls in RED); GREEN returns after the "
+          "minimum development time (15 s)",
+          burst_phase == "developing" and len(gen_ok) == 3 and all(abs(g - 15.0) < 0.05 for g in gap[:2]),
+          "phase at 10 s: %s; RED -> GREEN after %s s" % (burst_phase, ", ".join("%.2f" % g for g in gap)))
+    # 6: continuous
+    env = np.array(out_env)
+    tb = np.arange(len(env)) * blk / float(sr)
+    first = gen_ok[0]["t"] + 1.0
+    win = []
+    for w0 in np.arange(first, END_AT, 2.0):
+        m = (tb >= w0) & (tb < w0 + 2.0)
+        win.append(_db(np.sqrt(np.mean(env[m] ** 2))) if m.any() else -200)
+    check("6    the ensemble plays without interruption from the first gesture to END, also "
+          "through the 20-30 s waits for the next gesture",
+          min(win) > -45.0, "%d windows of 2 s, quietest %.1f dBFS, loudest %.1f dBFS"
+          % (len(win), min(win), max(win)))
+    # 7 / 8 / 9 / 10: generations
+    sim = eng.sim
+    adopt2 = sorted(t * sim.pulse for (pi, g, t) in sim.adopt_log if g == 2)
+    adopt3 = sorted(t * sim.pulse for (pi, g, t) in sim.adopt_log if g == 3)
+    g2t = gen_ok[1]["t"]
+    first2 = adopt2[0] - g2t if adopt2 else 99
+    check("7    new material reaches the first performers promptly after the analysis",
+          first2 < 2.0 and gen_ok[1]["analysis_ms"] < 1000,
+          "generation 2: analysis %.0f ms, first adoption %.2f s after it" % (gen_ok[1]["analysis_ms"], first2))
+    co = [h for h in act_hist if h[0] > g2t and "1" in h[2] and "2" in h[2]]
+    check("8    previous and new generations sound together during the transition",
+          len(co) >= 3, "%d status samples (every ~0.5 s) with performers on generations 1 and 2" % len(co))
+    spread2 = adopt2[-1] - adopt2[0] if len(adopt2) > 1 else 0
+    per = len(set(round(a, 1) for a in adopt2))
+    check("9    each performer changes material at its own time (spread over the transition)",
+          len(adopt2) >= 12 and spread2 > 5.0 and per >= 8,
+          "generation 2 adopted %d times between +%.1f and +%.1f s (%d distinct times); generation 3: "
+          "+%.1f ... +%.1f s" % (len(adopt2), adopt2[0] - g2t, adopt2[-1] - g2t, per,
+                                 (adopt3[0] - gen_ok[2]["t"]) if adopt3 else -1,
+                                 (adopt3[-1] - gen_ok[2]["t"]) if adopt3 else -1))
+    drops = [(g, t) for (k, g, t) in [e for e in eng.gen_log if e[0] == "dropped"]]
+    d1 = [t for (g, t) in drops if g == 1]
+    d2 = [t for (g, t) in drops if g == 2]
+    check("10   older generations disappear once no performer uses them and their last sounds "
+          "have ended (never cut)",
+          d1 and d2 and d1[0] > adopt2[-1] - LIVE_LOOKAHEAD_S - 0.05 and d1[0] - g2t < 10.0 + 15.0
+          and eng.n_missing == 0,
+          "generation 1 released at %.1f s (generation 2 at %.1f s, its last adoption decided at "
+          "%.1f s), generation 2 at %.1f s (generation 3 at %.1f s); repetitions that found their "
+          "material gone: %d" % (d1[0] if d1 else -1, g2t, adopt2[-1] - LIVE_LOOKAHEAD_S,
+                                 d2[0] if d2 else -1, gen_ok[2]["t"], eng.n_missing))
+    # 12: END
+    after = [(t, a) for (t, a, pg, p) in act_hist if t >= END_AT]
+    acts = [a for t, a in after]
+    steps = sum(1 for k in range(1, len(acts)) if acts[k] < acts[k - 1])
+    tail = env[(tb >= END_AT)]
+    tail_db = [_db(np.sqrt(np.mean(tail[k:k + 86] ** 2))) for k in range(0, max(1, len(tail) - 86), 86)]
+    check("12   END: capture closes, performers withdraw one by one with a diminuendo, the "
+          "session ends by itself",
+          eng.ended and steps >= 4 and (t_stop - END_AT) < LIVE_END_S + 6.0 and tail_db[0] > tail_db[-1] + 10,
+          "%d performers withdrew in %d steps over %.1f s; level %.1f -> %.1f dBFS"
+          % (acts[0] if acts else 0, steps, t_stop - END_AT, tail_db[0], tail_db[-1]))
+    # 11: bounded memory with many gestures
+    P2 = _live_params(live_min_development=4.0, live_transition=3.0, seed=11)
+    e2 = LiveCorpus(P2, sr)
+    e2.start()
+    rng2 = np.random.default_rng(5)
+    A, B, Cg = _live_gestures(sr, rng2)
+    gs = [A, B, Cg[:int(4 * sr)]]
+    held, cache = [], []
+    t = 0.0
+    k = 0
+    while k < 24:
+        g = gs[k % 3]
+        seg = np.concatenate([3e-4 * rng2.standard_normal(int(1.0 * sr)), g,
+                              3e-4 * rng2.standard_normal(int(4.5 * sr))])
+        for i in range(0, len(seg), blk):
+            e2.feed(seg[i:i + blk])
+            e2.analyse_pending()
+            e2.render(blk)
+        held.append(len(e2.sim.cells))
+        cache.append(len(e2.cv.cache))
+        k += 1
+    gens_live = len(e2.sim.gens)
+    check("11   24 gestures in a row (4 s development, 3 s transition): the material held "
+          "stays bounded", e2.sim.newest >= 20 and max(held[6:]) <= 3 * max(held[:6]) and gens_live <= 3,
+          "%d generations made; cells held max %d (first gestures %d), voice cache max %d, "
+          "generations held at the end %d" % (e2.sim.newest, max(held), max(held[:6]), max(cache), gens_live))
+    # 13: STOP through the session protocol (simulated microphone, real process)
+    import tempfile
+    import subprocess
+    import soundfile as sf
+    td = tempfile.mkdtemp(prefix=TEMP_PREFIX + "test_")
+    sim_wav = os.path.join(td, "mic.wav")
+    sf.write(sim_wav, x[:int(40 * sr)].astype("float32"), sr, subtype="FLOAT")
+    pj = os.path.join(td, "params.json")
+    P3 = _live_params(simulate=sim_wav, sim_speed=4.0, heartbeat=0, out_dir=td)
+    with open(pj, "w") as fh:
+        json.dump(P3, fh)
+    t0 = time.time()
+    rc = live_launch(pj)
+    st = {}
+    state_seq = []
+    started = False
+    while time.time() - t0 < 60:
+        time.sleep(0.2)
+        try:
+            txt = read_text_any(os.path.join(td, "status.txt"))
+            st = dict(l.split("=", 1) for l in txt.splitlines() if "=" in l)
+        except Exception:                                    # noqa: BLE001
+            continue
+        if not state_seq or state_seq[-1] != st.get("state", "") + "/" + st.get("phase", ""):
+            state_seq.append(st.get("state", "") + "/" + st.get("phase", ""))
+        if st.get("state") == "running" and not started:
+            open(os.path.join(td, "start.request"), "w").write("1")
+            started = True
+        if st.get("phase") == "developing" and not os.path.exists(os.path.join(td, "stop.request")):
+            time.sleep(1.0)
+            open(os.path.join(td, "stop.request"), "w").write("1")
+        if st.get("state") in ("stopped", "error"):
+            break
+    summ = read_text_any(os.path.join(td, "summary.txt")) if os.path.exists(os.path.join(td, "summary.txt")) else ""
+    check("13   STOP (session protocol, engine process, simulated microphone): the engine "
+          "stops, writes its summary and exits",
+          rc == 0 and st.get("state") == "stopped" and "stopped by the user" in summ and "generations=1" in summ,
+          "states: %s; %.1f s" % (" -> ".join(state_seq), time.time() - t0))
+    shutil.rmtree(td, ignore_errors=True)
+    # 14: the offline modes are unchanged
+    orig = ""
+    if "--original" in argv:
+        orig = argv[argv.index("--original") + 1]
+    if orig and os.path.exists(orig):
+        same = []
+        td = tempfile.mkdtemp(prefix=TEMP_PREFIX + "cmp_")
+        wav = os.path.join(td, "corpus.wav")
+        y16 = np.clip(x[int(0.5 * sr):int(12 * sr)] * 2.0, -0.99, 0.99)
+        from scipy.io import wavfile
+        wavfile.write(wav, sr, (y16 * 32767).astype(np.int16))
+        for mode, inp in (("riley", ""), ("generative", ""), ("corpus", wav), ("adaptive", wav), ("adaptive", "")):
+            outs = []
+            for k, script in enumerate((orig, os.path.abspath(__file__))):
+                od = os.path.join(td, "%s_%d_%d" % (mode, int(bool(inp)), k))
+                os.makedirs(od)
+                Pj = dict(mode=mode, input_wav=inp, out_dir=od, seed=5, target_duration=40.0,
+                          n_cells=12, n_performers=6, room=0.2)
+                with open(os.path.join(od, "p.json"), "w") as fh:
+                    json.dump(Pj, fh)
+                subprocess.run([sys.executable, script, "--params", os.path.join(od, "p.json")],
+                               capture_output=True, timeout=600)
+                a = open(os.path.join(od, "ensemble.wav"), "rb").read() if os.path.exists(
+                    os.path.join(od, "ensemble.wav")) else b""
+                outs.append(a)
+            same.append((mode + (" + Sound" if inp else ""), bool(outs[0]) and outs[0] == outs[1]))
+        shutil.rmtree(td, ignore_errors=True)
+        check("14   the offline modes are unchanged: v1.1.0 and this engine write identical "
+              "ensemble.wav files (same seed)", all(s for _m, s in same),
+              ", ".join("%s %s" % (m, "identical" if s else "DIFFERENT") for m, s in same))
+    else:
+        print("SKIP 14  (give --original <cellular_ensemble.py v1.1.0> to compare the offline modes)")
+    print("\n%d checks, %d passed, %d failed" % (len(res), sum(res), len(res) - sum(res)))
+    print("NOTE: simulated microphone (synthetic gestures), no audio hardware; "
+          "musical evaluation is the composer's.")
+    return 0 if all(res) else 1
+
+
+# ----------------------------------------------------------------------------
+# 9) Leakage protection self-test (--leak-test [--quick]) - SIMULATED ROOM
+# ----------------------------------------------------------------------------
+
+def _leak_gestures(sr, rng):
+    """the v1.3.0 test gestures plus speech-like and a gradual entrance"""
+    import numpy as np
+    A, B, C = _live_gestures(sr, rng)
+    # speech-like: glottal pulses through moving formants, syllables + pauses
+    n = int(3.2 * sr)
+    t = np.arange(n) / sr
+    f0 = 120 + 25 * np.sin(2 * np.pi * 0.7 * t)
+    ph = np.cumsum(f0) / sr
+    src = (np.diff(np.floor(ph), prepend=0) > 0).astype(float)
+    S = np.zeros(n)
+    from scipy.signal import lfilter
+    for k0 in range(0, n, int(0.05 * sr)):
+        k1 = min(n, k0 + int(0.05 * sr))
+        seg = src[k0:k1]
+        y = np.zeros(len(seg))
+        j = k0 // int(0.05 * sr)
+        for F, bw in ((500 + 300 * math.sin(j * 0.9), 80), (1500 + 600 * math.sin(j * 0.53), 120),
+                      (2600, 160)):
+            r = math.exp(-math.pi * bw / sr)
+            a = [1, -2 * r * math.cos(2 * math.pi * F / sr), r * r]
+            y += lfilter([1 - r], a, seg)
+        S[k0:k1] = y
+    syl = np.zeros(n)
+    pos = 0.05
+    while pos < 3.0:
+        d = 0.12 + 0.12 * rng.random()
+        a, b = int(pos * sr), min(n, int((pos + d) * sr))
+        syl[a:b] = np.hanning(b - a)
+        pos += d + 0.04 + 0.12 * rng.random()
+    S = S * syl
+    S = S / (np.max(np.abs(S)) + 1e-12) * 0.3
+    # gradual entrance: a sustained tone fading in over 2 s (from -40 dB)
+    n = int(4.0 * sr)
+    t = np.arange(n) / sr
+    Gr = sum(np.sin(2 * np.pi * 196 * k * t) / k for k in range(1, 5)) * 0.2
+    Gr *= 10 ** (np.minimum(0.0, -40.0 + 20.0 * t) / 20.0) * np.minimum(1, (t[-1] - t) / 0.05)
+    return dict(tonal=A, percussive=B, glide=C[:int(5.0 * sr)], speech=S, gradual=Gr)
+
+
+class _LeakScene(object):
+    """engine + simulated room, driven block by block (render -> room -> mic)"""
+
+    def __init__(self, P, sr, room, noise=3e-4, seed=1):
+        import numpy as np
+        self.np, self.sr = np, sr
+        self.eng = LiveCorpus(P, sr)
+        self.room = room
+        self.rng = np.random.default_rng(seed)
+        self.noise = noise
+        self.blk = 1024
+        self.leak, self.perf = [], []
+        self.rec = []
+        eng = self.eng
+        if eng.guard is not None:
+            orig = eng._detector
+
+            def det(G, _o=orig):
+                r = _o(G)
+                self.rec.append((eng.tin / float(sr), eng.phase, r[0], r[1], G["leak_db"], G["raw"]))
+                return r
+            eng._detector = det
+
+    def step(self, perf_block):
+        np = self.np
+        y = self.eng.render(self.blk)
+        lk = self.room.step(y) if self.room is not None else np.zeros(self.blk)
+        self.leak.append(lk)
+        self.perf.append(perf_block)
+        self.eng.feed(perf_block + lk + self.noise * self.rng.standard_normal(self.blk))
+        self.eng.analyse_pending()
+        return y
+
+    def t(self):
+        return self.eng.tin / float(self.sr)
+
+    def leak_rms(self, seconds):
+        np = self.np
+        k = max(1, int(seconds * self.sr / self.blk))
+        x = np.concatenate(self.leak[-k:]) if self.leak else np.zeros(1)
+        return float(np.sqrt(np.mean(x * x)) + 1e-12)
+
+    def starts(self, after=0.0):
+        return [ti for (_a, ti, ph) in self.eng.phase_log if ph == "recording" and ti >= after]
+
+
+def _gesture_rms(g):
+    import numpy as np
+    fr = 441
+    e = np.array([np.mean(g[i:i + fr] ** 2) for i in range(0, len(g) - fr, fr)])
+    s = e[e > 0.1 * e.max()] if e.size else e
+    return float(np.sqrt(np.mean(s))) if s.size else 1e-12
+
+
+def leak_selftest(argv):
+    import numpy as np
+    sr = 44100
+    res = []
+    quick = "--quick" in argv
+    T_play = 60.0 if quick else 150.0
+
+    def check(name, ok, info=""):
+        res.append(bool(ok))
+        print("%s  %s%s" % ("PASS" if ok else "FAIL", name, ("  [" + info + "]") if info else ""))
+        sys.stdout.flush()
+
+    rng = np.random.default_rng(3)
+    GS = _leak_gestures(sr, rng)
+    first = GS["tonal"]
+    P0 = dict(live_min_development=15.0, live_transition=10.0)
+    print("SIMULATED ROOM ONLY (SimLeak: two loudspeaker paths, coupling, reverberant tail, "
+          "microphone noise -70 dBFS); no audio hardware.  Model constants were tuned on room "
+          "seed 5 / RT 0.25 s; the checks below use other rooms and ensemble seeds.")
+    rooms = [("room A (coupling -10 dB, 25 ms, RT 0.4 s)", dict(coupling_db=-10.0, delay_s=0.025, rt=0.4, seed=11)),
+             ("room B (coupling -25 dB, 60 ms, RT 0.15 s)", dict(coupling_db=-25.0, delay_s=0.06, rt=0.15, seed=23)),
+             ("room C (coupling -15 dB, 40 ms, RT 0.8 s)", dict(coupling_db=-15.0, delay_s=0.04, rt=0.8, seed=31))]
+    t_all = time.time()
+
+    # ---- 1 / 8 / 9: playback alone in GREEN, three rooms x three materials x two modes
+    false_starts, false_gens, total_green = 0, 0, 0.0
+    delays = {}
+    lines = []
+    cpu = []
+    for rname, rk in rooms:
+        for mat, seed in (("tonal", 21), ("percussive", 22), ("glide", 23)):
+            for mode in ("adaptive", "calibrated"):
+                P = _live_params(live_protection=mode, seed=seed, **P0)
+                sc = _LeakScene(P, sr, SimLeak(sr, **rk), seed=seed)
+                sc.eng.start()
+                g = GS[mat]
+                n_blocks = int((T_play + 25.0) * sr / sc.blk)
+                at = int(4.0 * sr)
+                t0 = time.perf_counter()
+                for b in range(n_blocks):
+                    i = b * sc.blk
+                    seg = np.zeros(sc.blk)
+                    a, bb = max(i, at), min(i + sc.blk, at + len(g))
+                    if bb > a:
+                        seg[a - i:bb - i] = g[a - at:bb - at]
+                    sc.step(seg)
+                cpu.append((time.perf_counter() - t0) / (n_blocks * sc.blk / float(sr)))
+                e = sc.eng
+                fs = sc.starts(after=8.0 + len(g) / float(sr))
+                gens = e.sim.newest
+                false_starts += len(fs)
+                false_gens += max(0, gens - 1)
+                green = sum(1 for r in sc.rec if r[1] == "ready" and r[0] > 25.0) * LIVE_FRAME_S
+                total_green += green
+                gt = e.guard.gate
+                delays[(rname, mat, mode)] = (None if gt.d is None else gt.d, e.guard.n_redelay, e.guard.trusted())
+                lines.append("%s %s %s: %d false starts in %.0f s GREEN, generations %d, delay %s ms, "
+                             "delay re-locks %d" % (rname.split(" (")[0], mat, mode, len(fs), green, gens,
+                                                     "?" if gt.d is None else "%.0f" % (10 * gt.d),
+                                                     e.guard.n_redelay))
+    for l in lines:
+        print("     " + l)
+    check("1    playback alone in GREEN never starts a capture (3 rooms x 3 materials x adaptive/"
+          "calibrated)", false_starts == 0 and false_gens == 0,
+          "%d false capture starts, %d false generations in %.0f s of GREEN with the ensemble playing"
+          % (false_starts, false_gens, total_green))
+    fsC = sum(int(l.split(": ")[1].split(" false")[0]) for l in lines if l.startswith("room C"))
+    check("8    reverberant tails do not trigger: room C (RT 0.8 s), all materials and modes", fsC == 0,
+          "%d false starts in room C" % fsC)
+    ok9 = True
+    info9 = []
+    for rname, rk in rooms:
+        true_f = rk["delay_s"] / 0.01 + 1.5      # + the 40 ms analysis window's centre offset
+        for mode in ("adaptive", "calibrated"):
+            ds = [delays[(rname, mat, mode)][0] for mat in ("tonal", "percussive", "glide")]
+            nre = [delays[(rname, mat, mode)][1] for mat in ("tonal", "percussive", "glide")]
+            good = all(d is not None and abs(d - true_f) <= GATE_JITTER for d in ds)
+            ok9 = ok9 and good
+            info9.append("%s %s: %s frames (true ~%.1f), re-locks %s" % (rname.split(" (")[0], mode, ds, true_f, nre))
+    check("9    periodic repetition does not mislock the delay: every final delay estimate lies within "
+          "the prediction's timing tolerance (+-%d frames) of the true path" % GATE_JITTER, ok9, "; ".join(info9))
+    print("     CPU (whole engine incl. protection, this machine): %.1f-%.1f %% of real time"
+          % (100 * min(cpu), 100 * max(cpu)))
+
+    # ---- 2 / 3 / 4 / 5 / 12 / 13: gestures over the playing ensemble, levels re leakage
+    levels = (10.0, 3.0, 0.0, -3.0, -6.0)
+    kinds = ("tonal", "percussive", "speech", "glide", "gradual")
+    det_tab = {}
+    term = []
+    lat = []
+    contam_true, contam_est = [], []
+    adopt_spread = []
+    false_series = []
+    for mode, rk, seed in (("adaptive", rooms[0][1], 41), ("calibrated", rooms[2][1], 42)):
+        P = _live_params(live_protection=mode, seed=seed, live_min_development=5.0, live_transition=4.0)
+        sc = _LeakScene(P, sr, SimLeak(sr, **rk), seed=seed)
+        e = sc.eng
+        e.start()
+        plan = [("first", 0.0)] + [(k, L) for L in levels for k in kinds]
+        slot = 0
+        cur = None          # (kind, level, start sample, gesture)
+        perf = np.zeros(0)
+        n_total = int((20 + 14.0 * len(plan)) * sr)
+        events = []
+        b = 0
+        next_at = int(4.0 * sr)
+        while b * sc.blk < n_total and slot <= len(plan):
+            i = b * sc.blk
+            if slot < len(plan) and i >= next_at and e.phase == "ready":
+                kind, L = plan[slot]
+                g = first if kind == "first" else GS[kind]
+                if kind != "first":
+                    g = g * (sc.leak_rms(2.0) * 10 ** (L / 20.0) / _gesture_rms(g))
+                n_before = len(e.gestures)
+                events.append(dict(kind=kind, L=L, at=i, g=g, n_before=n_before, gen_before=e.sim.newest))
+                cur = (i, g)
+                slot += 1
+                next_at = i + len(g) + int(9.0 * sr)
+            seg = np.zeros(sc.blk)
+            if cur is not None:
+                a0, g = cur
+                a, bb = max(i, a0), min(i + sc.blk, a0 + len(g))
+                if bb > a:
+                    seg[a - i:bb - i] = g[a - a0:bb - a0]
+            sc.step(seg)
+            b += 1
+        L_all = np.concatenate(sc.leak)
+        P_all = np.concatenate(sc.perf)
+        st = sc.starts()
+        in_win = []
+        for ev in events:
+            a0 = ev["at"] / float(sr)
+            a1 = a0 + len(ev["g"]) / float(sr)
+            s = [x for x in st if a0 - 0.05 <= x <= a1]
+            in_win.extend(s)
+            gi = [x for x in e.gestures[ev["n_before"]:] if "gen" in x]
+            ok = bool(s) and bool(gi)
+            det_tab[(mode, ev["kind"], ev["L"])] = ok
+            if ev["kind"] == "first":
+                continue
+            if s:
+                # latency from the first sample where the gesture is within 6 dB of its own level
+                g = ev["g"]
+                fr = 441
+                env = np.array([np.sqrt(np.mean(g[k:k + fr] ** 2)) for k in range(0, len(g) - fr, fr)])
+                on_k = int(np.argmax(env >= 0.5 * env.max()))
+                lat.append((ev["kind"], s[0] - (a0 + on_k * 0.01)))
+            if ok:
+                x = gi[0]
+                # the capture ends after the performer's last sound + the end silence
+                end_true = a0 + (len(g) - int(np.argmax(np.abs(g[::-1]) > 1e-3 * np.max(np.abs(g))))) / float(sr)
+                if x["ended_by"] == "silence":
+                    t_close = min((ti for (_a, ti, ph) in e.phase_log if ph != "recording" and ti > s[-1]),
+                                  default=None)
+                    if t_close is not None:
+                        term.append((ev["kind"], ev["L"], t_close - end_true - LIVE_END_SILENCE_S))
+                k0 = int((s[0] - LIVE_PREROLL_S) * sr)
+                k1 = k0 + int(x["dur"] * sr)
+                el = float(np.sum(L_all[k0:k1] ** 2))
+                ep = float(np.sum(P_all[k0:k1] ** 2))
+                contam_true.append((mode, x["gen"], el / (el + ep + 1e-20)))
+                contam_est.append(x["contamination"])
+        # adoption spread of the generations (transition 4 s)
+        for g_ in range(2, e.sim.newest + 1):
+            ts = [tt * e.sim.pulse for (_pi, gg, tt) in e.sim.adopt_log if gg == g_]
+            if ts:
+                adopt_spread.append(max(ts) - min(ts))
+        outside = [x for x in st if x not in in_win]
+        green_s = sum(1 for r in sc.rec if r[1] == "ready") * LIVE_FRAME_S
+        false_series.append((mode, len(outside), green_s, sum(1 for x in e.gestures if "gen" in x and
+                             not any(abs(x["t"] - x["dur"] - 0.3 - LIVE_END_SILENCE_S - v) < 1.5 for v in in_win))))
+        print("     %s / %s: %s" % (mode, rk, " ".join(("%s%+.0f:%s" % (k[:4], L, "Y" if det_tab[(mode, k, L)] else "n"))
+                                                       for L in levels for k in kinds)))
+        print("     summary: " + " | ".join(l for l in e.summary_lines() if l.startswith(("protection", "generations", "gestures_refused", "captures"))))
+    def rate(kset, Lmin):
+        v = [det_tab[(m, k, L)] for m in ("adaptive", "calibrated") for k in kset for L in levels if L >= Lmin]
+        return sum(v), len(v)
+    print("     false capture starts outside the gesture windows while the material changes every gesture: " +
+          "; ".join("%s %d in %.0f s of GREEN" % (m, k, gs) for m, k, gs, _x in false_series))
+    a, n = rate(kinds, 10.0)
+    tot_a, tot_n = rate(kinds, -6.0)
+    check("2    valid gestures over the playing ensemble start a capture and become generations "
+          "(all five kinds at +10 dB re the leakage at the microphone)", a == n,
+          "%d / %d at +10 dB; all levels %d / %d; table above (level = performer RMS re leakage RMS)"
+          % (a, n, tot_a, tot_n))
+    a3, n3 = rate(("glide", "gradual", "speech"), 3.0)
+    b3, m3 = rate(("glide", "gradual", "speech"), -6.0)
+    check("3    soft / sustained / gradual / speech-like gestures are detected at >= +3 dB re leakage",
+          a3 == n3, "%d / %d at >= +3 dB; at 0 / -3 / -6 dB: %d / %d" % (a3, n3, b3 - a3, m3 - n3))
+    a4, n4 = rate(("tonal",), 3.0)
+    p4 = [det_tab[(m, "percussive", 10.0)] for m in ("adaptive", "calibrated")]
+    lat_ok = [1000 * v for k, v in lat if 0 <= v < 1.0]
+    check("4    attacked (tonal) gestures at >= +3 dB and short percussive gestures at +10 dB are detected",
+          a4 == n4 and all(p4),
+          "tonal %d / %d; percussive at +10 dB %d / 2 (percussive at +3 ... -6 dB: %d / 8); trigger latency "
+          "median %.0f ms, max %.0f ms" % (a4, n4, sum(p4), sum(det_tab[(m, "percussive", L)] for m in
+                                                               ("adaptive", "calibrated") for L in levels[1:]),
+                                          float(np.median(lat_ok)) if lat_ok else -1, max(lat_ok) if lat_ok else -1))
+    if term:
+        te = [v for (_k, _L, v) in term]
+        check("5    the performer's silence ends the capture while the ensemble plays on",
+              abs(float(np.median(te))) < 0.1 and max(abs(v) for v in te) < 1.0 and len(term) >= 10,
+              "%d captures ended by silence; capture end - (last performer sound + the %.1f s end silence): "
+              "median %+.2f s, worst %+.2f s" % (len(term), LIVE_END_SILENCE_S,
+                                                float(np.median(te)), max(te, key=abs)))
+    # ---- 13: eight successive generations at +6 dB re leakage: leakage does not accumulate
+    P = _live_params(live_protection="adaptive", seed=45, live_min_development=5.0, live_transition=4.0)
+    sc = _LeakScene(P, sr, SimLeak(sr, **rooms[1][1]), seed=45)
+    e = sc.eng
+    e.start()
+    plan13 = [first] + [GS[k] for k in ("speech", "tonal", "glide", "speech", "tonal", "glide", "speech", "tonal")]
+    evs = []
+    cur = None
+    slot = 0
+    next_at = int(4.0 * sr)
+    for b in range(int(200 * sr / sc.blk)):
+        i = b * sc.blk
+        if slot < len(plan13) and i >= next_at and e.phase == "ready":
+            g = plan13[slot]
+            if slot:
+                g = g * (sc.leak_rms(2.0) * 10 ** (6.0 / 20.0) / _gesture_rms(g))
+            cur = (i, g)
+            evs.append(len(e.gestures))
+            slot += 1
+            next_at = i + len(g) + int(9.0 * sr)
+        seg = np.zeros(sc.blk)
+        if cur is not None:
+            a0, g = cur
+            a, bb = max(i, a0), min(i + sc.blk, a0 + len(g))
+            if bb > a:
+                seg[a - i:bb - i] = g[a - a0:bb - a0]
+        sc.step(seg)
+    L_all = np.concatenate(sc.leak)
+    P_all = np.concatenate(sc.perf)
+    st = sc.starts()
+    ct = []
+    for x in e.gestures:
+        if "gen" not in x or x["gen"] < 2:
+            continue
+        s0 = min(st, key=lambda v: abs(v - (x["t"] - x["dur"] - 0.6)))
+        k0 = int((s0 - LIVE_PREROLL_S) * sr)
+        k1 = k0 + int(x["dur"] * sr)
+        el = float(np.sum(L_all[k0:k1] ** 2))
+        ep = float(np.sum(P_all[k0:k1] ** 2))
+        ct.append(el / (el + ep + 1e-20))
+    check("13   eight successive generations (performer +6 dB re leakage): the leakage share of the "
+          "captures (simulation ground truth) stays bounded and does not grow",
+          len(ct) >= 6 and max(ct) < 0.7 and np.mean(ct[-3:]) <= np.mean(ct[:3]) + 0.1,
+          "%d generations; true leakage share per capture %s (+6 dB gives 0.2 while the performer sounds; pre-roll, pauses and the end silence carry playback only)"
+          % (e.sim.newest, ", ".join("%.2f" % v for v in ct)))
+
+    # ---- 6 / 7: activity during RED
+    P = _live_params(live_protection="adaptive", seed=51, **P0)
+    sc = _LeakScene(P, sr, SimLeak(sr, **rooms[0][1]), seed=51)
+    e = sc.eng
+    e.start()
+    red_at = []
+    n_blocks = int(150 * sr / sc.blk)
+    loud = GS["speech"] * 3.0
+    e.min_dev = 25.0
+    sched = [(4.0, first)]
+    holds0 = None
+    for b in range(n_blocks):
+        i = b * sc.blk
+        tt = i / float(sr)
+        if e.phase == "developing" and (not red_at or tt - red_at[-1] > 4.0) and len(red_at) < 3 and \
+                e.sim.newest >= 1 and e.dev_end - e.t > int((len(loud) / float(sr) + 1.5) * sr):
+            sched.append((tt, loud))
+            red_at.append(tt)
+        seg = np.zeros(sc.blk)
+        for (t0, g) in sched:
+            a0 = int(t0 * sr)
+            a, bb = max(i, a0), min(i + sc.blk, a0 + len(g))
+            if bb > a:
+                seg[a - i:bb - i] += g[a - a0:bb - a0]
+        sc.step(seg)
+    gens6 = e.sim.newest
+    st = sc.starts(after=8.0)
+    g6 = e.guard
+    check("6    performer activity during RED never creates a generation",
+          gens6 == 1 and not st and e.n_red_activity > 0,
+          "3 loud speech-like phrases during RED (+%.0f dB re leakage); generations %d, captures after "
+          "the first %d; RED frames with detected activity %d" % (
+              20 * math.log10(_gesture_rms(loud) / max(sc.leak_rms(5.0), 1e-9)), gens6, len(st), e.n_red_activity))
+    # 7: after the RED activity the model still explains playback (no false start in a long GREEN)
+    # and the next gesture is detected
+    ok7 = not st
+    extra = int(60 * sr / sc.blk)
+    g = GS["tonal"] * (sc.leak_rms(2.0) * 2.0 / _gesture_rms(GS["tonal"]))
+    at = None
+    for b in range(extra):
+        i = (n_blocks + b) * sc.blk
+        if at is None and b * sc.blk > 40 * sr and e.phase == "ready":
+            at = i
+        seg = np.zeros(sc.blk)
+        if at is not None:
+            a, bb = max(i, at), min(i + sc.blk, at + len(g))
+            if bb > a:
+                seg[a - i:bb - i] = g[a - at:bb - at]
+        sc.step(seg)
+    check("7    RED activity does not corrupt the model: adaptation was suspended while it sounded, "
+          "40 s of GREEN playback afterwards start nothing, and a +6 dB gesture is then captured",
+          ok7 and g6.n_hold > 0 and e.sim.newest == 2 and len(sc.starts(after=8.0)) == 1,
+          "frames held (not adapted) %d; generations %d; %s" % (g6.n_hold, e.sim.newest, g6.summary()))
+
+    # ---- 10: coupling and playback level change during GREEN
+    P = _live_params(live_protection="calibrated", seed=61, **P0)
+    room = SimLeak(sr, **rooms[1][1])
+    sc = _LeakScene(P, sr, room, seed=61)
+    e = sc.eng
+    e.start()
+    n_blocks = int(200 * sr / sc.blk)
+    marks = {}
+    for b in range(n_blocks):
+        i = b * sc.blk
+        tt = i / float(sr)
+        if tt >= 60 and "c+6" not in marks:
+            room.scale = 10 ** (3.0 / 20.0)
+            marks["c+6"] = tt
+        if tt >= 110 and "c-6" not in marks:
+            room.scale = 10 ** (-3.0 / 20.0)
+            marks["c-6"] = tt
+        if tt >= 140 and "out-6" not in marks:
+            e.out_gain *= 0.5
+            marks["out-6"] = tt
+        seg = np.zeros(sc.blk)
+        a0 = int(4.0 * sr)
+        a, bb = max(i, a0), min(i + sc.blk, a0 + len(first))
+        if bb > a:
+            seg[a - i:bb - i] = first[a - a0:bb - a0]
+        sc.step(seg)
+    st10 = sc.starts(after=10.0)
+    # then: a gesture at 0 dB is still detected after the changes
+    g = GS["speech"] * (sc.leak_rms(2.0) * 2.0 / _gesture_rms(GS["speech"]))
+    at = n_blocks * sc.blk + int(1.0 * sr)
+    for b in range(int(15 * sr / sc.blk)):
+        i = (n_blocks + b) * sc.blk
+        seg = np.zeros(sc.blk)
+        a, bb = max(i, at), min(i + sc.blk, at + len(g))
+        if bb > a:
+            seg[a - i:bb - i] = g[a - at:bb - at]
+        sc.step(seg)
+    check("10   coupling +3 dB, then -3 dB (from the calibration), then output level -6 dB during GREEN: no false capture, "
+          "and a +6 dB gesture is still captured afterwards",
+          not st10 and e.sim.newest == 2,
+          "false starts %d; generations %d; %s" % (len(st10), e.sim.newest, e.guard.summary()))
+
+    # ---- 11: a capture of playback only is refused without touching the ensemble
+    P = _live_params(live_protection="adaptive", seed=71, **P0)
+    sc = _LeakScene(P, sr, SimLeak(sr, **rooms[0][1]), seed=71)
+    e = sc.eng
+    e.start()
+    click = 0.3 * np.sign(np.sin(2 * np.pi * 900 * np.arange(int(0.06 * sr)) / sr))
+    outs = []
+    t_click = None
+    phases_after = []
+    n_blocks = int(70 * sr / sc.blk)
+    for b in range(n_blocks):
+        i = b * sc.blk
+        tt = i / float(sr)
+        seg = np.zeros(sc.blk)
+        a0 = int(4.0 * sr)
+        a, bb = max(i, a0), min(i + sc.blk, a0 + len(first))
+        if bb > a:
+            seg[a - i:bb - i] = first[a - a0:bb - a0]
+        if t_click is None and tt > 40 and e.phase == "ready":
+            t_click = tt
+            snap = (e.sim.newest, dict((k, v["n"]) for k, v in e.sim.gens.items()), len(e.sim.cells))
+        if t_click is not None:
+            a0 = int(t_click * sr)
+            a, bb = max(i, a0), min(i + sc.blk, a0 + len(click))
+            if bb > a:
+                seg[a - i:bb - i] += click[a - a0:bb - a0]
+        y = sc.step(seg)
+        outs.append(float(np.sqrt(np.mean(y * y))))
+        if t_click is not None and tt > t_click:
+            phases_after.append(e.phase)
+    refused = [x for x in e.gestures if x["state"].startswith("refused")]
+    after = (e.sim.newest, dict((k, v["n"]) for k, v in e.sim.gens.items()), len(e.sim.cells))
+    k = int(t_click * sr / sc.blk)
+    win = outs[k - 40:k + 200]
+    check("11   a capture of (almost only) playback is refused: GREEN again at once, no development, "
+          "material unchanged, the ensemble plays on",
+          len(refused) >= 1 and "developing" not in phases_after and after[0] == snap[0] and
+          after[1] == snap[1] and min(win) > 1e-3,
+          "a 60 ms click opened a capture; %s; generations %d -> %d; quietest output block around it %.1f dBFS"
+          % ("; ".join("%s, contamination %.2f (active %.2f), %.1f s sounding" % (x["state"], x["contamination"], x.get("contamination_active", 0), x["sounding_s"])
+                       for x in refused), snap[0], after[0], 20 * math.log10(min(win) + 1e-12)))
+
+    # ---- 12: gradual adoption (protected mode)
+    check("12   accepted gestures enter through the gradual transition (adoptions spread over the "
+          "transition time, not all at once)",
+          len(adopt_spread) >= 5 and float(np.median(adopt_spread)) >= 2.0,
+          "%d generations; adoption spread (first to last performer) median %.1f s, min %.1f s "
+          "(transition 4 s)" % (len(adopt_spread), float(np.median(adopt_spread)) if adopt_spread else 0,
+                                min(adopt_spread) if adopt_spread else 0))
+
+    # ---- 14: weak or absent coupling
+    out14 = []
+    ok14 = True
+    for cdb in (-45.0, -200.0):
+        P = _live_params(live_protection="adaptive", seed=81, **P0)
+        sc = _LeakScene(P, sr, SimLeak(sr, coupling_db=cdb, delay_s=0.03, rt=0.3, seed=7) if cdb > -150 else None, seed=81)
+        e = sc.eng
+        e.start()
+        sched = [(4.0, first), (40.0, GS["speech"] * 0.3), (70.0, GS["glide"] * 0.3)]
+        for b in range(int(95 * sr / sc.blk)):
+            i = b * sc.blk
+            seg = np.zeros(sc.blk)
+            for (t0, g) in sched:
+                a0 = int(t0 * sr)
+                a, bb = max(i, a0), min(i + sc.blk, a0 + len(g))
+                if bb > a:
+                    seg[a - i:bb - i] += g[a - a0:bb - a0]
+            sc.step(seg)
+        ok14 = ok14 and e.sim.newest == 3
+        out14.append("coupling %s: generations %d, guard state at the end '%s'" % (
+            "absent" if cdb < -150 else "%.0f dB" % cdb, e.sim.newest, e.protection_label()))
+    check("14   weak or absent coupling does not block gestures (three gestures -> three generations)",
+          ok14, "; ".join(out14))
+
+    # ---- 15: Off = v1.3.0 (same decisions and the same output samples)
+    orig = ""
+    if "--original13" in argv:
+        orig = argv[argv.index("--original13") + 1]
+    if orig and os.path.exists(orig):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ce13", orig)
+        m13 = importlib.util.module_from_spec(spec)
+        sys_argv = sys.argv
+        spec.loader.exec_module(m13)
+        sys.argv = sys_argv
+        x, _abc = _live_scene(sr, np.random.default_rng(3), (1.0, 34.0, 62.0), burst_at=10.0, total=110.0)
+        outs = []
+        logs = []
+        for mod in (m13, sys.modules[__name__]):
+            Pm = mod._live_params()
+            eng = mod.LiveCorpus(Pm, sr)
+            eng.start()
+            ys = []
+            for i in range(0, len(x), 512):
+                if i == int(100 * sr) // 512 * 512:
+                    eng.end()
+                eng.feed(x[i:i + 512])
+                eng.analyse_pending()
+                ys.append(eng.render(512))
+            outs.append(np.concatenate(ys))
+            logs.append([(round(a, 4), round(b, 4), p) for (a, b, p) in eng.phase_log])
+        check("15   Feedback protection Off = v1.3.0: identical phase log and identical output samples "
+              "(110 s, three gestures, a tone during RED, END)",
+              logs[0] == logs[1] and outs[0].shape == outs[1].shape and np.array_equal(outs[0], outs[1]),
+              "max |difference| %.3g over %d samples" % (float(np.max(np.abs(outs[0] - outs[1]))) if outs[0].shape == outs[1].shape else -1, len(outs[0])))
+    else:
+        print("SKIP 15  (give --original13 <cellular_ensemble.py v1.3.0>)")
+
+    # ---- 16: offline modes unchanged (vs v1.3.0 file)
+    if orig and os.path.exists(orig):
+        import tempfile
+        import subprocess
+        from scipy.io import wavfile
+        td = tempfile.mkdtemp(prefix=TEMP_PREFIX + "cmp_")
+        wav = os.path.join(td, "corpus.wav")
+        xs = _live_scene(sr, np.random.default_rng(3), (1.0, 34.0, 62.0), total=12.0)[0]
+        wavfile.write(wav, sr, (np.clip(xs[int(0.5 * sr):] * 2.0, -0.99, 0.99) * 32767).astype(np.int16))
+        same = []
+        for mode, inp in (("riley", ""), ("generative", ""), ("corpus", wav), ("adaptive", wav), ("adaptive", "")):
+            bufs = []
+            for k, script in enumerate((orig, os.path.abspath(__file__))):
+                od = os.path.join(td, "%s_%d_%d" % (mode, int(bool(inp)), k))
+                os.makedirs(od)
+                with open(os.path.join(od, "p.json"), "w") as fh:
+                    json.dump(dict(mode=mode, input_wav=inp, out_dir=od, seed=5, target_duration=40.0,
+                                   n_cells=12, n_performers=6, room=0.2), fh)
+                subprocess.run([sys.executable, script, "--params", os.path.join(od, "p.json")],
+                               capture_output=True, timeout=600)
+                fp = os.path.join(od, "ensemble.wav")
+                bufs.append(open(fp, "rb").read() if os.path.exists(fp) else b"")
+            same.append((mode + (" + Sound" if inp else ""), bool(bufs[0]) and bufs[0] == bufs[1]))
+        shutil.rmtree(td, ignore_errors=True)
+        check("16   offline modes unchanged: v1.3.0 and v1.4.0 write identical ensemble.wav files",
+              all(s for _m, s in same), ", ".join("%s %s" % (m, "identical" if s else "DIFFERENT") for m, s in same))
+    else:
+        print("SKIP 16  (give --original13 <cellular_ensemble.py v1.3.0>)")
+
+    # ---- 17: END and STOP with protection on
+    ok17 = []
+    for where in ("calibrating", "recording", "developing"):
+        P = _live_params(live_protection="calibrated", seed=91, **P0)
+        sc = _LeakScene(P, sr, SimLeak(sr, **rooms[0][1]), seed=91)
+        e = sc.eng
+        e.start()
+        ended_req = False
+        b = 0
+        gens_at_end = None
+        while b < int(80 * sr / sc.blk) and not e.ended:
+            i = b * sc.blk
+            tt = i / float(sr)
+            if ended_req is False and e.phase == where and (where != "recording" or e.rec_len > sr):
+                e.end()
+                ended_req = tt
+            seg = np.zeros(sc.blk)
+            a0 = int(4.0 * sr)
+            a, bb = max(i, a0), min(i + sc.blk, a0 + len(first))
+            if bb > a:
+                seg[a - i:bb - i] = first[a - a0:bb - a0]
+            sc.step(seg)
+            b += 1
+        ok17.append((where, ended_req is not False and e.ended and e.phase == "ended",
+                     (b * sc.blk / float(sr) - (ended_req or 0.0))))
+    # STOP through the process protocol with protection + simulated leakage
+    import tempfile
+    import soundfile as sf
+    td = tempfile.mkdtemp(prefix=TEMP_PREFIX + "test_")
+    sim_wav = os.path.join(td, "mic.wav")
+    xs = np.zeros(int(40 * sr))
+    xs[int(5 * sr):int(5 * sr) + len(first)] = first
+    xs += 3e-4 * np.random.default_rng(1).standard_normal(len(xs))
+    sf.write(sim_wav, xs.astype("float32"), sr, subtype="FLOAT")
+    pj = os.path.join(td, "params.json")
+    with open(pj, "w") as fh:
+        json.dump(_live_params(simulate=sim_wav, sim_speed=4.0, heartbeat=0, out_dir=td,
+                               live_protection="calibrated", sim_leak_db=-15.0), fh)
+    t0 = time.time()
+    rc = live_launch(pj)
+    st = {}
+    seq = []
+    started = False
+    while time.time() - t0 < 60:
+        time.sleep(0.2)
+        try:
+            st = dict(l.split("=", 1) for l in read_text_any(os.path.join(td, "status.txt")).splitlines() if "=" in l)
+        except Exception:                                    # noqa: BLE001
+            continue
+        tag = st.get("state", "") + "/" + st.get("phase", "") + "/" + st.get("guard_state", "")
+        if not seq or seq[-1] != tag:
+            seq.append(tag)
+        if st.get("state") == "running" and not started:
+            open(os.path.join(td, "start.request"), "w").write("1")
+            started = True
+        if st.get("phase") == "developing" and not os.path.exists(os.path.join(td, "stop.request")):
+            time.sleep(1.0)
+            open(os.path.join(td, "stop.request"), "w").write("1")
+        if st.get("state") in ("stopped", "error"):
+            break
+    summ = read_text_any(os.path.join(td, "summary.txt")) if os.path.exists(os.path.join(td, "summary.txt")) else ""
+    shutil.rmtree(td, ignore_errors=True)
+    check("17   END (during calibration, capture, development) and STOP (engine process, protection on) are safe",
+          all(o for _w, o, _d in ok17) and rc == 0 and st.get("state") == "stopped" and "generations=1" in summ
+          and "calibrated: delay" in summ,
+          "; ".join("END in %s: ended after %.1f s" % (w, d) for w, o, d in ok17) +
+          "; STOP: " + " -> ".join(seq) + " | " + " ".join(l for l in summ.splitlines()
+                                                              if l.startswith(("reason", "generations", "calibration"))))
+    print("\n%d checks, %d passed, %d failed  (%.0f s)" % (len(res), sum(res), len(res) - sum(res), time.time() - t_all))
+    print("NOTE: simulated room and synthetic gestures only; no loudspeaker / microphone hardware.")
+    return 0 if all(res) else 1
+
+
 def main(argv):
     if len(argv) >= 3 and argv[1] == "--probe":
         missing = check_dependencies()
@@ -2409,6 +5606,26 @@ def main(argv):
             return 0
         print("Missing Python packages: " + ", ".join(missing))
         return 2
+    if len(argv) >= 3 and argv[1] == "--probe-live":
+        missing = check_dependencies()
+        for name in ("sounddevice",):
+            try:
+                __import__(name)
+            except Exception:
+                missing.append(name)
+        if not missing:
+            write_text(argv[2], "ok " + VERSION + "\n")
+            return 0
+        print("Missing Python packages: " + ", ".join(missing))
+        return 2
+    if len(argv) >= 3 and argv[1] == "--live-launch":
+        return live_launch(argv[2])
+    if len(argv) >= 3 and argv[1] == "--live":
+        return live_serve(argv[2])
+    if len(argv) >= 2 and argv[1] == "--leak-test":
+        return leak_selftest(argv)
+    if len(argv) >= 2 and argv[1] == "--live-test":
+        return live_selftest(argv[2:])
     if len(argv) >= 3 and argv[1] == "--cleanup":
         target = os.path.abspath(argv[2])
         if os.path.basename(target.rstrip("/\\")).startswith(TEMP_PREFIX) and os.path.isdir(target):
@@ -2442,7 +5659,8 @@ def main(argv):
                 pass
             print("ERROR: " + msg)
             return 1
-    print("Usage: cellular_ensemble.py --params <file.json> | --probe <marker> | --cleanup <folder>")
+    print("Usage: cellular_ensemble.py --params <file.json> | --probe <marker> | --cleanup <folder>\n"
+          "       --live-launch <params.json> | --live <params.json> | --probe-live <marker> | --live-test")
     return 64
 
 
