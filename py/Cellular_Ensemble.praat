@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.4.0 (2026)
+# Version: 1.4.1 (2026)
 # Category: Hybrid Systems
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
@@ -61,9 +61,19 @@
 # duration, number of performers/cells, seed, pulse on/off, output level,
 # stems, visualization or playback.
 #
+# Changelog v1.4.1 (2026) - interface only (engine 1.4.0 unchanged):
+#   - The six Live Corpus performance settings are in the main form
+#     (Minimum / Maximum capture, Minimum development, Material transition,
+#     Feedback protection, Output level); the form's Standards restores them.
+#   - The Live page is now "Live audio settings": input / output device and
+#     sample rate only (its Standards restores those).
+#   - Three levels of control: main form = compositional decisions and
+#     performance conditions; detailed parameters = the ensemble's inner
+#     behaviour; Live audio settings = audio infrastructure.
+#
 # Changelog v1.4.0 (2026) - Live Corpus loudspeaker leakage protection
 # (engine 1.4.0):
-#   - NEW "Feedback protection" on the Live Corpus page: Off (headphones;
+#   - NEW "Feedback protection" setting: Off (headphones;
 #     exactly the v1.3.0 behaviour), Adaptive, Calibrated. Musical engine,
 #     capture protocol, transitions, spatial behaviour, END / STOP and all
 #     offline modes are unchanged.
@@ -220,6 +230,16 @@ form Cellular Ensemble - Collective Minimalism Engine
         option A#/Bb
         option B
     integer Random_seed 42
+    comment === Live Corpus (used only in Live Corpus mode) ===
+    positive Minimum_capture_s 2.0
+    positive Maximum_capture_s 7.0
+    real Minimum_development_s 15.0
+    real Material_transition_s 10.0
+    optionmenu Feedback_protection 1
+        option Off - headphones
+        option Adaptive
+        option Calibrated (noise burst at START)
+    real Output_level_dB 0.0
     comment === Output ===
     optionmenu Audible_pulse 1
         option Mode default (on for synthesis, off for audio)
@@ -865,46 +885,37 @@ if edit_detailed_parameters or presetFamily[preset] = 4
     endPause: "Run", 1
 endif
 
-# Live Corpus: its own short page (always shown); Standards = its defaults
+# Live Corpus: the musical / performance settings are in the main form;
+# this short page holds only the audio infrastructure (Standards = its defaults)
 isLiveMode = opMode = 5
-procedure liveStandards
-    minimum_capture_s = 2.0
-    maximum_capture_s = 7.0
-    minimum_development_s = 15.0
-    material_transition_s = 10.0
-    output_level_dB = 0.0
-    feedback_protection = 1
+procedure liveAudioStandards
     input_device$ = "default"
     output_device$ = "default"
+    synthesis_sample_rate = 1
 endproc
 if isLiveMode
     if praatVersion < 6434
         exitScript: "Live Corpus needs Praat 6.4.34 or newer (clock, sleep, Demo window input)." + newline$
             ... + "This is Praat " + praatVersion$ + "."
     endif
-    @liveStandards
+    input_device$ = "default"
+    output_device$ = "default"
     lv = 2
     while lv = 2
-        beginPause: "Cellular Ensemble - Live Corpus (" + presetName$[preset] + ")"
-            comment: "Loudspeakers: choose Adaptive or Calibrated protection. Off = headphones (as v1.3.0)."
-            comment: "GREEN: play a gesture of about 2-7 s (it starts the capture). RED: the ensemble develops it."
-            positive: "Minimum_capture_s", fixed$ (minimum_capture_s, 1)
-            positive: "Maximum_capture_s", fixed$ (maximum_capture_s, 1)
-            real: "Minimum_development_s", fixed$ (minimum_development_s, 1)
-            real: "Material_transition_s", fixed$ (material_transition_s, 1)
-            comment: "(about how long the ensemble takes to move to a new gesture's material)"
-            real: "Output_level_dB", fixed$ (output_level_dB, 1)
-            optionmenu: "Feedback_protection", feedback_protection
-                option: "Off (headphones)"
-                option: "Adaptive"
-                option: "Calibrated (noise burst at START)"
+        beginPause: "Cellular Ensemble - Live audio settings"
+            comment: "Audio devices: a device name or a part of it, or 'default'."
             sentence: "Input_device", input_device$
             sentence: "Output_device", output_device$
+            optionmenu: "Synthesis_sample_rate", synthesis_sample_rate
+                option: "44100 Hz"
+                option: "48000 Hz"
+                option: "96000 Hz"
+            comment: if feedback_protection = 1 then "Protection Off: use headphones." else "Loudspeakers: protection " + if feedback_protection = 2 then "Adaptive." else "Calibrated - stay silent during the burst at START." fi fi
         lv = endPause: "Cancel", "Standards", "Continue", 3, 1
         if lv = 1
             exitScript: "Cancelled."
         elsif lv = 2
-            @liveStandards
+            @liveAudioStandards
         endif
     endwhile
     if minimum_capture_s < 0.5 or minimum_capture_s > maximum_capture_s or maximum_capture_s > 30
@@ -1050,7 +1061,7 @@ modeTag$ = modeKey$[opMode]
 presetTag$ = replace$(presetName$[preset], " ", "_", 0)
 presetTag$ = replace$(presetTag$, "-", "_", 0)
 
-writeInfoLine: "=== Cellular Ensemble - Collective Minimalism Engine v1.4.0 ==="
+writeInfoLine: "=== Cellular Ensemble - Collective Minimalism Engine v1.4.1 ==="
 familyName$[1] = "Audio Corpus"
 familyName$[2] = "Adaptive Audio"
 familyName$[3] = "Synthesis"
