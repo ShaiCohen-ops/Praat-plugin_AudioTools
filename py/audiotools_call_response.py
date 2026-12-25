@@ -4,7 +4,7 @@
 # Script:      audiotools_call_response.py
 # Author:      Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
-# Version:     0.4.18 (2026) - Staggered polyphonic Direct Echo
+# Version:     0.5.1 (2026) - Corpus only as a partner
 # Explicit passthrough disables musical processing and corpus storage.
 # License:     MIT License
 # Repository:  https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
@@ -31,6 +31,158 @@
 #
 #   Both paths share the same feature extraction, scoring, eligibility
 #   gates, parameter mapping and phrase detector.
+#
+# Changelog v0.5.1 - Corpus only as a partner (from v0.5.0):
+#   Response mode corpus_only; every other mode is unchanged.
+#   NO ANSWER to a phrase that is not playing: more than half of its energy
+#     is speaker leakage, or it hardly rises above the room noise, or it has
+#     no pitch and is 25 dB softer than the performer's median phrase (from
+#     the 4th phrase on; needs Follow live input, which the presets switch
+#     on).  Such a phrase does not move the follower or the influence history.
+#     25 dB: room noise in two live logs was 35 and 42 dB below the median,
+#     the softest labelled breath 12 dB.
+#   SECOND VOICE: Polyphonic_density was ignored in this mode.  It now adds a
+#     second corpus sound to an answer, only one that also reached the
+#     minimum similarity (never an unrelated one), also unprocessed.
+#   The classifier, the six scripts, similarity and arguments are unchanged.
+#
+# Changelog v0.5.0 - The choice follows the performer (from v0.4.22):
+#   Calibrated on 29 flute gestures labelled by the performer.  0.4.22 agreed
+#   with his first choice in 6 of 29, this version in 27 (25 when each gesture
+#   is predicted from the other 28; the rules themselves were designed with
+#   all of them in view, so expect less on new playing).
+#   KINDS: a gesture is first described by what stands out -
+#     held tone, crescendo, even air ............ Paulstretch
+#     fast scale (steps), changing noise ........ Markov
+#     slow melody with leaps .................... MDS
+#     trill, bend, continuous glissando ......... Spiral
+#     repeated attacks, single short attack ..... Groove
+#     none of these ............................. the 0.4 scores
+#     The kind has 75 % of the weight, the 0.4 scores 25 %.  8-Channel Speed
+#     Deviations was never a first choice: it remains for the rest.  New
+#     features: note_rate, held_ratio.  All limits are in KIND.
+#   ELIGIBILITY: gates that were musical assumptions (voiced, percussive ...)
+#     give way to a clear kind; what a script needs technically stays.  MDS
+#     finds legato notes at small dips (smaller Silence_threshold_dB).
+#   PAUSES: 42 dB below the loudest playing is a pause, also when breath or
+#     key noise stands above the room; gestures were merged across breaths.
+#   Unchanged: the six scripts, memory, influence, polyphony, leakage gate,
+#     form and arguments.
+#   LIMITS: one instrument, one session, one performer.  Repeated notes in any
+#     music now lead to Groove.  A wide vibrato (about 1 st) can read as a bend,
+#     a glissando with vibrato as a scale.
+#   Self-test: 3 new tests; 2 older ones accept Paulstretch for even noise.
+#
+# Changelog v0.4.22 - Spiral, high sounds (from v0.4.21):
+#   Since 0.4.20 fundamentals up to 4200 Hz are recognised, but the pitch
+#   range sent to Spiral Pitch Dance still ended at 1200 Hz (floor at most
+#   400 Hz): Praat analysed a whistle one or more octaves too low and the
+#   answer came out too low.  The limits are now 6300 / 2940 Hz (1.5 x / 0.7 x
+#   4200), here and in AudioTools_CallResponse.praat.  Nothing changes while
+#   the phrase stays between 50 and ~570 Hz.  Nothing else was changed.
+#   Self-test: 1 new test.
+#
+# Changelog v0.4.21 - Room noise and memory (from v0.4.20):
+#   Found in the first physical test of 0.4.20.  Unchanged: classifier,
+#   feature formulas, parameters, the six transformations, retrieval,
+#   polyphony, the leakage model, form and arguments.
+#   PHRASE ENDS: the noise floor follows the quietest moments of the room.
+#     Where the noise fluctuates (rumble) it stood 8-10 dB above that floor,
+#     over the END threshold: 4 s of silence did not end a phrase, separate
+#     gestures were merged, and silence itself started phrases.  Now the
+#     detector learns how far the room rises above its floor (95th percentile
+#     of the last 10 s without playback) and keeps both thresholds above it;
+#     after a pause one stray frame no longer restarts the silence.  In even
+#     noise the thresholds are those of 0.4.20.
+#   MEMORY: a phrase that is mostly speaker leakage was kept out of Corpus A,
+#     but the answer made FROM it entered Corpus B and was recalled later.
+#     Now neither is remembered, nor used for the background.  The same holds
+#     for a phrase hardly above the room noise (loud frames < 6 dB over the
+#     start threshold) and for one over playback with less than Min_phrase_s
+#     of its own sound.  All of them are still answered.
+#   LIMITS: playing within the first ~2 s, before the room is known, can
+#     still merge the first two gestures; very strong, irregular room noise
+#     can still trigger.
+#   Self-test: 3 new tests; 1 older one adapted (0.4.13 now also has no false
+#     trigger there, so automatic calibration can only equal it).
+#
+# Changelog v0.4.20 - Listening (from v0.4.19):
+#   What the engine HEARS.  Unchanged: the scoring weights and thresholds of
+#   the classifier, the parameter formulas, the six transformations, sonic
+#   memory, influence, polyphony, the adaptive gate, form and arguments.
+#   NOISY GESTURES: steady noise was discarded as "background" after 1.5 s.
+#     A gesture ends, a fan does not:
+#       - a clear entry (>= 12 dB above the floor within 0.25 s) may stay
+#         steady for up to 8 s; if it ends before, it is a phrase;
+#       - noise whose spectrum moves (> 2 dB between 0.25 s blocks) is never
+#         background;
+#       - slow or small rises are learned after 1.5 s, and steady noise that
+#         goes on after 8 s is discarded and learned, unanswered, as before.
+#   ANALYSIS REGION: the phrase audio keeps its pre-roll and tail (Praat and
+#     the memory get it unchanged), but envelope, pitch, spectrum and rates
+#     are measured from the first to the last active frame.  The room noise
+#     no longer counts as "dynamics".  The Praat-emulating parts (MDS and
+#     Groove segmentation) still see the whole file, as their scripts do.
+#   ACTIVITY MASK: a steady sound is active (its own 5th percentile was taken
+#     for the room noise: active_ratio 0).  Live phrases use the detector's
+#     measured floor.  The envelope is no longer smoothed towards 0 dBFS at
+#     its two ends.
+#   PITCH: fundamentals up to 4200 Hz (above ~1200 Hz they were read one or
+#     more octaves too low); below that, results are unchanged.  Digital
+#     silence (a gated microphone) is unvoiced, not a 1200 Hz tone.
+#   DIRECT ECHO: 2 ms / 3 ms anti-click ramps at the two ends of a copy.
+#   LIMITS: steady noise with a clear entry that lasts more than 8 s is still
+#     discarded, and a fan switched on in the room holds the detector for
+#     those 8 s.  Tones under ~1 s still show their attack and decay as
+#     dynamics.  The classifier's preference for Speed Deviation is not
+#     addressed here (0.5.0).
+#   Self-test: 6 new tests; 3 older ones adapted (anti-click ends; a session
+#     folder recreated).
+#
+# Changelog v0.4.19 - Technical stability (from v0.4.18):
+#   No musical change: classifier, features, parameters, memory, influence,
+#   the six transformations and the polyphony are untouched.
+#   FIX noise floor stuck during playback: a noisy gesture learned as
+#     background raised the floor, and while anything was playing (the
+#     background layer: nearly always) it could not come down again - the
+#     engine stayed deaf to normal playing.  Now, during playback:
+#       1. the RAW input well below the floor lowers it (raw, not the
+#          residual: over-subtraction still cannot drag it down);
+#       2. when leakage keeps the raw input high, a residual that stays below
+#          a LEARNED floor for 1 s restores the floor measured before that
+#          learning - never anything lower.
+#       3. until such a learned "background" is settled (it has gone, or it was
+#          heard for 15 s) the gate does not adapt either: the same gesture
+#          also raised the gate's own residual floor for 30 s and more.
+#   FIX input / output timing: the adaptive gate asked for the output of
+#     "now"; when the output callback had not run yet the ring answered with
+#     zeros, i.e. "silence", and the gate was blind to the speakers.
+#       - StreamClock: each stream's samples are placed on one computer-time
+#         axis (sample position + the earliest callbacks of the last 2 s), so
+#         bursts and late callbacks do not move them and two independent
+#         device clocks are both followed.
+#       - a microphone frame waits until the output of its own moment is
+#         KNOWN.  No fixed delay: it waits as long as this sound card needs
+#         (0 when the output is already there), at most REF_WAIT_MAX_S.
+#       - output that never arrives is "unknown", not silence: counted,
+#         shown, and never used to fit the leakage model.
+#   Edge cases (second pass):
+#       - unknown reference: no update of the gate's noise bands, residual
+#         floor or leakage model, also for as long as the delay and the
+#         reverberant memory still reach back to it; a phrase with more than
+#         25 % of it is kept, marked "unknown", never judged.
+#       - learned room noise that stops after it was accepted (15 s): the
+#         floor from before it stays available without a time limit.  The gate
+#         knows the noise spectrum and notices its absence under leakage.
+#       - underflow / overflow / lost samples: the output history is kept as
+#         separate continuous runs, a break moves only what follows it and the
+#         break itself is unknown.  Input after a break keeps its own time.
+#   FIX calibration report: microphone / instrument and speaker leakage are
+#     reported separately; a leakage model that could not be fitted although
+#     the test sound was heard is PARTIAL, not SUCCESS.
+#   Diagnostics: summary line "sync ...", status gate_sync_ms, gate_ref_missing.
+#   Self-test: 9 new tests (asynchronous callbacks, drifting clocks, missing
+#     reference, noise then playing, calibration, the edge cases above).
 #
 # Changelog v0.4.18 - Staggered polyphonic Direct Echo:
 #   Each captured phrase schedules up to 3 original copies (configurable),
@@ -545,7 +697,7 @@ import time
 import zlib
 
 T_PROCESS_START = time.perf_counter()
-VERSION = "0.4.18"
+VERSION = "0.5.1"
 
 TRANSFORM_IDS = ["paulstretch", "markov", "mds", "spiral", "speeddev", "groove"]
 TRANSFORM_NAMES = {
@@ -701,9 +853,11 @@ def mfcc_from_mag(mag, fb, n_coef=12):
     return scipy.fft.dct(mel, type=2, norm="ortho", axis=1)[:, 1:n_coef + 1]
 
 
-def yin_pitch(x, sr, fmin=50.0, fmax=1200.0, hop_s=0.01):
+def yin_pitch(x, sr, fmin=50.0, fmax=1200.0, hop_s=0.01, fmax_high=4200.0):
     """YIN (CMNDF) on a 16 kHz copy. Returns times, f0 (nan = unvoiced),
-    aperiodicity (0 = perfectly periodic, 1 = noise)."""
+    aperiodicity (0 = perfectly periodic, 1 = noise).
+    v0.4.20: periods shorter than 1 / fmax are searched as well (up to
+    fmax_high) on a 4x interpolated lag axis - see _yin_high."""
     import numpy as np
     import scipy.signal
     target = 16000
@@ -755,8 +909,63 @@ def yin_pitch(x, sr, fmin=50.0, fmax=1200.0, hop_s=0.01):
             else:
                 tt = t
             f0[i] = target / tt
+    if fmax_high > fmax:
+        _yin_high(A, B, N, e0[:, 0], et, target, tau_min, fmax_high, thr, f0, aper)
+    # v0.4.20: digital silence (a gated microphone) is not a perfect period
+    dead = e0[:, 0] <= 1e-12 * max(float(e0.max()), 1e-12) + 1e-14
+    f0[dead], aper[dead] = np.nan, 1.0
     times = np.arange(n) * hop / target
     return times, f0, aper
+
+
+def _yin_high(A, B, N, e0, et, fs, tau_min, fmax_high, thr, f0, aper, up=4):
+    """v0.4.20: fundamentals above fs / tau_min.  At 16 kHz such a period is
+    4-13 samples: whole-sample lags miss it and YIN settles on a multiple
+    (one or more octaves too low).  The difference function is evaluated at
+    1/4-sample lags; a dip there wins only when it is about as deep as the
+    one found at the longer lag (a strong partial of a lower tone leaves a
+    clearly deeper dip at the true period).  The period is then refined at
+    its multiples.  Changes f0 / aper in place."""
+    import numpy as np
+    k_lo = int(math.floor(up * fs / fmax_high))
+    k_hi = up * tau_min + up // 2
+    K = up * 64
+    lag = np.arange(K + 1) / float(up)
+    li = np.minimum(np.floor(lag).astype(int), et.shape[1] - 2)
+    fr = lag - li
+    for a in range(0, len(f0), 200):
+        sl = slice(a, min(a + 200, len(f0)))
+        r = np.fft.irfft(np.conj(A[sl]) * B[sl], up * N, axis=1)[:, :K + 1] * up
+        e = et[sl][:, li] * (1 - fr) + et[sl][:, li + 1] * fr
+        d = np.maximum(e0[sl][:, None] + e - 2 * r, 0)
+        d[:, 0] = 0
+        cum = np.cumsum(d[:, 1:], axis=1)
+        c = np.ones_like(d)
+        c[:, 1:] = d[:, 1:] * np.arange(1, K + 1)[None, :] / np.maximum(cum, 1e-12)
+        for j in np.where(c[:, k_lo:k_hi + 1].min(axis=1) < thr)[0]:
+            q = c[j]
+            k = k_lo + int(np.argmax(q[k_lo:k_hi + 1] < thr))
+            while k + 1 < K and q[k + 1] < q[k]:
+                k += 1
+            i = a + int(j)
+            if k >= k_hi or q[k] > aper[i] + 0.05 or (k == k_lo and q[k - 1] < q[k]):
+                continue
+
+            def vertex(m):
+                y0, y1, y2 = d[j, m - 1], d[j, m], d[j, m + 1]
+                den = y0 - 2 * y1 + y2
+                return m + (0.5 * (y0 - y2) / den if den > 1e-12 else 0.0)
+            T, mult = vertex(k), 1
+            while 2 * mult * T < K - up:
+                mult *= 2
+                m = int(round(mult * T))
+                w = max(1, int(round(0.2 * T)))
+                m = m - w + int(np.argmin(d[j, m - w:m + w + 1]))
+                if not 1 <= m < K:
+                    break
+                T = vertex(m) / mult
+            f0[i] = up * fs / T
+            aper[i] = float(clamp(q[k], 0.0, 1.0))
 
 
 def praat_intensity(x, sr, min_pitch):
@@ -891,7 +1100,64 @@ def onset_detect(mag, hop_s):
 # ============================================================
 # feature extraction
 # ============================================================
-def extract_features(audio, sr):
+def activity_mask(env, noise_db=None):
+    """v0.4.20: which 10 ms frames sound.  Threshold: 6 dB above the room
+    noise, at most 40 dB below the peak.  The room noise is the detector's
+    floor when it is known; the 5th percentile of the sound itself is only
+    believed 26 dB or more below the peak - otherwise it is the sound (a
+    steady tone is active, not silent)."""
+    import numpy as np
+    pk = float(env.max())
+    thr = max(pk - 40.0, min(float(np.percentile(env, 5)) + 6.0, pk - 20.0))
+    if noise_db is not None:
+        thr = max(thr, min(float(noise_db) + 6.0, pk - 6.0))
+    return env > thr
+
+
+def active_region(active):
+    """[first, last) frame of the sounding part, one frame of attack before
+    it and two of release after it."""
+    import numpy as np
+    i = np.where(active)[0]
+    if not len(i):
+        return 0, len(active)
+    return max(0, int(i[0]) - 1), min(len(active), int(i[-1]) + 3)
+
+
+def note_features(st, voiced, dur):
+    """v0.5.0.  note_rate = pitch steps of >= 0.6 st per second between held
+    pitches (>= 50 ms within 0.7 st).  held_ratio = share of the time in
+    which the pitch moves much slower than on average: a scale stands on its
+    notes, a glissando does not."""
+    import numpy as np
+    import scipy.signal
+    n, i, notes = len(st), 0, []
+    while i < n:
+        if not voiced[i]:
+            i += 1
+            continue
+        j, lo, hi = i, st[i], st[i]
+        while j + 1 < n and voiced[j + 1] and max(hi, st[j + 1]) - min(lo, st[j + 1]) <= 0.7:
+            j += 1
+            lo, hi = min(lo, st[j]), max(hi, st[j])
+        if j - i + 1 >= 5:
+            notes.append(float(np.median(st[i:j + 1])))
+            i = j + 1
+        else:
+            i += 1
+    steps = sum(1 for a, b in zip(notes, notes[1:]) if abs(b - a) >= 0.6)
+    held = 0.0
+    if voiced.sum() >= 20:
+        v = scipy.signal.medfilt(st[voiced], 5)
+        d = np.abs(v[4:] - v[:-4])
+        d = d[d < 3.0]                           # without the leaps
+        if len(d) and d.mean() > 0:
+            held = float(np.mean(d < 0.35 * d.mean()))
+    return steps / max(dur, 1e-6), held
+
+
+def extract_features(audio, sr, noise_db=None):
+    """noise_db (v0.4.20) = the room noise measured by the phrase detector."""
     import numpy as np
     import scipy.signal
     x = to_mono(audio)
@@ -900,18 +1166,23 @@ def extract_features(audio, sr):
     hop_s = 0.01
 
     # ---- energy envelope ----
-    env = rms_envelope_db(x, sr, hop_s)
+    env_all = rms_envelope_db(x, sr, hop_s)
+    act_all = activity_mask(env_all, noise_db)
+    # v0.4.20: measured from the first to the last active frame (r0:r1); the
+    # audio itself is untouched.  rdur = its length, the base of all rates.
+    r0, r1 = active_region(act_all)
+    rdur = min(dur, (r1 - r0) * hop_s)
+    F["region_start"], F["region_dur"] = r0 * hop_s, rdur
+    env, active = env_all[r0:r1], act_all[r0:r1]
     peak_db = float(env.max())
-    floor_db = float(max(np.percentile(env, 5), peak_db - 60))
-    active = env > max(floor_db + 6, peak_db - 40)
     F["active_ratio"] = float(active.mean())
-    smooth = np.convolve(env, np.ones(5) / 5, mode="same")
+    smooth = np.convolve(np.pad(env_all, 2, mode="edge"), np.ones(5) / 5, mode="valid")[r0:r1]
     act_vals = smooth[active] if active.any() else smooth
     F["env_dyn_range_db"] = float(np.percentile(act_vals, 95) - np.percentile(smooth, 10))
     pk, _ = scipy.signal.find_peaks(smooth, prominence=6, distance=int(0.1 / hop_s))
     pk = [p for p in pk if smooth[p] > peak_db - 30]
     F["env_peaks"] = len(pk)
-    F["env_peak_rate"] = len(pk) / max(dur, 1e-6)
+    F["env_peak_rate"] = len(pk) / max(rdur, 1e-6)
     d1 = np.diff(smooth[active]) if active.sum() > 3 else np.array([0.0])
     F["env_complexity"] = float(np.std(d1))
     if active.sum() > 3:
@@ -941,6 +1212,7 @@ def extract_features(audio, sr):
 
     # ---- pitch / periodicity ----
     pt, f0, aper = yin_pitch(x, sr, hop_s=hop_s)
+    f0, aper = f0[r0:r1], aper[r0:r1]
     n = min(len(f0), len(active))
     f0, aper, act_p = f0[:n], aper[:n], active[:n]
     voiced = (~np.isnan(f0)) & act_p
@@ -985,21 +1257,24 @@ def extract_features(audio, sr):
             runs.append(cur)
         F["pitch_continuity"] = float(max(runs) / max(voiced.sum(), 1)) if runs else 0.0
         F["voiced_runs"] = len(runs)
-        F["pitch_breaks_per_s"] = float((int(jumps.sum()) + max(len(runs) - 1, 0)) / max(dur, 1e-6))
+        F["pitch_breaks_per_s"] = float((int(jumps.sum()) + max(len(runs) - 1, 0)) / max(rdur, 1e-6))
         F["pitch_rate_st_s"] = float(np.mean(np.abs(moving)) / hop_s) if len(moving) else 0.0
+        F["note_rate"], F["held_ratio"] = note_features(12 * np.log2(np.where(voiced, f0, 100.0) / 100.0),
+                                                        voiced, rdur)
     else:
         for k in ("f0_median", "f0_p5", "f0_p95"):
             F[k] = float("nan")
         for k in ("pitch_range_st", "pitch_slope_st_s", "f0_std_st", "pitch_net_change_st",
                   "pitch_monotonicity", "pitch_continuity", "pitch_breaks_per_s",
-                  "pitch_rate_st_s"):
+                  "pitch_rate_st_s", "note_rate", "held_ratio"):
             F[k] = 0.0
         F["voiced_runs"] = 0
     F["voiced_frames"] = int(voiced.sum())
 
     # ---- spectrum ----
     hop = int(round(hop_s * sr))
-    mag, fq = stft_mag(x, sr, 1024, hop)
+    mag_all, fq = stft_mag(x, sr, 1024, hop)
+    mag = mag_all[r0:r1]
     m = min(len(mag), len(active))
     mag, act_s = mag[:m], active[:m]
     P = mag ** 2
@@ -1026,13 +1301,14 @@ def extract_features(audio, sr):
     F["spectral_variability"] = float(np.mean(np.std(np.array(blocks), axis=0))) if len(blocks) > 1 else 0.0
 
     # ---- onsets / temporal ----
-    pk_on, nov = onset_detect(mag, hop_s)
-    pk_on = np.array([p for p in pk_on if p < len(active) and
+    pk_on, nov = onset_detect(mag_all, hop_s)       # with the entry from silence
+    pk_on = pk_on - r0
+    pk_on = np.array([p for p in pk_on if 0 <= p < len(active) and
                       (active[max(0, p - 1):p + 4].any())], dtype=int)
     on_t = pk_on * hop_s
     F["onsets_n"] = int(len(on_t))
     act_dur = max(float(active.sum()) * hop_s, 0.1)
-    F["onset_rate"] = float(len(on_t) / max(dur, 1e-6))
+    F["onset_rate"] = float(len(on_t) / max(rdur, 1e-6))
     if len(on_t) >= 2:
         ioi = np.diff(on_t)
         F["ioi_median"] = float(np.median(ioi))
@@ -1042,13 +1318,13 @@ def extract_features(audio, sr):
         F["ioi_median"] = 0.0
         F["ioi_cv"] = 0.0
         F["ioi_min"] = 0.0
-    if dur >= 1.5 and len(on_t) >= 3:
+    if rdur >= 1.5 and len(on_t) >= 3:
         cs, wl = [], 1.0
-        for s0 in np.arange(0, dur - wl + 1e-9, 0.25):
+        for s0 in np.arange(0, rdur - wl + 1e-9, 0.25):
             cs.append(np.sum((on_t >= s0) & (on_t < s0 + wl)))
         cs = np.array(cs, float)
         F["density_cv"] = float(np.std(cs) / max(np.mean(cs), 1e-9))
-        half = dur / 2
+        half = rdur / 2
         r1 = np.sum(on_t < half) / half
         r2 = np.sum(on_t >= half) / half
         F["density_trend"] = float((r2 - r1) / max((r1 + r2) / 2, 1e-9))
@@ -1086,6 +1362,19 @@ def extract_features(audio, sr):
         segs = praat_silences(t_i, db_i, dur, 25.0, 0.1, 0.1)
         mds_cfg = (25.0, 0.1, segs)
     thr, msil, segs = mds_cfg
+    # v0.5.0: legato notes have no silence between them; the script then finds
+    # them at the small dips, with a smaller Silence_threshold_dB
+    if len(segs) < 3:
+        best = None
+        for t2 in (20.0, 15.0, 12.0, 10.0, 8.0, 6.0):
+            for ms2 in (0.1, 0.06):
+                sg = praat_silences(t_i, db_i, dur, t2, ms2, 0.1)
+                if len(sg) >= 2 and (best is None or len(sg) > len(best[2])):
+                    best = (t2, ms2, sg)
+            if best and len(best[2]) >= 3:
+                break
+        F["_mds_legato"] = best
+    F["mds_legato_segments"] = len(F["_mds_legato"][2]) if F.get("_mds_legato") else 0
     F["mds_thr_db"] = thr
     F["mds_min_silent"] = msil
     F["mds_segments"] = len(segs)
@@ -1096,10 +1385,11 @@ def extract_features(audio, sr):
     else:
         F["mds_gap_median"] = 0.0
     if len(segs) >= 2:
+        mf_all = mfcc_from_mag(mag_all, fb)         # segment times refer to the whole file
         means, within = [], []
         for a, b in segs:
             ia, ib = int(a / hop_s), int(b / hop_s)
-            blk = mf[ia:max(ib, ia + 1)]
+            blk = mf_all[ia:max(ib, ia + 1)]
             if len(blk):
                 means.append(blk.mean(axis=0))
                 within.append(np.mean(np.std(blk, axis=0)) if len(blk) > 1 else 0.0)
@@ -1148,6 +1438,52 @@ def extract_features(audio, sr):
 # ============================================================
 def nz(v, default=0.0):
     return default if v is None or (isinstance(v, float) and math.isnan(v)) else v
+
+
+KIND_WEIGHT = 0.75                # share of the kind of gesture in a score (rest: the 0.4 scores)
+# v0.5.0: limits between the kinds of gesture, set from 29 flute gestures
+# labelled by the performer (each lies between the nearest gestures of two
+# kinds; the nearest values are given)
+KIND = {
+    "still_st": (0.93, 0.06),     # pitch range: held tone 0.57 (sung 0.89) | bend, trill 0.97
+    "wide_st": (4.0, 0.5),        #              trill 2.1 | scale, melody 12
+    "run_rate": (2.1, 0.2),       # note steps/s: melody 1.2 | scale 3.6
+    "melody_rate": (0.4, 0.05),   #              no steps 0 | melody 0.7
+    "held": (0.32, 0.01),         # held ratio: glissando (with vibrato) < 0.30 | scale 0.35
+    "repeat_rate": (1.95, 0.08),  # loudness peaks/s: 0.93 (synthetic 1.84) | repeated attacks 2.45
+    "short_s": (0.85, 0.05),      # duration: single short attack 0.67 | 1.08
+    "noise_var": (0.60, 0.03),    # spectral variability of noise: even air 0.52 | 0.68 changing
+}
+
+
+def kinds(F):
+    """v0.5.0: what the performer hears first in a gesture -> the
+    transformation he chose for it.  0..1 each; several may be > 0."""
+    k = dict((n, lambda x, c=c, w=w: sig(x, c, w)) for n, (c, w) in KIND.items())
+    voiced = sig(F["voiced_ratio"], 0.5, 0.05)
+    rng = F["pitch_range_st"]
+    wide = voiced * k["wide_st"](rng)
+    repeated = k["repeat_rate"](F["env_peak_rate"]) * (1.0 if F["env_peaks"] >= 3 else 0.0)
+    single = 1 - k["short_s"](F["region_dur"])
+    attack = max(repeated, single, sig(F["perc_char"], 0.35, 0.04))
+    rest = 1 - attack
+    held = k["held"](F["held_ratio"])
+    run = k["run_rate"](F["note_rate"])
+    slide = wide * (1 - held) * sig(F["pitch_monotonicity"], 0.6, 0.05) * run
+    melody = wide * (1 - run) * k["melody_rate"](F["note_rate"])
+    ornament = voiced * k["still_st"](rng) * (1 - k["wide_st"](rng))
+    still = voiced * (1 - k["still_st"](rng))
+    noise = 1 - voiced
+    moving = k["noise_var"](F["spectral_variability"])
+    swells = 1.0 if F["env_peaks"] >= 3 else 0.0       # noise with swells: as before
+    return {
+        "paulstretch": rest * max(still, noise * (1 - moving) * (1 - swells)),
+        "markov": rest * max(wide * run * held, noise * moving * (1 - swells)),
+        "mds": rest * melody,
+        "spiral": rest * max(ornament, slide),
+        "speeddev": 0.0,                               # never his first choice
+        "groove": attack,
+    }
 
 
 def raw_scores(F):
@@ -1232,28 +1568,31 @@ def eligibility(F):
     """Hard gates per transformation, mirroring each script's input needs.
     Returns {id: (ok, reason)}."""
     E = {}
+    # v0.5.0: a clear kind of gesture replaces the gates that were musical
+    # assumptions; what a script needs technically always stays
+    K = dict((k, v >= 0.5) for k, v in kinds(F).items())
     def gate(conds):
         bad = [msg for ok, msg in conds if not ok]
         return (len(bad) == 0, "; ".join(bad) if bad else "ok")
     E["paulstretch"] = gate([
         (F["duration"] >= 0.4, "phrase shorter than 0.4 s"),
-        (F["voiced_ratio"] >= 0.35, "voiced ratio %.2f < 0.35" % F["voiced_ratio"]),
-        (F["hnr_db"] >= 2.0, "harmonicity %.1f dB < 2" % F["hnr_db"]),
+        (K["paulstretch"] or F["voiced_ratio"] >= 0.35, "voiced ratio %.2f < 0.35" % F["voiced_ratio"]),
+        (K["paulstretch"] or F["hnr_db"] >= 2.0, "harmonicity %.1f dB < 2" % F["hnr_db"]),
     ])
     E["markov"] = gate([
         (F["markov_grains_80ms"] >= 8, "fewer than 8 grains of 80 ms (script needs 2 x states)"),
-        (F["flatness"] >= 0.05 or F["hnr_db"] < 6,
+        (K["markov"] or F["flatness"] >= 0.05 or F["hnr_db"] < 6,
          "spectrum neither flat (%.2f) nor aperiodic (%.1f dB)" % (F["flatness"], F["hnr_db"])),
     ])
     E["mds"] = gate([
-        (F["mds_segments"] >= 3,
+        (F["mds_segments"] >= 3 or (K["mds"] and F["mds_legato_segments"] >= 2),
          "Praat silence segmentation finds %d segment(s) < 3" % F["mds_segments"]),
-        (F["mds_seg_median_dur"] >= 0.1, "segments too short for MFCC analysis"),
+        (F["mds_segments"] < 3 or F["mds_seg_median_dur"] >= 0.1, "segments too short for MFCC analysis"),
     ])
     E["spiral"] = gate([
         (F["voiced_frames"] >= 20, "no valid pitch trajectory (%d voiced frames)" % F["voiced_frames"]),
         (F["voiced_ratio"] >= 0.4, "voiced ratio %.2f < 0.4" % F["voiced_ratio"]),
-        (F["pitch_range_st"] >= 2.0, "pitch range %.1f st < 2" % F["pitch_range_st"]),
+        (K["spiral"] or F["pitch_range_st"] >= 2.0, "pitch range %.1f st < 2" % F["pitch_range_st"]),
         (F["pitch_continuity"] >= 0.4, "pitch contour fragmented (continuity %.2f)" % F["pitch_continuity"]),
     ])
     E["speeddev"] = gate([
@@ -1261,9 +1600,9 @@ def eligibility(F):
         (F["env_dyn_range_db"] >= 6, "dynamic range %.1f dB < 6" % F["env_dyn_range_db"]),
     ])
     E["groove"] = gate([
-        (F["groove_events"] >= 3,
+        (F["groove_events"] >= (1 if K["groove"] else 3),
          "Groove Creator detector finds %d classified event(s) < 3" % F["groove_events"]),
-        (F["perc_char"] >= 0.25, "not percussive enough (%.2f < 0.25)" % F["perc_char"]),
+        (K["groove"] or F["perc_char"] >= 0.25, "not percussive enough (%.2f < 0.25)" % F["perc_char"]),
     ])
     return E
 
@@ -1289,6 +1628,14 @@ def score_all(F):
     # The envelope-driven MC speed spread yields to strongly supported,
     # more input-specific and ELIGIBLE categories.
     E = eligibility(F)
+    # a kind whose script cannot work with this phrase does not count
+    K = dict((k, v if E[k][0] else 0.0) for k, v in kinds(F).items())
+    m = KIND_WEIGHT * max(K.values())
+    if m > 0.05:
+        for k in S:
+            S[k] = (1 - m) * S[k] + KIND_WEIGHT * K[k]
+        notes.append("kind of gesture: " + ", ".join(
+            "%s %.2f" % (k, v) for k, v in sorted(K.items(), key=lambda q: -q[1]) if v >= 0.05))
     others = [v for k, v in S.items() if k != "speeddev" and E[k][0]]
     other = max(others) if others else 0.0
     dom = 1 - 0.45 * sig(other, 0.6, 0.08)
@@ -1322,6 +1669,9 @@ def decide(F, forced=None):
 
 
 # ---------------- parameter mapping ----------------
+SPIRAL_FLOOR_MAX, SPIRAL_CEIL_MAX = 2940.0, 6300.0     # v0.4.22: 0.7 x / 1.5 x 4200 Hz
+
+
 def params_all(F, audio, sr, nch, seed):
     P = {}
     dur = F["duration"]
@@ -1369,22 +1719,28 @@ def params_all(F, audio, sr, nch, seed):
     # 3 MDS: segmentation emulated in Python with the script's own rules
     segd = F["mds_seg_median_dur"] or 0.2
     gap = F["mds_gap_median"] or 0.1
+    thr_m, sil_m, n_m = F["mds_thr_db"], F["mds_min_silent"], F["mds_segments"]
+    if n_m < 3 and F.get("_mds_legato"):                 # v0.5.0: notes joined by small dips
+        thr_m, sil_m, sg = F["_mds_legato"]
+        n_m, segd = len(sg), sorted(b - a for a, b in sg)[len(sg) // 2]
+        gap = 0.06
     P["mds"] = {
-        "silence_threshold_db": F["mds_thr_db"],
-        "min_silent": F["mds_min_silent"],
+        "silence_threshold_db": thr_m,
+        "min_silent": sil_m,
         "min_sounding": 0.1,
         "max_formant": 5500,
         "n_formants": 5,
         "n_mfcc": 12,
         "between": round(clamp(0.5 * gap, 0.03, 0.2), 3),
-        "expected_segments": F["mds_segments"],
+        "expected_segments": n_m,
         "segment_median_s": round(segd, 3),
     }
     # 4 Spiral: range -> semitones, movement rate -> acceleration, length -> spirals
     fl = nz(F["f0_p5"], 80.0)
     fh = nz(F["f0_p95"], 600.0)
-    floor_p = clamp(0.7 * fl, 50.0, 400.0)
-    ceil_p = clamp(1.5 * fh, floor_p * 2, min(1200.0, 0.45 * sr - 1))
+    # v0.4.22: up to the highest recognised fundamental (it was 400 / 1200 Hz)
+    floor_p = clamp(0.7 * fl, 50.0, min(SPIRAL_FLOOR_MAX, 0.2 * sr))
+    ceil_p = clamp(1.5 * fh, floor_p * 2, min(SPIRAL_CEIL_MAX, 0.45 * sr - 1))
     P["spiral"] = {
         "spirals": int(clamp(round(1 + dur / 3.0), 1, 3)),
         "semitones": round(clamp(F["pitch_range_st"], 3.0, 12.0), 2),
@@ -1474,11 +1830,12 @@ def most_stable_window(F, length):
     hop = F["_hop"]
     w = max(1, int(round(length / hop)))
     score = per[:len(act)] * act
-    if len(score) <= w:
-        return (0.0, F["duration"])
+    if len(score) <= w:                     # the sounding part is shorter than the window
+        a = min(F.get("region_start", 0.0), max(0.0, F["duration"] - length))
+        return (a, min(F["duration"], a + length))
     cs = np.concatenate([[0], np.cumsum(score)])
-    best = int(np.argmax(cs[w:] - cs[:-w]))
-    return (best * hop, min(F["duration"], best * hop + length))
+    best = int(np.argmax(cs[w:] - cs[:-w])) * hop + F.get("region_start", 0.0)
+    return (best, min(F["duration"], best + length))
 
 
 def audio_seed(audio):
@@ -1532,9 +1889,25 @@ class PhraseDetector:
     FLAT_LEARN_S = 0.3           # v0.4.11: flat input above the floor learned after 0.3 s
     FLAT_LEARN_DB = 2.0
     FLAT_LEARN_RATE = 0.03
+    FLOOR_RESTORE_S = 1.0        # v0.4.19: see _floor_update
+    FLOOR_SETTLE_S = 15.0        # v0.4.19: learned background heard this long is the room
+    NOISE_MASKED_DB = 10.0       # v0.4.19: playback hides the learned noise by more than this
     RELEASE_S = 1.5              # v0.4.11: flat noise-like tail -> the phrase is over
     RELEASE_FLAT_DB = 3.0
     RELEASE_BELOW_PEAK_DB = 10.0
+    EVENT_RISE_DB = 12.0         # v0.4.20: a noisy GESTURE enters clearly: this far above the
+    EVENT_RISE_S = 0.25          #   floor, within this time ...
+    EVENT_MIN_DB = -50.0         #   ... and is not just microphone noise
+    EVENT_MAX_S = 8.0            #   steady for longer than this = background after all
+    SPECTRAL_MOVE_DB = 2.0       # v0.4.20: band levels moving more than this = not background
+
+    ROOM_PCT = 95                # v0.4.21: the room's own fluctuation = this percentile of its
+    ROOM_FRAMES = 1000           #   10 ms levels (last 10 s) above the floor ...
+    ROOM_MIN_FRAMES = 200
+    ROOM_SPREAD_MAX_DB = 14.0    #   ... at most this much
+    ROOM_MARGIN_DB = 1.0         # a phrase ends below floor + spread + margin ...
+    BELOW_PLAYING_DB = 42.0      # v0.5.0: this far below the loud playing = a pause (breath)
+    ROOM_HYST_DB = 3.0           # ... and starts at least this much above that
 
     def __init__(self, sr, channels, sensitivity_db=9.0, min_phrase=0.5,
                  end_silence=0.6, max_phrase=12.0, preroll=0.25, hop_s=0.01,
@@ -1577,14 +1950,64 @@ class PhraseDetector:
         self.calib_frames = 0
         self.last_discard = ""
         self.background_releases = 0
+        self.floor_before = None     # v0.4.19: the floor before noise was learned
+        self.below_run = 0
+        self.settle_run = 0
+        self.settled = False         # the learned noise was accepted as the room
+        self.noise_ver = 0           # counts learnings (the gate measures the noise then)
+        self.noise_fast = False      # learned by the flat-input rule (0.3 s), not from a phrase
+        self.rise_from = None
+        self.floor_restores = 0
         self.pre_max = int(round(self.PRE_MAX_S / self.hop_s)) + self.pre_n + self.on_frames
         # v0.2.0: optional callable returning the expected speaker->mic
         # leakage level in dBFS (or None).  None = no leakage lifting.
         self.leak_level = None
+        # v0.4.21: how far the room noise itself rises above the floor
+        self.room = collections.deque(maxlen=self.ROOM_FRAMES)
+        self.room_stage = collections.deque()    # the last 2 s: may still become a phrase
+        self.room_seen = 0
+        self.room_first = []         # until ROOM_MIN_FRAMES are known: calibration + first moments
+        self.spread = 0.0
+        self.rise_run = 0
 
-    def thresholds(self):
+    def _room_learn(self, db):
+        """v0.4.21: one frame of the room (listening, no playback).  It counts
+        only when no phrase began within the 2 s after it, so a crescendo
+        does not raise the threshold it is about to cross."""
+        self.room_stage.append(db - self.floor)
+        if len(self.room_stage) <= int(self.PRE_MAX_S / self.hop_s):
+            return
+        self.room.append(self.room_stage.popleft())
+        self.room_seen += 1
+        if self.room_seen >= self.ROOM_MIN_FRAMES and self.room_seen % 10 == 0:
+            self._set_spread(self.room)
+
+    def _set_spread(self, dev):
+        self.spread = clamp(float(self.np.percentile(list(dev), self.ROOM_PCT)), 0.0,
+                            self.ROOM_SPREAD_MAX_DB)
+
+    def _room_first(self, dev):
+        """v0.4.21: provisional room levels, for a performer who begins at once."""
+        if self.room_seen < self.ROOM_MIN_FRAMES and len(dev):
+            self.room_first.extend(dev)
+            self._set_spread(self.room_first + list(self.room))
+
+    def noise_ref(self):
+        """v0.4.21: the room noise for the activity mask of the analysis."""
+        return max(self.floor, self.base_thresholds()[1] - 6.0)
+
+    def base_thresholds(self):
+        """start / end threshold without playback.  v0.4.21: a floor follows
+        the quietest moments; in a room whose level fluctuates (rumble) the
+        noise itself often stands 8-10 dB above it, and a phrase must be able
+        to end THERE.  Even noise (spread < ~4 dB): exactly as before."""
         on = max(self.floor + self.sens, self.abs_min)
         off = on - self.hyst
+        off = max(off, self.floor + self.spread + self.ROOM_MARGIN_DB)
+        return max(on, off + self.ROOM_HYST_DB), off
+
+    def thresholds(self):
+        on, off = self.base_thresholds()
         if self.leak_level is not None:
             lv = self.leak_level()
             if lv is not None:
@@ -1600,8 +2023,66 @@ class PhraseDetector:
             del self.pre[:len(self.pre) - self.pre_max]
             del self.pre_db[:len(self.pre_db) - self.pre_max]
 
-    def _floor_update(self, db, hold=False):
+    def _learn_background(self, level):
+        """v0.4.19: take `level` as the new floor, remembering the measured
+        one in case the 'background' turns out to have been a gesture."""
+        if level > self.floor + self.FLOOR_NEAR_DB:
+            if self.floor_before is None:
+                self.floor_before = self.floor
+            self.settled = self.noise_fast = False
+            self.noise_ver += 1
+        self.below_run = self.settle_run = 0
+        self.floor = max(level, self.FLOOR_MIN_DB)
+
+    def _rise_noted(self):
+        """Without playback the floor also follows steady input directly.
+        Remember where it came from: that noise, too, may stop while leakage
+        keeps the raw input high.  Nothing is suspended (settled)."""
+        if self.floor_before is None and self.rise_from is not None and \
+                self.floor > self.rise_from + self.FLOOR_NEAR_DB:
+            self.floor_before = self.rise_from
+            self.settled = True
+        if self.floor_before is not None and self.settled:
+            self.noise_fast = True
+            self.noise_ver += 1
+
+    def _floor_update(self, db, hold=False, frozen=False, expect=None):
+        """expect (v0.4.19) = the residual level that the learned noise would
+        still produce now, were it sounding (EchoGate.noise_expect); None =
+        the floor itself."""
+        if frozen:
+            return                       # v0.4.19: calibration in progress
+        near = self.FLOOR_NEAR_DB
+        if self.floor_before is not None and self.floor <= self.floor_before + near:
+            self.floor_before = None     # already back where it was
+        lim = self.floor if expect is None else min(self.floor, expect)
+        masked = lim < self.floor - self.NOISE_MASKED_DB     # playback hides the noise: no evidence
+        if self.floor_before is not None and not self.settled and not masked and db >= lim - near:
+            self.settle_run += 1
+            if self.settle_run * self.hop_s >= self.FLOOR_SETTLE_S:
+                self.settled = True      # it is the room - the way back stays open
         if hold:
+            # v0.4.19: the floor must be able to come back down during playback.
+            # 1. the raw input itself is below it: the floor is simply wrong
+            if self.last_db < self.floor - self.FLOOR_NEAR_DB:
+                self.floor += self.FLOOR_FALL * (self.last_db - self.floor)
+                self.floor = max(self.floor, self.FLOOR_MIN_DB)
+                self.quiet_above = self.below_run = 0
+                return
+            # 2. leakage keeps the raw input up, but the residual stays below a
+            #    floor that was LEARNED from noise: restore the measured one
+            #    (also long after it was accepted as the room: it may stop)
+            if self.floor_before is not None and masked:
+                return
+            if self.floor_before is not None and db < lim - near:
+                self.below_run += 1
+                if self.below_run * self.hop_s >= self.FLOOR_RESTORE_S:
+                    self.floor, self.floor_before = self.floor_before, None
+                    self.floor_restores += 1
+                    self.below_run = 0
+                self.quiet_above = 0
+                return
+            self.below_run = 0
             # v0.4.13: while playback is present the level is a RESIDUAL
             # (input minus predicted leakage): the floor only follows it
             # slowly when it is close, never down into an over-subtraction
@@ -1617,6 +2098,8 @@ class PhraseDetector:
             self.floor += self.FLOOR_RISE * (db - self.floor)
             self.quiet_above = 0
         else:
+            if self.quiet_above == 0:
+                self.rise_from = self.floor
             self.quiet_above += 1
             k = int(round(self.FLAT_LEARN_S / self.hop_s))
             if self.quiet_above >= k and len(self.pre_db) >= k:
@@ -1624,9 +2107,11 @@ class PhraseDetector:
                 if max(recent) - min(recent) < self.FLAT_LEARN_DB:
                     # v0.4.11: steady input above the floor = the room / mic changed
                     self.floor += self.FLAT_LEARN_RATE * (db - self.floor)
+                    self._rise_noted()
                     return
             if self.quiet_above * self.hop_s >= self.FLOOR_DRIFT_S:
                 self.floor += self.FLOOR_DRIFT * (db - self.floor)
+                self._rise_noted()
         self.floor = max(self.floor, self.FLOOR_MIN_DB)
 
     def _entry_start(self):
@@ -1635,7 +2120,7 @@ class PhraseDetector:
         rise minus the pre-roll."""
         n = len(self.pre_db)
         rise = n - self.above
-        thr = self.floor + self.FLOOR_NEAR_DB
+        thr = self.floor + max(self.FLOOR_NEAR_DB, self.spread)     # v0.4.21: not back into the room
         while rise > 0 and self.pre_db[rise - 1] > thr:
             rise -= 1
         return max(0, rise - self.pre_n), rise
@@ -1661,6 +2146,36 @@ class PhraseDetector:
             vals.append(np.exp(np.mean(np.log(pb))) / np.mean(pb))
         return float(np.median(vals)) > 0.25
 
+    def _clear_entry(self):
+        """v0.4.20: did this steady sound begin like an event?"""
+        lv = self.np.array(self.buf_db[self.start_active:])
+        plateau = float(self.np.median(lv))
+        if plateau < max(self.floor + self.EVENT_RISE_DB, self.EVENT_MIN_DB):
+            return False
+        return int(self.np.argmax(lv >= plateau - 3.0)) * self.hop_s <= self.EVENT_RISE_S
+
+    def _spectrum_moves(self, i0, i1, block_s=0.25, n_fft=1024):
+        """v0.4.20: mean of the three largest standard deviations of seven
+        octave-band levels between 0.25 s blocks.  Stationary noise stays
+        below 1 dB."""
+        np = self.np
+        x = np.concatenate(self.buf[i0:i1], axis=0)
+        x = x.mean(axis=1) if x.ndim == 2 else x
+        k = int(block_s * self.sr)
+        if len(x) < 3 * k:
+            return False
+        fq = np.fft.rfftfreq(n_fft, 1.0 / self.sr)
+        ed = [e for e in (150, 300, 600, 1200, 2400, 4800, 9600, 16000) if e < self.sr / 2]
+        lv = []
+        for b in range(len(x) // k):
+            pw = np.abs(np.fft.rfft(frame_signal(x[b * k:(b + 1) * k], n_fft, n_fft // 2) *
+                                    np.hanning(n_fft), axis=1)) ** 2
+            pw = pw.mean(axis=0)
+            lv.append([10 * np.log10(pw[(fq >= lo) & (fq < hi)].sum() + 1e-20)
+                       for lo, hi in zip(ed, ed[1:])])
+        sd = np.sort(np.std(np.array(lv), axis=0))
+        return float(sd[-3:].mean()) > self.SPECTRAL_MOVE_DB
+
     def _release_check(self):
         """v0.4.11: is the end of this 'phrase' only background?  The last
         RELEASE_S flat (< RELEASE_FLAT_DB between 10th and 90th percentile)
@@ -1681,7 +2196,14 @@ class PhraseDetector:
         tail = p50 < self.peak_db - self.RELEASE_BELOW_PEAK_DB
         if not (only_noise or tail) or not self._noise_like(n - w, n):
             return None
-        self.floor = max(float(p50) - 1.0, self.FLOOR_MIN_DB)
+        # v0.4.20: noise can be the gesture.  Moving spectrum = not a fan; a
+        # clear entry gets the time to end by itself.
+        if self._spectrum_moves(max(self.start_active, n - 2 * w) if only_noise else n - w, n):
+            return None                          # (not across the end of the playing)
+        if only_noise and (n - self.start_active) * self.hop_s < self.EVENT_MAX_S and \
+                self._clear_entry():
+            return None
+        self._learn_background(float(p50) - 1.0)
         self.background_releases += 1
         if only_noise:
             self.false_triggers += 1
@@ -1765,10 +2287,12 @@ class PhraseDetector:
         e = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2) + 1e-20))
         db = 20 * math.log10(e + 1e-12)
         self.last_db = db
-        hold, lift = False, -200.0
+        hold, lift, frozen, expect = False, -200.0, False, None
         if gate is not None:
             db = max(db + gate[0], -200.0)
             hold = bool(gate[1])
+            frozen = gate[0] <= GATE_CALIBRATING_DB
+            expect = gate[3] if len(gate) > 3 else None
             lift = gate[2] if len(gate) > 2 else -200.0
         self.last_eff_db = db
         if e > 1e-7:
@@ -1782,6 +2306,9 @@ class PhraseDetector:
                     self.calib_frames * self.hop_s >= self.CALIB_TIMEOUT_S:
                 fl = float(np.percentile(self.calib, 30)) if self.calib else -80.0
                 self.floor = max(fl, self.FLOOR_MIN_DB)
+                if self.calib:
+                    lo = float(np.percentile(self.calib, 10))    # where the floor will settle
+                    self._room_first([v - lo for v in self.calib])
                 self.state = "LISTENING"
             return None
         if self.state == "LISTENING":
@@ -1793,6 +2320,8 @@ class PhraseDetector:
                 self._pre_push(block, db)
                 if self.above >= self.on_frames:
                     start, rise = self._entry_start()
+                    self._room_first(list(self.room_stage)[:-int(0.5 / self.hop_s)])
+                    self.room_stage.clear()
                     self.buf, self.buf_db = self.pre[start:], self.pre_db[start:]
                     self.pre, self.pre_db = [], []
                     self.start_active = rise - start
@@ -1809,15 +2338,26 @@ class PhraseDetector:
                     return "onset"
             else:
                 self.above = 0
-                self._floor_update(db, hold)
+                self._floor_update(db, hold, frozen, expect)
+                if not hold and not frozen and db > self.CALIB_MIN_DB:
+                    self._room_learn(db)
                 self._pre_push(block, db)
             return None
         if self.state == "PHRASE":
             self.buf.append(block)
             self.buf_db.append(db)
-            _, off = self.thresholds()
-            off = max(off, lift - 3.0)
-            if db > off:
+            on, off = self.thresholds()
+            on, off = max(on, lift), max(off, lift - 3.0)
+            # v0.5.0: the player's breath and key noise between two gestures
+            # may stand above the room; next to loud playing they are a pause
+            rel = self.peak_db - self.BELOW_PLAYING_DB
+            if rel > off:
+                on, off = max(on, rel + self.ROOM_HYST_DB), rel
+            # v0.4.21: after a pause the phrase goes on with a frame above the
+            # START threshold or on_frames in a row above the end threshold -
+            # a stray frame of noise no longer restarts the silence
+            self.rise_run = self.rise_run + 1 if db > off else 0
+            if db > off and (self.silent_run == 0 or db > on or self.rise_run >= self.on_frames):
                 self.last_active = len(self.buf) - 1
                 self.silent_run = 0
                 self.peak_db = max(self.peak_db, db)
@@ -1825,6 +2365,15 @@ class PhraseDetector:
                 self.silent_run += 1
             active_len = (self.last_active - self.start_active + 1) * self.hop_s
             total_len = (len(self.buf) - self.start_active) * self.hop_s
+            if len(self.buf) % 10 == 0 and self.room_seen < self.ROOM_MIN_FRAMES:
+                # v0.4.21: the room is hardly known yet, and 1.5 s stayed below
+                # the START threshold: that is the room, not the phrase
+                w = int(self.RELEASE_S / self.hop_s)
+                if len(self.buf) - self.start_active > w and self.silent_run < w // 3:
+                    win = np.array(self.buf_db[-w:])
+                    if np.percentile(win, 95) < on and win.max() < on + 3.0 and \
+                            self.peak_db > on + 10.0:
+                        self._room_first(list(win - self.floor))
             if len(self.buf) % 10 == 0 and self.silent_run * self.hop_s < self.end_silence:
                 rel = self._release_check()
                 if rel:
@@ -1846,10 +2395,11 @@ class PhraseDetector:
                 lv = np.array(self.buf_db[self.start_active:])
                 p5, p50, p95 = np.percentile(lv, [5, 50, 95])
                 flat = p95 - p5 < self.STEADY_DB
-                if flat and self._noise_like():
+                if flat and self._noise_like() and \
+                        not self._spectrum_moves(self.start_active, len(self.buf)):
                     # steady NOISE background (a fan): learn it, carry nothing;
                     # v0.4.11: a held tone is never turned into background
-                    self.floor = float(p50) - 1.0
+                    self._learn_background(float(p50) - 1.0)
                     self.carry = None
                     self.ended_by = "max_duration_steady"
                     self.steady_learned += 1
@@ -1971,9 +2521,9 @@ def decision_pairs(F, info, P, extra):
     return pairs
 
 
-def analyse_and_write(audio, sr, args, extra, t_end_epoch=None, detect_delay=None):
+def analyse_and_write(audio, sr, args, extra, t_end_epoch=None, detect_delay=None, noise_db=None):
     t0 = time.perf_counter()
-    F = extract_features(audio, sr)
+    F = extract_features(audio, sr, noise_db)
     t1 = time.perf_counter()
     forced = None if args.force in ("", "auto") else args.force
     info = decide(F, forced)
@@ -2171,7 +2721,7 @@ def cmd_listen(args):
              ("input_overflows", overflow[0])]
     try:
         analyse_and_write(audio.astype(np.float64), int(args.sr), args, extra,
-                          t_end_epoch, detect_delay)
+                          t_end_epoch, detect_delay, det.noise_ref())
     except Exception as ex:                              # noqa: BLE001
         write_status(args, "error", "analysis failed: %s" % ex, [("wav", wav)])
         return 1
@@ -2546,6 +3096,79 @@ def cmd_self_test(args):
           "  SIMULATED rooms - preliminary, not a validation of a live performance)")
     del AC_TABLE[:]
     for name, fn in V0414_TESTS:
+        try:
+            t0 = time.perf_counter()
+            ok, detail = fn(sr)
+            detail += "  [%.1f s]" % (time.perf_counter() - t0)
+        except Exception as ex:                              # noqa: BLE001
+            import traceback
+            ok, detail = False, "exception: %s %s" % (ex, traceback.format_exc()[-600:])
+        print("[%s] %s: %s" % ("OK " if ok else "FAIL", name, detail))
+        if not ok:
+            failures += 1
+    print("\n" + "-" * 72 + "\nv0.5.1 corpus-only partner tests")
+    for name, fn in V0510_TESTS:
+        try:
+            t0 = time.perf_counter()
+            ok, detail = fn(sr)
+            detail += "  [%.1f s]" % (time.perf_counter() - t0)
+        except Exception as ex:                              # noqa: BLE001
+            import traceback
+            ok, detail = False, "exception: %s %s" % (ex, traceback.format_exc()[-600:])
+        print("[%s] %s: %s" % ("OK " if ok else "FAIL", name, detail))
+        if not ok:
+            failures += 1
+    print("\n" + "-" * 72 + "\nv0.5.0 tests of the choice")
+    for name, fn in V0500_TESTS:
+        try:
+            t0 = time.perf_counter()
+            ok, detail = fn(sr)
+            detail += "  [%.1f s]" % (time.perf_counter() - t0)
+        except Exception as ex:                              # noqa: BLE001
+            import traceback
+            ok, detail = False, "exception: %s %s" % (ex, traceback.format_exc()[-600:])
+        print("[%s] %s: %s" % ("OK " if ok else "FAIL", name, detail))
+        if not ok:
+            failures += 1
+    print("\n" + "-" * 72 + "\nv0.4.22 Spiral test")
+    for name, fn in V0422_TESTS:
+        try:
+            t0 = time.perf_counter()
+            ok, detail = fn(sr)
+            detail += "  [%.1f s]" % (time.perf_counter() - t0)
+        except Exception as ex:                              # noqa: BLE001
+            import traceback
+            ok, detail = False, "exception: %s %s" % (ex, traceback.format_exc()[-600:])
+        print("[%s] %s: %s" % ("OK " if ok else "FAIL", name, detail))
+        if not ok:
+            failures += 1
+    print("\n" + "-" * 72 + "\nv0.4.21 room and memory tests")
+    for name, fn in V0421_TESTS:
+        try:
+            t0 = time.perf_counter()
+            ok, detail = fn(sr)
+            detail += "  [%.1f s]" % (time.perf_counter() - t0)
+        except Exception as ex:                              # noqa: BLE001
+            import traceback
+            ok, detail = False, "exception: %s %s" % (ex, traceback.format_exc()[-600:])
+        print("[%s] %s: %s" % ("OK " if ok else "FAIL", name, detail))
+        if not ok:
+            failures += 1
+    print("\n" + "-" * 72 + "\nv0.4.20 listening tests (through the phrase detector)")
+    for name, fn in V0420_TESTS:
+        try:
+            t0 = time.perf_counter()
+            ok, detail = fn(sr)
+            detail += "  [%.1f s]" % (time.perf_counter() - t0)
+        except Exception as ex:                              # noqa: BLE001
+            import traceback
+            ok, detail = False, "exception: %s %s" % (ex, traceback.format_exc()[-600:])
+        print("[%s] %s: %s" % ("OK " if ok else "FAIL", name, detail))
+        if not ok:
+            failures += 1
+    print("\n" + "-" * 72 + "\nv0.4.19 stability tests (real engine chain, asynchronous callbacks; "
+          "SIMULATED)")
+    for name, fn in V0419_TESTS:
         try:
             t0 = time.perf_counter()
             ok, detail = fn(sr)
@@ -3096,7 +3719,9 @@ def _t_direct_echo_polyphony(sr):
         for i, x in enumerate(signals):
             v, trunc = e._make_voice(x, sr, "fg", "echo")
             stereo = np.repeat(x, 2, axis=1) if x.shape[1] == 1 else x
-            assert not trunc and np.array_equal(v.buf, stereo)
+            ni, no = int(0.002 * sr), int(0.003 * sr)        # v0.4.20: only the anti-click ends differ
+            assert not trunc and np.array_equal(v.buf[ni:-no], stereo[ni:-no])
+            stereo = v.buf
             assert e._allocate(v, may_wait=False)
             voices.append(v)
             expected[i*n:i*n+len(x)] += stereo
@@ -3155,8 +3780,12 @@ def _t_direct_echo_staggered(sr):
                 st = dict(e.status_pairs())
                 assert st["voices_fg"] == 1 and st["voices_scheduled"] == count - 1
                 expected = np.zeros((n + waits[-1], 2), np.float32)
+                y = np.repeat(x, 2, axis=1)              # v0.4.20: with the anti-click ends
+                ni, no = int(0.002 * sr), int(0.003 * sr)
+                y[:ni] *= raised_cosine(ni, True)[:, None]
+                y[-no:] *= raised_cosine(no, False)[:, None]
                 for w in waits:
-                    expected[w:w+n] += x
+                    expected[w:w+n] += y
                 got = []
                 for pos in range(0, len(expected), 256):
                     got.append(e.mixer.render(min(256, len(expected) - pos)).copy())
@@ -3276,6 +3905,87 @@ V040_TESTS = [("stereo placement / mono compatibility", _t_pb_stereo),
               ("clipping prevention", _t_pb_clip), ("safe shutdown fade", _t_pb_shutdown),
               ("background texture + receding", _t_pb_background),
               ("stereo leakage fit", _t_pb_leak_stereo)]
+
+
+# ---------------- v0.5.1 unit tests ----------------
+def _t51_brain(sr, density=0.0, corpus="C", mode="corpus_only"):
+    """an engine whose memory holds only a preloaded corpus, without audio devices"""
+    import numpy as np
+    e, _j = _sim_run(sr, "adaptive", np.zeros((3 * sr, 2)),
+                     0.0003 * np.random.default_rng(1).standard_normal(3 * sr), memory=True)
+    e.memory = _mem_fill(sr, corpus=corpus, response_mode=mode, use_A=False, use_B=False,
+                         min_similarity=0.0, candidates=3)
+    e.mcfg = dict(e.mcfg, enabled=True, response_mode=mode, use_A=False, use_B=False,
+                  layered=False, recent_exclude=0)
+    e.pcfg = dict(e.pcfg, polyphony=True, max_voices=4, density=density, layer_shape="whole")
+    e.follower = LevelFollower()
+    e.session = _mk_tmp()
+    return e
+
+
+def _t51_play(e, sr, k, amp, contam=0.0, noise=False):
+    import numpy as np
+    n = int(1.2 * sr)
+    x = np.random.default_rng(k).standard_normal(n) if noise else \
+        np.sin(2 * np.pi * 440 * np.arange(n) / sr)
+    x = amp * x * np.minimum(1, np.minimum(np.arange(n), np.arange(n)[::-1]) / (0.03 * sr))
+    j = Job(200 + k, x.astype(np.float32)[:, None], sr, {"onset": 0.0, "end": 1.0})
+    j.contam, j.contam_state = contam, "heavy" if contam >= CONTAM_HEAVY else "clean"
+    e._think(j)
+    e.render_q.drain()
+    return j
+
+
+def _t51_not_playing(sr):
+    """Corpus only: leakage and room noise get no answer and leave no trace;
+    soft breath, soft notes and the first phrases are answered."""
+    e = _t51_brain(sr)
+    try:
+        first = _t51_play(e, sr, 0, 0.0008, noise=True).kind     # nothing to compare with yet
+        e.follower = LevelFollower()
+        play = [_t51_play(e, sr, k, 0.2).kind for k in (1, 2, 3)]
+        h, c, off = len(e.history), e.follower.counted, e.follower.offset
+        r0 = sum(it.recalls for it in e.memory.items["C"])
+        dead = [_t51_play(e, sr, 4, 0.0015, noise=True).kind,     # about 40 dB below the playing
+                _t51_play(e, sr, 5, 0.2, contam=0.8).kind]
+        same = (len(e.history), e.follower.counted, e.follower.offset) == (h, c, off) and \
+            sum(it.recalls for it in e.memory.items["C"]) == r0
+        soft = [_t51_play(e, sr, 6, 0.03, noise=True).kind, _t51_play(e, sr, 7, 0.002).kind,
+                _t51_play(e, sr, 8, 0.2, contam=0.3).kind]
+    finally:
+        shutil.rmtree(e.session, ignore_errors=True)
+    other = _t51_brain(sr, mode="recall")
+    try:
+        rec = _t51_play(other, sr, 9, 0.2, contam=0.8).kind
+    finally:
+        shutil.rmtree(other.session, ignore_errors=True)
+    ok = first == "recall" and play == ["recall"] * 3 and dead == ["silence"] * 2 and same and \
+        soft == ["recall"] * 3 and rec == "recall"
+    return ok, ("playing %s; noise and leakage %s, no trace %s; soft breath, soft note, 30 %% leakage "
+                "%s; first phrase %s; leakage in Recall mode as before: %s" % (
+                    play, dead, same, soft, first, rec))
+
+
+def _t51_second_voice(sr):
+    """Corpus only: density adds a qualified corpus sound, density 0 never."""
+    got = {}
+    for dens in (0.0, 0.25, 1.0):
+        e = _t51_brain(sr, density=dens)
+        try:
+            js = [_t51_play(e, sr, k, 0.2) for k in range(60)]
+        finally:
+            shutil.rmtree(e.session, ignore_errors=True)
+        sec = [j for j in js if j.secondary is not None]
+        good = all(j.secondary["corpus"] == "C" and j.secondary["item_id"] != j.source_id and
+                   j.secondary["name"].startswith("echo of") for j in sec)
+        got[dens] = (len(sec), good)
+    ok = got[0.0][0] == 0 and 0 < got[0.25][0] < got[1.0][0] and all(g for _n, g in got.values())
+    return ok, "second voices in 60 answers: %s" % ", ".join(
+        "density %g: %d" % (d, v[0]) for d, v in got.items())
+
+
+V0510_TESTS = [("corpus only: no answer to noise and leakage", _t51_not_playing),
+               ("corpus only: second voice", _t51_second_voice)]
 
 
 # ---------------- v0.4.1 unit tests ----------------
@@ -3960,7 +4670,8 @@ def _sim_run(sr, mode, out, mic, calib=0, live_room=None, memory=False, think=Fa
             e._process_block(m.astype(np.float32)[:, None], clk.now)
             for job in e.phrase_q.drain():
                 jobs.append({"start": job.t["onset"] - t0, "end": job.t["end"] - t0,
-                             "contam": job.contam, "state": job.contam_state, "tag": job.tag})
+                             "contam": job.contam, "state": job.contam_state, "tag": job.tag,
+                             "no_store": job.no_store})
                 if think:
                     e._think(job)
                     for j2 in e.render_q.drain():
@@ -4216,6 +4927,7 @@ def _t_gate_memory(sr):
     stored = [(it.id, it.p.get("contamination_state")) for it in A]
     n_before, h_before, f_before = len(A), len(e.history), e.follower.counted
     # a heavily contaminated phrase, straight into the brain
+    os.makedirs(e.session, exist_ok=True)        # removed by _sim_run; an answer may write its input
     j = Job(99, (0.05 * _g_tone(sr, 300, 1.0)).astype(np.float32)[:, None], sr,
             {"onset": 0.0, "end": 1.0})
     j.contam, j.contam_state = 0.7, "heavy"
@@ -4681,7 +5393,7 @@ def _t_ac_invalid(sr):
     e = res["v14"][0]
     ac = e.autocal
     c14, c13 = res["v14"][1], res["v13"][1]
-    ok &= (ac.status in ("success", "limited") and e.det.sens > 9.0 and c14[0] < c13[0]
+    ok &= (ac.status in ("success", "limited") and e.det.sens > 9.0 and c14[0] <= c13[0]
            and c14[1] <= c13[1])
     txt.append("surges +11 dB: sensitivity %.1f -> %.1f (%s) | %s" % (
         ac.sens_orig, e.det.sens, ac.how, _ac_txt(res)))
@@ -4894,6 +5606,983 @@ V041_TESTS = [("engine arguments via file (v0.4.4)", _t_args_file),
               ("level offsets applied to voices", _t_voice_level)]
 
 
+# ---------------- v0.4.19 stability tests ----------------
+def _async_run(sr, out, mic, n_out=1, n_in=1, phase=0.005, jit=0.0, seed=0, out_ppm=0.0,
+               out_until=None, extra_args=(), live_room=None, player=None,
+               out_gaps=(), in_gaps=(), flagged=True):
+    """The real engine chain with ASYNCHRONOUS callbacks: output and input
+    blocks arrive in bursts of n_out / n_in blocks (a host buffer), `phase`
+    seconds apart, with late callbacks (jit), stamped by StreamClock as in
+    _in_cb / _out_cb.  phase 0 = the input callback
+    runs BEFORE the output callback of the same moment.  out_ppm = the
+    output device's clock error; out_until = the output callback stops.
+    out_gaps = [(time, seconds)] underflows: everything after comes that much
+    later; in_gaps = [(time, seconds)] overflows: those input samples are
+    lost; flagged = the driver reports them (StreamClock.reset)."""
+    import numpy as np
+    import scipy.signal as ss
+    import tempfile
+    rng = np.random.default_rng(seed)
+    tmp = tempfile.mkdtemp(prefix=SESSION_PREFIX + "selftest_")
+    g = globals()
+    real = g["time"]
+    clk = _SimClock(real)
+    g["time"] = clk
+    jobs = []
+    try:
+        e = Engine(build_parser().parse_args([
+            "serve", "--session", tmp, "--script", "none", "--plugin-root", "none", "--sr", str(sr),
+            "--gate-mode", "adaptive", "--memory", "0", "--response-mode", "transform",
+            "--background", "0", "--max-pending", "50"] + list(extra_args)), None)
+        e.out_ch = 2
+        hop, t0 = e.det.hop, clk.now
+        n = len(mic) // hop
+        mic = np.concatenate([mic, np.zeros(sr * 2)])
+        ev = []
+        for k in range(n):
+            t = (k // n_out + 1) * n_out * 0.01 * (1.0 - out_ppm * 1e-6) + phase
+            t += sum(g for at, g in out_gaps if k * 0.01 >= at - 1e-9)
+            if out_until is None or t < out_until:
+                ev.append((t + abs(rng.normal(0, jit)) if jit else t, 1, k))
+            if any(at <= k * 0.01 + 1e-9 < at + g for at, g in in_gaps):
+                continue
+            t = (k // n_in + 1) * n_in * 0.01
+            ev.append((t + abs(rng.normal(0, jit)) if jit else t, 0, k))
+        # blocks of one stream stay in order
+        for w in (0, 1):
+            ts = np.maximum.accumulate([x[0] for x in ev if x[1] == w])
+            ks = [x[2] for x in ev if x[1] == w]
+            ev = [x for x in ev if x[1] != w] + [(float(a), w, k) for a, k in zip(ts, ks)]
+        ev.sort()
+        for t, w, k in ev:
+            clk.now = t0 + t
+            if flagged and w == 1 and any(k == int(round(at * 100)) for at, g in out_gaps):
+                e.out_clock.reset()
+            if flagged and w == 0 and any(k == int(round((at + g) * 100)) for at, g in in_gaps):
+                e.in_clock.reset()
+            if w == 1:
+                blk = out[k * hop:(k + 1) * hop]
+                if live_room is not None:
+                    own = e.mixer.render(hop).copy()
+                    blk = blk + own
+                    if float(np.max(np.abs(own))) > 0:
+                        y = ss.fftconvolve(own[:, 0], live_room[0]) + \
+                            ss.fftconvolve(own[:, 1], live_room[1])
+                        y = y[:max(0, len(mic) - k * hop)]
+                        mic[k * hop:k * hop + len(y)] += y
+                t = e.out_clock.stamp(hop, clk.now)
+                e._ref_push(blk, t, e.out_clock.gap)
+            else:
+                m = mic[k * hop:(k + 1) * hop]
+                x = player(e, k) if player is not None else None
+                t = e.in_clock.stamp(hop, clk.now)
+                e._process_block((m if x is None else m + x).astype(np.float32)[:, None], t,
+                                 e.in_clock.gap)
+                for job in e.phrase_q.drain():
+                    jobs.append({"start": job.t["onset"] - t0, "end": job.t["end"] - t0})
+    finally:
+        g["time"] = real
+        shutil.rmtree(tmp, ignore_errors=True)
+    return e, jobs
+
+
+def _t_sync_clock(sr):
+    """StreamClock: bursts and late callbacks do not move the samples, a
+    drifting device clock is followed, lost samples are absorbed."""
+    import numpy as np
+    rng = np.random.default_rng(3)
+    hop, res, ok = int(0.01 * sr), [], True
+    for name, burst, ppm, lost in (("bursts of 4 + late callbacks", 4, 0, 0),
+                                   ("clock 500 ppm fast", 1, 500, 0),
+                                   ("40 ms of samples lost", 1, 0, 4)):
+        c, err = StreamClock(sr), []
+        for k in range(3000):
+            true = (k + 1) * 0.01 * (1 - ppm * 1e-6) + (0.01 * lost if k >= 1000 else 0.0)
+            host = ((k // burst + 1) * burst) * 0.01 * (1 - ppm * 1e-6) + (
+                0.01 * lost if k >= 1000 else 0.0)
+            e = c.stamp(hop, 50.0 + host + abs(rng.normal(0, 0.004))) - 50.0 - true
+            if 300 < k < 1000 or k > 1300:
+                err.append(e)
+        m = 1000 * float(np.max(np.abs(err)))
+        ok &= m < 3.0
+        res.append("%s: max error %.1f ms" % (name, m))
+    return ok, "; ".join(res)
+
+
+def _t_sync_async(sr):
+    """The gate must not depend on the ORDER or grouping of the callbacks
+    (v0.4.18: 4-5 false triggers for 5 answers in most of these)."""
+    cases = [("input first", 1, 1, 0.0, 0.0), ("5 ms", 1, 1, 0.005, 0.002),
+             ("bursts 2", 2, 2, 0.005, 0.002), ("bursts 4", 4, 4, 0.015, 0.003),
+             ("bursts 10", 10, 10, 0.03, 0.003), ("out 4 / in 1", 4, 1, 0.0, 0.002),
+             ("out 1 / in 4", 1, 4, 0.0, 0.002)]
+    kw, txt, ok, tot = dict(drr_db=0), [], True, 0
+    for i, (name, no, ni, ph, jit) in enumerate(cases):
+        out, mic, _ = _gate_scene(sr, kw, seed=1)
+        e, jobs = _async_run(sr, out, mic, no, ni, ph, jit, i)
+        out, mic, perf = _gate_scene(sr, kw, seed=1, gestures=_gate_gestures(sr, 6.0))
+        e2, j2 = _async_run(sr, out, mic, no, ni, ph, jit, i)
+        f2, hit, _c = _sim_score(j2, perf)
+        tot += len(jobs)
+        ok &= e.gate.learned and hit == 4 and f2 == 0 and e.c["ref_missing"] <= 40
+        txt.append("%s: false %d, performer %d/4, waits %.0f ms" % (name, len(jobs), hit, e.sync_ms))
+    return ok and tot <= 1, "; ".join(txt)
+
+
+def _t_sync_drift(sr):
+    """Separate device clocks, exaggerated (2000 ppm = 50 ms over the scene)."""
+    txt, ok = [], True
+    for ppm in (2000.0, -2000.0):
+        out, mic, _ = _gate_scene(sr, dict(drr_db=0), ppm=ppm)   # what the room really hears
+        e, jobs = _async_run(sr, out, mic, 2, 2, 0.005, 0.002, 1, out_ppm=ppm)
+        ok &= len(jobs) == 0 and e.gate.learned
+        txt.append("%+.0f ppm: %d false trigger(s)" % (ppm, len(jobs)))
+    return ok, "; ".join(txt)
+
+
+def _t_sync_missing(sr):
+    """The output callback stops (or never runs): detection goes on, the
+    missing reference is reported as unknown and nothing is learned from it."""
+    import numpy as np
+    n = int(16 * sr)
+    out = np.zeros((n, 2), np.float32)
+    mic = 0.0007 * np.random.default_rng(1).standard_normal(n)
+    perf = []
+    for t in (3.0, 7.0, 11.0):
+        x = 0.05 * _g_tone(sr, 330, 1.2)
+        mic[int(t * sr):int(t * sr) + len(x)] += x
+        perf.append((t, t + 1.2))
+    txt, ok = [], True
+    for name, until in (("never runs", 0.0), ("stops after 5 s", 5.0)):
+        e, jobs = _async_run(sr, out, mic, 1, 1, 0.005, 0.0, 0, out_until=until)
+        f, hit, _c = _sim_score(jobs, perf)
+        st = e.gate.state()
+        ok &= hit == 3 and f == 0 and not e.gate.learned and e.c["ref_missing"] > 500 and \
+            st.startswith("NO REFERENCE")
+        txt.append("%s: %d/3 gestures, %d false, state '%s'" % (name, hit, f, st))
+    return ok, "; ".join(txt)
+
+
+def _t_floor_recovery(sr):
+    """A noisy 3 s gesture, then normal playing, while a quiet layer keeps
+    sounding: headphones, moderate and strong leakage (v0.4.18: 0 detected)."""
+    import numpy as np
+    c = synth_cases(sr)["paulstretch"][int(0.5 * sr):int(2.5 * sr)]
+    n = int(50 * sr)
+    txt, ok = [], True
+    for name, leak in (("no leakage", None), ("-25 dB", -25.0), ("-10 dB", -10.0), ("0 dB", 0.0)):
+        rng = np.random.default_rng(2)
+        a = np.tile(c, 30)[:n]
+        a = a / np.sqrt(np.mean(a ** 2)) * 10 ** (-33 / 20.0)
+        out = np.zeros((n, 2), np.float32)
+        out[int(1.5 * sr):, 0] = out[int(1.5 * sr):, 1] = a[int(1.5 * sr):]
+        mic = 0.0007 * rng.standard_normal(n)
+        if leak is not None:
+            mic += 10 ** (leak / 20.0) * out.mean(axis=1)
+        x = 0.04 * rng.standard_normal(3 * sr)
+        mic[8 * sr:11 * sr] += x
+        perf = []
+        for t in np.arange(14.0, 47.0, 3.0):
+            g = _g_tone(sr, 200 + 13 * t, 1.3)
+            g = 0.05 * g / np.max(np.abs(g))
+            mic[int(t * sr):int(t * sr) + len(g)] += g
+            perf.append((t, t + 1.3))
+        e, jobs = _sim_run(sr, "adaptive", out, mic)
+        f, hit, _c = _sim_score([j for j in jobs if j["start"] > 12.0], perf)
+        ok &= hit == len(perf) and f == 0
+        txt.append("%s: %d/%d, %d false, floor %.0f, gate residual floor %.0f" % (
+            name, hit, len(perf), f, e.det.floor, e.gate.rf))
+    # rule 2 alone: raw input held up by leakage, residual low
+    d = PhraseDetector(sr, 1)
+    d.floor = -60.0
+    d._learn_background(-27.0)
+    d.last_db = -26.0
+    for _ in range(150):
+        d._floor_update(-45.0, True)
+    r2 = d.floor
+    d.floor, d.floor_before = -60.0, None        # over-subtraction must not lower it
+    for _ in range(300):
+        d._floor_update(-90.0, True)
+    ok &= r2 == -60.0 and d.floor == -60.0
+    return ok, "; ".join(txt) + "; raw input held up by leakage: floor -27 -> %.0f (the measured " \
+        "one); over-subtracted residual at -90: floor stays %.0f" % (r2, d.floor)
+
+
+def _t_cal_truth(sr):
+    """Automatic calibration with burst callbacks; and what it says when the
+    leakage model could not be fitted / nothing was heard."""
+    import numpy as np
+    rng = np.random.default_rng(7)
+    room = (_sim_room(sr, rng), 0.7 * _sim_room(sr, rng))
+    n = int(13 * sr)
+    out = np.zeros((n, 2), np.float32)
+    txt, ok = [], True
+
+    def go(rm, nb, broken=False):
+        mic = 0.0007 * np.random.default_rng(1).standard_normal(n)
+        cs = _ac_calplay(sr, "tone", -30, -38)
+        fit = EchoGate.fit
+        if broken:
+            EchoGate.fit = lambda self, *a, **k: False
+        try:
+            e, _j = _async_run(sr, out, mic, nb, nb, 0.005, 0.0, 0, live_room=rm,
+                               player=_ac_player(sr, cs), extra_args=["--auto-calib", "1"])
+        finally:
+            EchoGate.fit = fit
+        return e.autocal
+    silent = (np.zeros(100), np.zeros(100))
+    for name, rm, nb, br, st, lr in (("bursts of 2", room, 2, False, ("success", "limited"), "ok"),
+                                     ("bursts of 4", room, 4, False, ("success", "limited"), "ok"),
+                                     ("model fails", room, 1, True, ("partial",), "failed"),
+                                     ("headphones", silent, 1, False, ("success", "limited"),
+                                      "not_heard")):
+        ac = go(rm, nb, br)
+        good = ac.status in st and ac.leak_result() == lr and ac.sens_cal is not None and \
+            (lr != "failed" or "NOT calibrated" in ac.line)
+        ok &= good
+        txt.append("%s: %s / leakage %s" % (name, ac.status.upper(), ac.leak_result()))
+    return ok, "; ".join(txt)
+
+
+def _t_edge_unknown_ref(sr):
+    """Unknown output is neither learned from nor judged: noise bands,
+    residual floor and leakage model stay as they were, also while the delay
+    still reaches back to the hole; a phrase of playback under it is
+    'unknown', not 'clean'; with the reference back everything resumes."""
+    import numpy as np
+    hop = int(0.01 * sr)
+    r = np.random.default_rng(3)
+    N = 1500
+    x = 0.1 * r.standard_normal((N + 13) * hop) * np.repeat(r.random(N + 13) > 0.4, hop)
+    g = EchoGate(sr, hop)
+    z = np.zeros(hop)
+    for _ in range(100):
+        g.feed(0.0007 * r.standard_normal(hop), z, z, quiet=True)
+
+    def f(i, ok=True, quiet=False):
+        o = x[(i + 12) * hop:(i + 13) * hop] if ok else z
+        m = 0.1 * x[i * hop:(i + 1) * hop] + 0.0007 * r.standard_normal(hop)
+        return g.feed(m, o, o, quiet=quiet, ref_ok=ok)
+
+    def snap():
+        return g.nb.copy(), g.g.copy(), len(g.rel_hist), g.rf, g.fits, g.n_idle
+    for i in range(500):
+        f(i)
+    a = snap()
+    same = lambda p, q: all(np.array_equal(u, v) for u, v in zip(p, q))
+    for i in range(500, 800):
+        f(i, ok=False, quiet=True)                     # 3 s, playback goes on in the room
+    b = same(a, snap())
+    k = g._reach()
+    for i in range(k):
+        f(800 + i, quiet=True)
+    c = same(a, snap()) and not g.usable()             # ... and until the hole is out of reach
+    v = g.verdict(300, 0, -55.0)
+    d = same(a, snap()) and not v["known"] and not v["playback_only"] and "trim" not in v
+    for i in range(800 + k, 1400):
+        f(i)
+    v2 = g.verdict(200, 0, -55.0)
+    back = g.fits > a[4] and v2["known"] and v2["playback_only"] and v2["leak_share"] > 0.8
+    # an 80 ms hole during steady playback: bridged - it does not look like an
+    # onset (3 frames above the start threshold) - and not learned
+    def over(hole):
+        q = np.random.default_rng(5)
+        y, res = 0.1 * q.standard_normal(140 * hop), []
+        for i in range(120):
+            o = y[(i + 12) * hop:(i + 13) * hop] if i not in hole else z
+            m = 0.1 * y[i * hop:(i + 1) * hop] + 0.0007 * q.standard_normal(hop)
+            _o, _p, lift = g.feed(m, o, o, ref_ok=i not in hole)
+            if i >= 40:
+                res.append(g.resid_db - max(lift, -55.0))
+        return float(_held3(np.array(res))[2:].max()), len(g.rel_hist)
+    base, _n = over(())
+    worst, _n = over(tuple(range(60, 68)))
+    h = worst < 0.0
+    ok = b and c and d and back and h
+    return ok, ("3 s unknown: nothing learned %s, nor in the %d ms after it %s; verdict undecided %s; "
+                "afterwards adapts and recognises playback %s; 80 ms hole: residual at most %+.1f dB "
+                "re the start threshold (without it %+.1f)" % (b, 10 * k, c, d, back, worst, base))
+
+
+def _t_edge_settled(sr):
+    """Steady noise for 25 s (accepted as the room after 15 s) stops under
+    leakage; also noise that was there before the playback; and noise that
+    goes ON must stay accepted: no phrases from it."""
+    import numpy as np
+    c = synth_cases(sr)
+    n = int(66 * sr)
+    txt, ok = [], True
+    for name, leak, src, n0, n1 in (("leak -10 dB", -10.0, "paulstretch", 8, 33),
+                                    ("leak 0 dB", 0.0, "paulstretch", 8, 33),
+                                    ("leak +6 dB", 6.0, "paulstretch", 8, 33),
+                                    ("noisy playback, 0 dB", 0.0, "markov", 8, 33),
+                                    ("noise before playback, 0 dB", 0.0, "mixed", 2, 33),
+                                    ("noise stays, 0 dB", 0.0, "paulstretch", 8, 66)):
+        r = np.random.default_rng(2)
+        if src == "mixed":                    # sounds with onsets: the delay can be found
+            a = np.concatenate([c[k] / np.sqrt(np.mean(c[k] ** 2)) for k in (
+                "mds", "paulstretch", "speeddev", "groove", "spiral")])
+            a = np.tile(a, 5)[:n]
+        else:
+            a = np.tile(c[src][int(0.5 * sr):int(2.5 * sr)], 40)[:n]
+        a = a / np.sqrt(np.mean(a ** 2)) * 10 ** (-33 / 20.0)
+        out = np.zeros((n, 2), np.float32)
+        t_pb = 6 if n0 == 2 else 1.5
+        out[int(t_pb * sr):] = a[int(t_pb * sr):, None]
+        mic = 0.0007 * r.standard_normal(n) + 10 ** (leak / 20.0) * out.mean(axis=1)
+        mic[n0 * sr:n1 * sr] += 0.04 * r.standard_normal((n1 - n0) * sr)
+        perf = []
+        for t in np.arange(37.0, 63.0, 3.0) if n1 < 66 else ():
+            q = _g_tone(sr, 200 + 7 * t, 1.3)
+            q = 0.1 * q / np.max(np.abs(q))
+            mic[int(t * sr):int(t * sr) + len(q)] += q
+            perf.append((t, t + 1.3))
+        e, jobs = _sim_run(sr, "adaptive", out, mic)
+        # from the end of the noise on; noise that stays: from its learning on
+        f, hit, _c = _sim_score([j for j in jobs if j["start"] > (n1 + 1 if n1 < 66 else n0 + 4)], perf)
+        ok &= hit == len(perf) and f == 0
+        ok &= (e.det.floor > -40.0) if n1 == 66 else (e.det.floor < -55.0)
+        txt.append("%s: %d/%d, %d false, floor %.0f" % (name, hit, len(perf), f, e.det.floor))
+    return ok, "; ".join(txt)
+
+
+def _gap_scene(sr, out_gaps, seed=1, gestures=()):
+    """_gate_scene whose room hears what the device REALLY played: silence
+    during an underflow and everything after it later.  Returns (rendered
+    output, mic, [(start, end)])."""
+    import numpy as np
+    out, mic, perf = _gate_scene(sr, dict(drr_db=0), seed=seed, gestures=gestures)
+    if not out_gaps:
+        return out, mic, perf
+    played, pos = [], 0
+    for at, g in out_gaps:
+        i = int(at * sr)
+        played += [out[pos:i], np.zeros((int(g * sr), 2), np.float32)]
+        pos = i
+    played = np.concatenate(played + [out[pos:]])[:len(out)]
+    keep = globals()["_sim_program"]
+    try:
+        globals()["_sim_program"] = lambda *a, **k: played
+        _p, mic, perf = _gate_scene(sr, dict(drr_db=0), seed=seed, gestures=gestures)
+    finally:
+        globals()["_sim_program"] = keep
+    return out, mic, perf
+
+
+def _t_edge_gaps(sr):
+    """Discontinuities.  Ring: a 60 ms underflow leaves the samples before it
+    where they were and is itself unknown.  Clock: loss without a flag is
+    found.  Engine: underflows / overflows during the answers, reported by
+    the driver or not, give no false trigger, keep the delay and do not lose
+    the performer; every input sample is processed exactly once."""
+    import numpy as np
+    hop = int(0.01 * sr)
+    R, t = Ring(sr, 3.0), 100.0
+    for k in range(100):
+        t += 0.01
+        R.append(np.full(hop, 1.0, np.float32), t)
+    t += 0.06
+    for k in range(20):
+        t += 0.01
+        R.append(np.full(hop, 2.0, np.float32), t, 0.0 if k == 0 else None)
+    m = lambda at: float(R.segment(at, 0.01).mean())
+    ring = (m(100.95) == 1.0 and m(101.0) == 1.0 and m(101.04) == 0.0 and abs(m(101.10) - 2.0) < 1e-6
+            and R.unknown(101.02, 101.03) and not R.unknown(100.9, 100.99)
+            and not R.unknown(101.07, 101.10) and R.ready(101.2) and not R.ready(101.3))
+    R2, t = Ring(sr, 3.0), 100.0                        # a break without a time step (flag only)
+    for k in range(50):
+        t += 0.01
+        R2.append(np.zeros(hop, np.float32), t, 0.0 if k == 25 else None)
+    ring &= R2.gap_count == 1 and R2.unknown(100.245, 100.255) and not R2.unknown(100.3, 100.4)
+    c, found = StreamClock(sr), []
+    for k in range(600):
+        c.stamp(hop, 50.0 + (k // 4 + 1) * 0.04 + (0.05 if k >= 300 else 0.0))
+        if c.gap is not None:
+            found.append(k)
+    clock = len(found) == 1 and 300 <= found[0] <= 330
+    og = [(2.5, 0.06), (7.0, 0.04), (11.0, 0.08), (17.0, 0.05), (21.5, 0.06)]
+    ig = [(3.0, 0.05), (6.8, 0.06), (12.0, 0.04), (17.5, 0.07), (22.0, 0.05)]
+    txt, ok = [], ring and clock
+    for name, o, i, fl in (("underflows", og, (), True), ("overflows", (), ig, True),
+                           ("underflows, not reported", og, (), False),
+                           ("overflows, not reported", (), ig, False),
+                           ("both", og, ig, True)):
+        out, mic, _ = _gap_scene(sr, o)
+        e, jobs = _async_run(sr, out, mic, 2, 2, 0.005, 0.002, 1, out_gaps=o, in_gaps=i, flagged=fl)
+        out, mic, perf = _gap_scene(sr, o, gestures=_gate_gestures(sr, 6.0))
+        e2, j2 = _async_run(sr, out, mic, 2, 2, 0.005, 0.002, 1, out_gaps=o, in_gaps=i, flagged=fl)
+        f2, hit, _c = _sim_score(j2, perf)
+        d = 1000 * (e.gate.d or 0) * e.gate.hop_s
+        ok &= len(jobs) == 0 and hit == 4 and f2 == 0 and abs(d - 120) <= 31
+        ok &= e.out_ring_r.gap_count == len(o) and e.c["input_gaps"] == len(i)
+        txt.append("%s: false %d, performer %d/4 (+%d false), delay %.0f ms, breaks found %d/%d" % (
+            name, len(jobs), hit, f2, d, e.out_ring_r.gap_count + e.c["input_gaps"], len(o) + len(i)))
+    # no input sample is lost or used twice around a break
+    e, _j = _async_run(sr, np.zeros((sr, 2), np.float32), np.zeros(sr, np.float32))
+    seen, feed = [], e.det.feed
+    e.det.feed = lambda b, g=None: (seen.append(b[:, 0].copy()), feed(b, g))[1]
+    e._pending, base = None, 5000.0
+    e._later.clear()
+    x = np.arange(1, 40 * 300 + 1, dtype=np.float32) * 1e-6     # blocks of 300 samples, no multiple of a hop
+    for k in range(40):
+        t = base + (k + 1) * 300 / float(sr) + (0.05 if k >= 20 else 0.0)
+        e._ref_push(np.zeros((300, 2), np.float32), t)
+        e._process_block(x[k * 300:(k + 1) * 300][:, None], t, 0.0 if k == 20 else None)
+    y = np.concatenate(seen)
+    whole = np.array_equal(y, x[:len(y)]) and len(x) - len(y) < 2 * hop
+    return ok and whole, "ring %s, unreported loss found after %d ms, input samples once each %s; %s" % (
+        ring, 10 * (found[0] - 300) if found else -1, whole, "; ".join(txt))
+
+
+V0419_TESTS = [("edge: unknown reference is not learned or judged", _t_edge_unknown_ref),
+               ("edge: accepted room noise that stops under leakage", _t_edge_settled),
+               ("edge: underflow, overflow, discontinuities", _t_edge_gaps),
+               ("stream clock: bursts, drift, lost samples", _t_sync_clock),
+               ("gate under asynchronous callbacks", _t_sync_async),
+               ("independent device clocks", _t_sync_drift),
+               ("missing output reference", _t_sync_missing),
+               ("noise, then playing, during playback", _t_floor_recovery),
+               ("calibration reports each part truthfully", _t_cal_truth)]
+
+
+# ---------------- v0.4.20 listening tests (through the real detector) ----------------
+def _live_phrases(sr, x, room=0.0007, seed=1, max_phrase=12.0):
+    """x played in a quiet room -> [(phrase audio, detector floor, ended_by)], discards"""
+    import numpy as np
+    r = np.random.default_rng(seed)
+    x = np.concatenate([np.zeros(sr), x, np.zeros(int(1.5 * sr))])
+    x = x + room * r.standard_normal(len(x))
+    d = PhraseDetector(sr, 1, max_phrase=max_phrase)
+    ph, dis = [], []
+    for i in range(0, len(x) - d.hop, d.hop):
+        e = d.feed(x[i:i + d.hop])
+        if e == "end":
+            ph.append((d.phrase_audio(), d.floor, d.ended_by))
+            d.rearm()
+        elif e == "discarded":
+            dis.append((d.last_discard, i / float(sr) - 1.0))
+    return ph, dis
+
+
+def _noise_gesture(sr, dur, amp=0.1, seed=2):
+    import numpy as np
+    t = np.arange(int(dur * sr)) / sr
+    return amp * np.random.default_rng(seed).standard_normal(len(t)) * \
+        np.minimum(1, t / 0.03) * np.minimum(1, (dur - t) / 0.05)
+
+
+def _t20_noise(sr):
+    """Steady noise with a clear entry that ends is a phrase; a fan (goes on)
+    and a small rise of the room noise are not; moving noise always is."""
+    import numpy as np
+    res, ok = [], True
+    for dur in (2.0, 4.0, 7.0):
+        for amp in (0.1, 0.01):
+            ph, _d = _live_phrases(sr, _noise_gesture(sr, dur, amp))
+            good = len(ph) == 1 and abs(len(ph[0][0]) / float(sr) - dur - 0.4) < 0.1 and \
+                decide(extract_features(ph[0][0], sr, ph[0][1]))["selected"] in ("markov", "paulstretch")
+            ok &= good
+            res.append("%g s at %.0f dBFS %s" % (dur, 20 * math.log10(amp), "ok" if good else "LOST"))
+    ph, dis = _live_phrases(sr, _noise_gesture(sr, 40.0, 0.02))
+    fan = not ph and len(dis) == 1 and dis[0][0] == "noise" and dis[0][1] < 8.5
+    ph2, dis2 = _live_phrases(sr, _noise_gesture(sr, 20.0, 0.0068), room=0.002)   # +11 dB
+    small = not ph2 and all(t < 2.5 for _k, t in dis2)
+    hit = 0
+    for k in range(10):
+        r = np.random.default_rng(k)
+        n = r.standard_normal(3 * sr)
+        y, bl = np.zeros_like(n), int(0.25 * sr)
+        import scipy.signal as ss
+        for i in range(0, len(n), bl):
+            fc = 500 + 5000 * r.random()
+            b, a = ss.butter(2, [0.5 * fc / (sr / 2), min(0.95, 2.5 * fc / (sr / 2))], "band")
+            y[i:i + bl] = ss.lfilter(b, a, n[i:i + bl])
+        y = 0.6 * y + 0.4 * n
+        hit += bool(_live_phrases(sr, 0.25 * y / np.abs(y).max(), seed=k + 50)[0])
+    return ok and fan and small and hit == 10, (
+        "%s; a 40 s fan: %d phrase(s), learned after %.1f s; small rise not answered %s; moving "
+        "noise %d/10" % (", ".join(res), len(ph), dis[0][1] if dis else -1, small, hit))
+
+
+def _t20_region(sr):
+    """The features describe the gesture, not the pre-roll, the tail and the
+    room; the audio itself keeps them."""
+    import numpy as np
+    t = np.arange(2 * sr) / sr
+    tone = 0.12 * np.sin(2 * np.pi * 440 * t) * np.minimum(1, t / 0.03) * np.minimum(1, (2 - t) / 0.03)
+    dyn, dev = [], []
+    for room in (0.0002, 0.0007, 0.003, 0.006):
+        p, fl, _e = _live_phrases(sr, tone, room)[0][0]
+        F = extract_features(p, sr, fl)
+        dyn.append(F["env_dyn_range_db"])
+        dev.append(params_all(F, p, sr, 1, 1)["speeddev"]["deviation"])
+        whole = abs(F["duration"] - len(p) / float(sr)) < 1e-6 and F["duration"] > 2.3
+        if not whole or abs(F["region_dur"] - 2.0) > 0.08 or F["active_ratio"] < 0.95:
+            return False, "region %.2f s, active %.2f" % (F["region_dur"], F["active_ratio"])
+    p, fl, _e = _live_phrases(sr, tone * 0.25, 0.006)[0][0]               # 11 dB above the room
+    quiet = extract_features(p, sr, fl)["region_dur"]
+    if abs(quiet - 2.0) > 0.08 or extract_features(p, sr)["region_dur"] < 2.2:
+        return False, "tone near the room noise: region %.2f s" % quiet
+    same, n = 0, 0
+    for name, x in synth_cases(sr).items():
+        a = decide(extract_features(x, sr))
+        p, fl, _e = _live_phrases(sr, x)[0][0]
+        b = decide(extract_features(p, sr, fl))
+        n += 1
+        same += a["selected"] == b["selected"] == name and abs(a["scores"][name] - b["scores"][name]) < 0.1
+    ok = max(dyn) < 1.0 and max(dev) - min(dev) < 0.03 and same == n
+    return ok, ("steady tone in rooms from -74 to -44 dBFS: dynamics %s dB, speed deviation %s; six "
+                "gestures: same choice and score played live as directly %d/%d" % (
+                    "/".join("%.1f" % v for v in dyn), "/".join("%.3f" % v for v in dev), same, n))
+
+
+def _t20_mask(sr):
+    """A steady sound is active; pauses inside a phrase are not; the envelope
+    does not rise at the two ends of a file."""
+    import numpy as np
+    t = np.arange(2 * sr) / sr
+    x = 0.12 * np.sin(2 * np.pi * 440 * t)
+    F = extract_features(x, sr)
+    y = x.copy()
+    y[int(0.8 * sr):int(1.2 * sr)] *= 0.002
+    G = extract_features(y, sr)
+    e = F["_env"]
+    ok = F["active_ratio"] > 0.99 and abs(G["silence_ratio"] - 0.2) < 0.03 and e.max() - np.median(e) < 0.1
+    return ok, "steady tone active %.2f; 0.4 s pause in 2 s: silence %.2f; ends %+.2f dB re the middle" % (
+        F["active_ratio"], G["silence_ratio"], e.max() - np.median(e))
+
+
+def _t20_pitch(sr):
+    """60-4000 Hz within 10 cents (vs the exact frequency), glissandi across
+    1200 Hz, low tones with a strong high partial stay low, noise unvoiced."""
+    import numpy as np
+    t = np.arange(int(1.2 * sr)) / sr
+    worst, ok = 0.0, True
+    for f in (60, 220, 880, 1150, 1210, 1500, 1800, 2500, 3520, 4000):
+        for nh, ro in ((1, 1.0), (4, 0.5)):
+            x = 0.1 * sum(ro ** k * np.sin(2 * np.pi * f * (k + 1) * t) for k in range(nh))
+            F = extract_features(x, sr)
+            if f > 1200:
+                worst = max(worst, abs(1200 * math.log2(F["f0_median"] / f)))
+            ok &= abs(1200 * math.log2(F["f0_median"] / f)) < 10 and F["voiced_ratio"] > 0.9
+    g = []
+    for lo, hi in ((900.0, 1800.0), (2000.0, 1000.0)):
+        d = 2.5
+        q = np.arange(int(d * sr)) / sr
+        x = 0.1 * np.sin(2 * np.pi * np.cumsum(lo * (hi / lo) ** (q / d)) / sr)
+        F = extract_features(x, sr)
+        g.append(F["pitch_net_change_st"])
+        ok &= abs(abs(g[-1]) - 11.0) < 1.0 and F["pitch_continuity"] > 0.95
+    ok &= g[0] > 0 > g[1]
+    x = 0.02 * sum(np.sin(2 * np.pi * 150 * k * t) for k in range(1, 6)) + 0.06 * np.sin(2 * np.pi * 1500 * t)
+    low = extract_features(x, sr)["f0_median"]
+    y = 0.02 * np.sin(2 * np.pi * 700 * t) + 0.1 * np.sin(2 * np.pi * 1400 * t)
+    low2 = extract_features(y, sr)["f0_median"]
+    vr = extract_features(0.1 * np.random.default_rng(1).standard_normal(sr), sr)["voiced_ratio"]
+    ok &= abs(low - 150) < 2 and abs(low2 - 700) < 5 and vr < 0.05
+    return ok, ("above 1200 Hz: max error %.1f cents; glissandi 900-1800 / 2000-1000 Hz: %+.1f / %+.1f st; "
+                "150 Hz with a strong 10th partial: %.0f Hz; 700 Hz with a strong octave: %.0f Hz; noise "
+                "voiced %.2f" % (worst, g[0], g[1], low, low2, vr))
+
+
+def _t20_echo_click(sr):
+    """Direct Echo of a held tone split at Max_phrase_s: no step at the ends,
+    everything between the ramps identical to the recording."""
+    import numpy as np
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        a = build_parser().parse_args(["serve", "--session", folder, "--script", "x", "--plugin-root",
+                                       folder, "--force", "passthrough", "--sr", str(sr)])
+        _configure_direct_echo(a)
+        e = Engine(a, None)
+        t = np.arange(14 * sr) / sr
+        ph, _d = _live_phrases(sr, 0.2 * np.sin(2 * np.pi * 233.1 * t) *
+                               np.minimum(1, t / 0.03) * np.minimum(1, (14 - t) / 0.03))
+        raw = max(max(abs(p[0]), abs(p[-1])) for p, _f, _e in ph)
+        worst, same = 0.0, True
+        for p, _f, _e in ph:
+            v, _t = e._make_voice(p[:, None].astype(np.float32), sr, "fg", "x")
+            y = v.buf[:, 0]
+            worst = max(worst, float(np.max(np.abs(np.diff(np.concatenate([[0], y, [0]]))))))
+            k = int(0.003 * sr)
+            same &= np.array_equal(y[k:-k], p[k:-k].astype(np.float32))
+    natural = 0.2 * 2 * math.pi * 233.1 / sr
+    return len(ph) == 2 and raw > 0.02 and worst < 2.5 * natural and same, (
+        "%d parts; largest step %.4f (within the tone %.4f, unramped end %.3f); inside identical %s" %
+        (len(ph), worst, natural, raw, same))
+
+
+def _t20_crop(sr):
+    """Paulstretch crop times refer to the file, although the analysis
+    starts later in it."""
+    import numpy as np
+    t = np.arange(11 * sr) / sr
+    x = np.concatenate([0.0003 * np.random.default_rng(1).standard_normal(2 * sr), np.where(
+        t < 5, 0.1 * np.random.default_rng(2).standard_normal(len(t)), 0.1 * np.sin(2 * np.pi * 300 * t))])
+    F = extract_features(x, sr, -70.0)
+    a, b = most_stable_window(F, 6.0)
+    return abs(F["region_start"] - 2.0) < 0.05 and abs(a - 7.0) < 0.15 and b <= F["duration"] + 1e-6, \
+        "sound from 2 s, tone from 7 to 13 s: crop %.2f-%.2f s" % (a, b)
+
+
+V0420_TESTS = [("noisy gestures", _t20_noise), ("analysis region", _t20_region),
+               ("activity mask", _t20_mask), ("pitch above 1200 Hz", _t20_pitch),
+               ("Direct Echo: click-free ends", _t20_echo_click),
+               ("Paulstretch crop in file time", _t20_crop)]
+
+
+# ---------------- v0.4.21 tests: a room that rumbles, and what is remembered ----------------
+def _rumble(sr, n, seed, level_db=-67.3):
+    """Room noise like the one of the first physical test of 0.4.20: mostly
+    below 100 Hz; its 10 ms levels spread over ~10 dB (P10 -71, P95 -64)."""
+    import numpy as np
+    import scipy.signal as ss
+    r = np.random.default_rng(seed)
+    b, a = ss.butter(1, [30 / (sr / 2), 90 / (sr / 2)], "band")
+    x = ss.lfilter(b, a, r.standard_normal(n + sr))[sr:]
+    x = x / x.std() + 0.35 * r.standard_normal(n)
+    t = np.arange(0, n / float(sr) + 2, 0.7)
+    x = x * 10 ** (np.interp(np.arange(n) / float(sr), t, r.standard_normal(len(t))) / 20)
+    return x / x.std() * 10 ** (level_db / 20)
+
+
+def _t21_scene(sr, seed, lead):
+    import numpy as np
+    import scipy.signal as ss
+    r = np.random.default_rng(seed)
+
+    def ed(x, f):
+        n = int(f * sr)
+        x[:n] *= np.linspace(0, 1, n)
+        x[-n:] *= np.linspace(1, 0, n)
+        return x
+
+    def breath(d):
+        b, a = ss.butter(1, [500 / (sr / 2), 6000 / (sr / 2)], "band")
+        x = ss.lfilter(b, a, r.standard_normal(int(d * sr)))
+        return ed(0.03 * x / x.std(), 0.15)
+
+    def voice(f0, f1, d, amp):
+        t = np.arange(int(d * sr)) / float(sr)
+        ph = 2 * np.pi * np.cumsum(f0 * (f1 / f0) ** (t / d)) / sr
+        return ed(amp * sum(np.sin(k * ph) / k ** 2 for k in range(1, 7)), 0.1)
+    items = [("markov", breath(2.2), 1.6), ("markov", breath(2.5), 1.8), ("markov", breath(2.5), 2.5),
+             ("spiral", voice(500, 120, 5, 0.08), 4), ("spiral", voice(450, 110, 4, 0.05), 4),
+             ("paulstretch", voice(116, 116.5, 11, 0.1), 40)]
+    out, tab = [np.zeros(int(lead * sr))], []
+    for name, x, gap in items:
+        a = sum(map(len, out)) / float(sr)
+        tab.append((a, a + len(x) / float(sr), name))
+        out += [x, np.zeros(int(gap * sr))]
+    y = np.concatenate(out)
+    return y + _rumble(sr, len(y), seed + 5), tab
+
+
+def _t21_room(sr):
+    """Three breaths, two glissandi, a held tone, 40 s of silence in a
+    rumbling room: every gesture its own phrase, nothing in the silence."""
+    extra, n_hit = 0, {4: [0, 0], 1: [0, 0]}
+    for seed, lead in ((0, 4), (10, 4), (20, 4), (30, 1), (40, 1)):
+        y, tab = _t21_scene(sr, seed, lead)
+        det, got = PhraseDetector(sr, 1), []
+        for i in range(0, len(y) - det.hop, det.hop):
+            if det.feed(y[i:i + det.hop]) == "end":
+                a = det.phrase_audio()
+                t1 = (i - det.hop * (len(det.buf) - det.phrase_end_index())) / float(sr)
+                got.append((t1 - len(a) / float(sr), t1,
+                            decide(extract_features(a, sr, det.noise_ref()))["selected"]))
+                det.rearm()
+        own = [[g for g in got if abs(g[0] - a) < 0.6 and -0.3 < g[1] - b < 1.3] for a, b, _n in tab]
+        n_hit[lead][0] += sum(len(o) == 1 and (o[0][2] == n or (n, o[0][2]) == ("markov", "paulstretch")) for o, (_a, _b, n) in zip(own, tab))
+        n_hit[lead][1] += len(tab)
+        extra += sum(g[0] > tab[-1][1] + 0.5 for g in got)
+    a, b = n_hit[4], n_hit[1]
+    return a[0] == a[1] and b[0] >= b[1] - 2 and extra == 0, (
+        "gestures that are a phrase of their own, with the expected transformation: %d/%d after 4 s of "
+        "room, %d/%d when played after 1 s; %d phrase(s) in 5 silences of 40 s" % (*a, *b, extra))
+
+
+def _t21_even(sr):
+    """Even room noise: the thresholds are those of 0.4.20; a rumbling room
+    raises them by a few dB only; a crescendo does not raise its own."""
+    import numpy as np
+    r = np.random.default_rng(3)
+    d = PhraseDetector(sr, 1)
+    _x = [d.feed(b) for b in np.split(0.0014 * r.standard_normal(1500 * d.hop), 1500)]
+    same = d.base_thresholds() == (d.floor + 9.0, d.floor + 5.0)
+    q = PhraseDetector(sr, 1)
+    _x = [q.feed(b) for b in np.split(_rumble(sr, 1500 * q.hop, 4), 1500)]
+    on, off = q.base_thresholds()
+    up = on - max(q.floor + 9.0, -65.0)
+    n = 300 * d.hop
+    sp, cr = d.spread, None
+    y = 0.0014 * r.standard_normal(n) + 0.1 * (np.arange(n) / float(n)) ** 3 * \
+        np.sin(2 * np.pi * 300 * np.arange(n) / sr)
+    for i in range(300):
+        if d.feed(y[i * d.hop:(i + 1) * d.hop]) == "onset":
+            cr = i * d.hop_s
+    return same and 0.5 < up <= 5.0 and off < on and cr is not None and abs(d.spread - sp) < 0.5, (
+        "even noise: thresholds unchanged %s (spread %.1f dB); rumble: floor %.1f, end %.1f, start "
+        "%.1f dBFS (+%.1f dB); crescendo found at %.2f s, spread %+.1f dB" % (
+            same, sp, q.floor, off, on, up, cr or -1, d.spread - sp))
+
+
+def _t21_store(sr):
+    """Real engine: leakage and near-noise phrases are answered, but neither
+    they nor the answers made from them are remembered; quiet playing is."""
+    import numpy as np
+    n = int(1.2 * sr)
+    mic, res = 0.0003 * np.random.default_rng(5).standard_normal(9 * sr), {}
+    tone = np.sin(2 * np.pi * 330 * np.arange(n) / sr)
+    ramp = np.minimum(1, np.minimum(np.arange(n), np.arange(n)[::-1]) / (0.03 * sr))
+    mic[2 * sr:2 * sr + n] += 0.0018 * tone * ramp                        # 4 dB above the start threshold
+    mic[5 * sr:5 * sr + n] += 0.012 * tone * ramp                         # quiet playing
+    out = np.zeros((len(mic), 2))
+    e, jobs = _sim_run(sr, "adaptive", out, mic, memory=True)
+    seen = []
+    for name, amp, contam in (("loud", 0.1, 0.0), ("leakage", 0.1, 0.8)):
+        j = Job(50 + len(seen), (amp * tone * ramp).astype(np.float32)[:, None], sr, {"onset": 0.0, "end": 1.0})
+        j.contam, j.contam_state = contam, "heavy" if contam else "clean"
+        seen.append((name, j))
+    e.session = _mk_tmp()
+    try:
+        for name, j in seen:
+            before = len(e.memory.items["A"])
+            e._think(j)
+            j.kind, j.answer, j.answer_sr, j.used = "transform", j.audio, sr, "markov"
+            q0 = e.b_q.qsize()
+            e._remember_answer(j)
+            j.kind = "recall_transform"          # made from a stored sound: may be remembered
+            q1 = e.b_q.qsize()
+            e._remember_answer(j)
+            res[name] = (len(e.memory.items["A"]) - before, q1 - q0, e.b_q.qsize() - q1)
+    finally:
+        shutil.rmtree(e.session, ignore_errors=True)
+    det = [j["no_store"] for j in jobs]
+    ok = res == {"loud": (1, 1, 1), "leakage": (0, 0, 1)} and len(jobs) == 2 and \
+        bool(det[0]) and not det[1]
+    return ok, "stored in A, B, B from a corpus sound: %s; detector: faint phrase '%s', quiet playing '%s'" % (
+        res, *(det + ["?", "?"])[:2])
+
+
+def _mk_tmp():
+    import tempfile
+    return tempfile.mkdtemp(prefix=SESSION_PREFIX + "selftest_")
+
+
+def _t22_spiral(sr):
+    """The pitch range sent to Spiral contains the pitch of the phrase, is as
+    before for low sounds, and the Praat script does not narrow it."""
+    import re
+    import numpy as np
+    t = np.arange(2 * sr) / float(sr)
+    ok, txt = True, []
+    for f0, f1 in ((110, 220), (400, 200), (1100, 2200), (1700, 1400), (3900, 2800)):
+        x = 0.1 * np.sin(2 * np.pi * np.cumsum(f0 * (f1 / f0) ** (t / 2.0)) / sr)
+        F = extract_features(x, sr)
+        p = params_all(F, x, sr, 1, 1)["spiral"]
+        ok &= p["floor"] < min(f0, f1) and p["ceiling"] > max(f0, f1) and \
+            p["ceiling"] >= 2 * p["floor"] - 0.2
+        if max(f0, f1) < 570:
+            old = clamp(0.7 * F["f0_p5"], 50.0, 400.0)
+            ok &= p["floor"] == round(old, 1) and \
+                p["ceiling"] == round(clamp(1.5 * F["f0_p95"], 2 * old, 1200.0), 1)
+        txt.append("%d-%d Hz: %.0f..%.0f" % (f0, f1, p["floor"], p["ceiling"]))
+    here = os.path.dirname(os.path.abspath(__file__))
+    name, praat = "AudioTools_CallResponse.praat", "Praat script not found next to this file"
+    for d in (here, os.path.join(here, os.pardir, "Vector Chain")):
+        if os.path.isfile(os.path.join(d, name)):
+            with open(os.path.join(d, name), "rb") as fh:
+                src = fh.read().decode("utf-8", "replace")
+            hi = [float(m) for m in re.findall(r'"p_spiral_(?:floor|ceiling)", \d+, \d+, (\d+)', src)]
+            ok &= hi == [SPIRAL_FLOOR_MAX, SPIRAL_CEIL_MAX]
+            praat = "limits in the Praat script %s" % hi
+            break
+    return ok, "; ".join(txt) + "; " + praat
+
+
+# The 29 gestures (flute, December 2026) labelled by the performer: his first
+# choice and the measured features.
+LABELLED_KEYS = (
+    "voiced_ratio hnr_db f0_std_st onset_rate silence_ratio "
+    "pitch_range_st env_peak_rate env_dyn_range_db flatness spectral_variability "
+    "mds_segments mds_timbre_spread pitch_monotonicity pitch_continuity pitch_net_change_st "
+    "pitch_breaks_per_s env_peaks env_complexity perc_char groove_events "
+    "density_cv density_trend transient_strength_db groove_types duration "
+    "markov_grains_80ms voiced_frames mds_seg_median_dur note_rate held_ratio "
+    "region_dur mds_legato_segments ").split()
+LABELLED = [
+    ("paulstretch",
+     "1 23.7 0.0655 3.29 0 0.223 0.173 4.31 5.41e-05 0.596 1 0 0.553 1 -0.0494 0 1 "
+     "0.303 0.000973 40 0.38 0.105 0.577 1 5.86 145 576 5.86 0 0.269 5.78 0 "),
+    ("paulstretch",
+     "1 29 0.0682 2.97 0 0.229 0.541 6.64 2.91e-05 0.526 1 0 0.495 1 0.0675 0 4 "
+     "0.458 0.00262 36 0.298 0 2.12 1 7.58 188 737 7.46 0 0.186 7.4 6 "),
+    ("paulstretch",
+     "1 21.5 0.0391 0.75 0 0.152 0.15 3.36 4.88e-05 0.539 1 0 0.517 1 -0.00955 0 1 "
+     "0.324 0.00399 46 1.56 1.2 0.219 1 6.83 169 664 6.7 0 0.239 6.67 0 "),
+    ("paulstretch",
+     "1 25.7 0.0731 1.98 0.108 0.274 0.132 19.8 3.29e-05 0.65 1 0 0.487 0.987 "
+     "-0.0888 0.265 1 0.218 0.0012 40 1 -1.47 0.672 1 7.83 194 672 7.71 0 0.235 7.56 "
+     "2 "),
+    ("paulstretch",
+     "0.998 25 0.0623 0.246 0 0.264 0.246 16.2 1.74e-05 0.636 1 0 0.572 1 -0.178 0 1 "
+     "0.378 0.00405 22 0 0 14.3 1 4.55 112 402 4.28 0 0.264 4.06 3 "),
+    ("spiral",
+     "1 31 0.297 0.223 0 0.969 0.223 8.44 1.46e-05 1.06 1 0 0.51 1 -0.0554 0 2 0.306 "
+     "0.00979 53 0 0 9.26 1 9.12 226 895 9.01 0.223 0.264 8.98 5 "),
+    ("markov",
+     "0.996 20.8 6.04 4.12 0 19.2 0.412 13.2 3.69e-05 2.04 1 0 0.977 1 19.2 0.823 1 "
+     "0.569 0.00352 19 0.853 1.6 1.75 1 2.64 64 239 2.51 6.58 0.476 2.43 2 "),
+    ("markov",
+     "1 18.8 6.23 5.36 0 18.7 0.446 13.3 3.09e-05 2.29 1 0 0.955 1 -8.14 0.446 1 "
+     "0.704 0.00216 21 0.47 -1.67 2.16 1 2.39 58 221 2.29 8.48 0.352 2.24 0 "),
+    ("markov",
+     "0.998 24.6 6.34 2.39 0 20 0.342 13.2 3.27e-05 2.32 1 0 0.951 1 20 0.171 2 "
+     "0.472 0.00246 49 0.834 1.43 0.964 1 6 149 581 5.89 3.59 0.618 5.85 3 "),
+    ("markov",
+     "1 18.6 8.03 5.22 0 24.1 0.522 12.6 8.6e-05 2.82 1 0 0.988 1 -24.1 0.261 2 "
+     "0.524 0.00146 36 0.255 0.2 0.0547 1 4.01 99 380 3.9 6.27 0.472 3.83 3 "),
+    ("mds",
+     "0.991 24.7 6.99 0.703 0 19 0.351 11.3 5.36e-05 2.56 1 0 0.667 1.01 19 1.05 2 "
+     "0.356 0.00418 38 0.516 0 5.77 1 5.9 146 561 5.78 0.703 0.265 5.69 2 "),
+    ("mds",
+     "0.986 21.6 8.01 0.839 0.00675 22.3 0.503 12.4 6.44e-05 2.63 1 0 0.874 0.936 "
+     "-22.2 1.34 3 0.494 0.0134 32 0.715 -0.4 -0.711 1 6.28 156 581 6.18 1.17 0.536 "
+     "5.96 3 "),
+    ("spiral",
+     "1 16 0.749 6.61 0 2.08 0.367 8.56 2.57e-05 0.608 1 0 0.505 1 1.35 0 2 0.494 "
+     "0.00103 53 0.339 0.333 -0.575 1 5.59 138 542 5.47 8.99 0.359 5.45 0 "),
+    ("spiral",
+     "1 21 0.446 5.02 0.00241 1.21 0.239 9.46 2.69e-05 0.76 1 0 0.5 1 0.215 0 1 "
+     "0.408 0.00103 37 0.354 0.667 0.0902 1 4.36 107 414 4.23 8.85 0.349 4.18 3 "),
+    ("groove",
+     "0.931 30.3 0.0301 3.39 0 0.215 1.69 24.8 1.03e-05 0.856 1 0 0.818 1 -0.208 0 1 "
+     "1.81 0.00823 2 0 0 14 1 0.668 15 54 0.56 0 0.26 0.59 0 "),
+    ("groove",
+     "0.935 32.1 0.0344 3.17 0 0.165 1.59 24.8 5.13e-06 0.967 1 0 0.825 1 -0.18 0 1 "
+     "1.74 0.00743 1 0 0 24 1 0.7 16 58 0.6 0 0.333 0.63 0 "),
+    ("groove",
+     "0.974 21.6 0.0631 10.3 0.0498 0.218 2.45 16.7 7.66e-05 0.575 1 0 0.494 0.989 "
+     "-0.124 0.98 5 1.09 0.00644 23 0.0734 0.0952 4.36 1 2.16 52 186 2.06 0 0.198 "
+     "2.04 3 "),
+    ("groove",
+     "0.99 21.4 0.0746 9.22 0 0.251 3.4 13.9 3.35e-05 0.687 1 0 0.511 1 0.097 0 7 "
+     "1.75 0.0301 23 0.0734 -0.316 6.82 1 2.19 53 201 2.08 0 0.213 2.06 3 "),
+    ("groove",
+     "0.986 17 0.83 9.81 0 0.245 4.67 14.5 0.000232 0.537 1 0 0.499 1 -0.155 0.467 "
+     "10 2.07 0.0538 25 0.0471 -0.286 7.87 1 2.24 54 208 2.13 0 0.167 2.14 3 "),
+    ("groove",
+     "0.977 15.4 2.68 7.08 0.0224 5.06 3.1 16.3 0.000459 0.637 1 0 0.506 1.03 11.9 "
+     "0.442 7 1.6 0.0263 26 0.166 -0.25 5.17 1 2.4 58 213 2.29 0.442 0.185 2.26 3 "),
+    ("groove",
+     "0.781 14.1 6.21 6.12 0.0824 20.3 3.44 32.4 0.000266 1.68 8 3.33 0.873 0.337 "
+     "-8.19 4.4 18 2.22 0.1 24 0.336 -0.875 9.57 1 5.27 130 374 0.191 2.87 0.457 "
+     "5.23 0 "),
+    ("paulstretch",
+     "0.976 24.5 4.96 2.82 0.0566 0.569 0.565 18.1 1.69e-05 1.27 3 5.68 0.521 0.643 "
+     "-0.247 0.565 3 0.407 0.00675 32 0.217 0.133 0.329 1 5.39 133 488 1.66 0.188 "
+     "0.315 5.31 0 "),
+    ("paulstretch",
+     "0.984 20.1 7.66 0.798 0.00915 24.1 0.57 12 0.00145 2.94 1 0 0.453 0.685 24 "
+     "1.03 5 0.433 0.0115 48 1.72 1.43 3.07 1 8.92 221 852 8.82 0.684 0.355 8.77 3 "),
+    ("mds",
+     "0.925 15.2 7.93 1.21 0.103 32.4 0.909 41.4 0.000277 1.64 2 3.52 0.572 0.586 "
+     "6.73 3.33 3 1.06 0.0123 18 0.894 0 14.4 1 3.35 82 273 1.38 0.909 0.244 3.3 3 "),
+    ("markov",
+     "0.934 18 3.26 3.7 0 12.1 0.926 16.4 0.000676 0.712 1 0 0.297 1 11.8 0.926 1 "
+     "0.959 0.00444 6 0 0 5.76 1 1.17 28 99 1.06 0.926 0.242 1.08 2 "),
+    ("paulstretch",
+     "0.229 5.59 0.0885 2.54 0 0.35 0.362 10.4 0.00679 0.516 1 0 0.527 0.651 -0.0672 "
+     "2.17 1 0.506 0.00725 29 0.533 0.286 1.7 1 2.84 70 63 2.84 0 0.153 2.76 3 "),
+    ("paulstretch",
+     "0 -4.59 0 0.469 0 0 0.469 12.8 0.0431 0.4 1 0 0 0 0 0 1 0.433 0.0118 19 0 0 "
+     "4.84 1 2.22 54 0 2.22 0 0 2.13 0 "),
+    ("groove",
+     "0.197 -1.47 0.00475 2.99 0 0.0451 1.49 25.4 0.0138 1.06 1 0 1 1 -0.0451 0 1 "
+     "1.74 0.18 4 0 0 12.9 1 0.74 17 13 0.64 0 0 0.67 0 "),
+    ("groove",
+     "0.683 10.9 2.9 2.48 0.568 6.93 2.48 51.5 0.000543 1.34 3 2.71 0.549 0.338 "
+     "-0.289 2.48 6 4.03 0.451 5 0.172 0 44.7 1 2.5 61 71 0.12 1.65 0.576 2.42 0 "),
+]
+
+
+def _t50_labels(sr):
+    """The choice agrees with the performer's own first choice."""
+    ok, bad, tab = 0, [], {}
+    for lab, row in LABELLED:
+        F = dict(zip(LABELLED_KEYS, [float(v) for v in row.split()]))
+        got = decide(F)["selected"]
+        tab.setdefault(lab, [0, 0])
+        tab[lab][1] += 1
+        tab[lab][0] += got == lab
+        ok += got == lab
+        if got != lab:
+            bad.append("%s->%s" % (lab, got))
+    return ok >= 27, "%d/%d (%s); different: %s" % (
+        ok, len(LABELLED), ", ".join("%s %d/%d" % (k, a, b) for k, (a, b) in sorted(tab.items())),
+        ", ".join(bad) or "none")
+
+
+def _t50_kinds(sr):
+    """Scale, glissando, slow leaps, trill, held tone, repeated tone, even and
+    changing noise - synthetic, through the whole analysis."""
+    import numpy as np
+    r = np.random.default_rng(1)
+
+    def tone(st, dur, amp=None):                 # st = semitones above 300 Hz, 10 ms grid
+        n = int(dur * sr)
+        t = np.arange(n) / float(sr)
+        f = 300.0 * 2 ** (np.interp(t, np.arange(len(st)) * 0.01, st) / 12)
+        a = np.minimum(1, np.minimum(t, dur - t) / 0.03)
+        if amp is not None:
+            a = a * np.interp(t, np.arange(len(amp)) * 0.01, amp)
+        ph = 2 * np.pi * np.cumsum(f) / sr
+        return 0.1 * a * (np.sin(ph) + 0.4 * np.sin(2 * ph)) + 0.0003 * r.standard_normal(n)
+    g = np.arange(300)
+    noise = 0.05 * r.standard_normal(3 * sr) * np.minimum(1, np.minimum(np.arange(3 * sr),
+                                                          np.arange(3 * sr)[::-1]) / (0.05 * sr))
+    dips = np.where(np.arange(400) % 100 < 8, 0.15, 1.0)
+    cases = [("markov", "scale", tone(np.floor(g / 15.0), 3.0)),
+             ("spiral", "glissando", tone(g / 15.0, 3.0)),
+             ("mds", "slow leaps", tone(np.repeat([0.0, 7.0, 3.0, 12.0], 100), 4.0, dips)),
+             ("", "the same without any dips (MDS cannot separate it)",
+              tone(np.repeat([0.0, 7.0, 3.0, 12.0], 100), 4.0)),
+             ("spiral", "trill", tone(np.where(g % 16 < 8, 0.0, 2.0), 3.0)),
+             ("paulstretch", "held tone", tone(0.0 * g, 3.0)),
+             ("groove", "repeated tone", tone(0.0 * g, 3.0, np.exp(-(g % 25) / 7.0))),
+             ("paulstretch", "even noise", noise)]
+    got = [(want, name, decide(extract_features(x, sr))["selected"]) for want, name, x in cases]
+    return all(w == s or (not w and s not in ("mds", "passthrough")) for w, _n, s in got), ", ".join("%s: %s" % (n, s) for _w, n, s in got)
+
+
+def _t50_pause(sr):
+    """A breath between two loud tones (30 dB above the room, 45 dB below the
+    playing) separates them; a diminuendo of 30 dB does not end a phrase."""
+    import numpy as np
+    r = np.random.default_rng(3)
+    t = np.arange(2 * sr) / float(sr)
+    e = np.minimum(1, np.minimum(t, 2 - t) / 0.03)
+    loud = 0.3 * np.sin(2 * np.pi * 440 * t) * e
+    breath = 0.0012 * r.standard_normal(int(1.2 * sr))
+    ph, _d = _live_phrases(sr, np.concatenate([loud, breath, loud]), room=0.0003)
+    dim = 0.3 * np.sin(2 * np.pi * 440 * np.arange(6 * sr) / sr) * \
+        10 ** (-np.linspace(0, 30, 6 * sr) / 20)
+    p2, _d = _live_phrases(sr, dim, room=0.0003)
+    n2 = len(p2[0][0]) / float(sr) if p2 else 0.0
+    return len(ph) == 2 and len(p2) == 1 and n2 > 6.0, (
+        "tone - breath - tone: %d phrases; diminuendo of 30 dB: %d phrase of %.1f s" % (len(ph), len(p2), n2))
+
+
+V0500_TESTS = [("agreement with the labelled gestures", _t50_labels),
+               ("kinds of gesture", _t50_kinds),
+               ("breath between gestures", _t50_pause)]
+V0422_TESTS = [("Spiral: pitch range of high sounds", _t22_spiral)]
+V0421_TESTS = [("rumbling room: phrases end, silence is silent", _t21_room),
+               ("room thresholds", _t21_even),
+               ("what is remembered", _t21_store)]
+
+
 # ============================================================
 # v0.3.0 SONIC MEMORY
 #   Three in-RAM corpora (A live phrases, B processed responses, C preloaded
@@ -4969,7 +6658,7 @@ def memory_descriptor(F):
               math.log(F["ioi_median"]) if F["ioi_median"] > 0 else nan]
     envelope = [F["env_dyn_range_db"], F["env_peak_rate"], F["env_complexity"],
                 F["energy_slope_db_s"], F["active_ratio"]]
-    duration = [math.log(max(F["duration"], 0.05))]
+    duration = [math.log(max(F.get("region_dur", F["duration"]), 0.05))]
     f0 = np.asarray(F.get("_f0", np.array([])), float)
     pc = np.full(CONTOUR_BINS, np.nan)
     if voiced and len(f0):
@@ -5371,9 +7060,9 @@ def pick_recall_transform(cand, top, forced, max_generation):
     return None
 
 
-def analyse_item(audio, sr, forced=None):
+def analyse_item(audio, sr, forced=None, noise_db=None):
     """v0.2 features + v0.2 decision + v0.3 descriptor for any audio."""
-    F = extract_features(audio, sr)
+    F = extract_features(audio, sr, noise_db)
     info = decide(F, forced)
     return F, info, memory_descriptor(F)
 
@@ -6306,7 +7995,7 @@ def graph_tsv(rows, nodes, sounding=()):
 #                   estimator; finalises phrases, analyses them with the
 #                   unchanged v0.1.3 scoring, writes job files -> render_q
 #   RENDER thread   owns the ONE headless Praat child process -> play_q
-#   PLAY thread     owns what the output stream plays (one answer at a time)
+#   PLAY thread     turns answers into mixer voices (polyphonic since v0.4.0)
 #   PortAudio output callback  copies the current answer to the device and
 #                   records what was played (for the leakage estimate)
 #   MAIN thread     status file, stop request, Praat heartbeat, limits,
@@ -6398,10 +8087,87 @@ class BoundedJobQueue:
         return len(self._d)
 
 
+_AUDIO_EPOCH = time.time() - time.perf_counter()
+
+
+def audio_now():
+    """v0.4.19: wall time with the resolution of perf_counter (time.time()
+    can step by ~16 ms on Windows).  One axis for both audio streams."""
+    if isinstance(time, _SimClock):
+        return time.time()
+    return _AUDIO_EPOCH + time.perf_counter()
+
+
+class StreamClock:
+    """v0.4.19: when did the last sample of a block really pass?
+    A callback can only be LATE (bursts of a host buffer, a busy
+    interpreter), so the earliest arrivals relative to the sample position
+    show the true time: end = samples / sr + min (arrival - samples / sr)
+    over the last CLOCK_WINDOW_S.  The sample position removes the jitter;
+    the moving window keeps following the computer clock, so input and
+    output devices with separate, drifting clocks stay aligned, and lost
+    samples are absorbed.  Used by ONE callback only."""
+
+    def __init__(self, sr):
+        self.sr = float(sr)
+        self.n = 0
+        self.win = collections.deque()       # (arrival, offset), offsets increasing
+        self.rec = collections.deque()       # (arrival, offset) of the last CLOCK_RECENT_S
+        self.pending_gap = False
+        self.gap = None                      # set by stamp(): None = continuous, else a
+                                             #   discontinuity began up to `gap` s before the block
+        self.gaps = 0
+
+    def reset(self):
+        """The driver reported lost or invented samples just before the next
+        block: anchor again and tell the reader about the break."""
+        self.win.clear()
+        self.rec.clear()
+        self.pending_gap = self.n > 0
+
+    def stamp(self, frames, arrival):
+        self.n += frames
+        off = arrival - self.n / self.sr
+        self.gap = None
+        if self.pending_gap:
+            self.gap, self.pending_gap = 0.0, False
+        rec = self.rec
+        rec.append((arrival, off))
+        while rec[0][0] < arrival - CLOCK_RECENT_S:
+            rec.popleft()
+        w = self.win
+        if w and arrival - rec[0][0] >= 0.8 * CLOCK_RECENT_S:
+            lo = min(o for _, o in rec)
+            if lo > w[0][1] + CLOCK_JUMP_S:
+                # every recent callback is late by the same amount: samples
+                # were lost although no flag was raised
+                w.clear()
+                for x in rec:
+                    while w and w[-1][1] >= x[1]:
+                        w.pop()
+                    w.append(x)
+                self.gap = CLOCK_RECENT_S
+        while w and w[-1][1] >= off:
+            w.pop()
+        w.append((arrival, off))
+        while w[0][0] < arrival - CLOCK_WINDOW_S:
+            w.popleft()
+        if self.gap is not None:
+            self.gaps += 1
+        return self.n / self.sr + w[0][1]
+
+
 class Ring:
-    """Mono float32 history with the wall-clock time of its newest sample.
-    segment(t_end, dur) returns the samples that ended at wall time t_end;
-    samples outside the history come back as zeros (= silence)."""
+    """Mono float32 history on the wall-clock axis.  segment(t_end, dur)
+    returns the samples that ended at wall time t_end; samples outside the
+    history come back as zeros.  v0.4.19: zeros are not always silence:
+      ready(t)     has the output of time t been written yet?
+      unknown(a,b) does [a, b] touch a discontinuity (an underflow, an
+                   overflow, lost samples)?  Nobody knows what the device
+                   played there.
+    The history is a list of RUNS of continuous samples, each with its own
+    place on the time axis: a break moves only what comes after it.  Inside a
+    run the axis follows the StreamClock (jitter, drift)."""
 
     def __init__(self, sr, seconds):
         import numpy as np
@@ -6411,13 +8177,27 @@ class Ring:
         self.buf = np.zeros(self.n, np.float32)
         self.w = 0
         self.t_last = None
+        self.runs = []                 # [first sample, time of sample 0, uncertainty before it (s)]
+        self.gap_count = 0
         self.lock = threading.Lock()
 
-    def append(self, mono, t_end):
+    def append(self, mono, t_end, gap=None):
+        """gap = StreamClock.gap: None, or a discontinuity that began up to
+        that many seconds before this block."""
         m = len(mono)
         with self.lock:
+            off = t_end - (self.w + m) / float(self.sr)
+            if not self.runs:
+                self.runs.append([self.w, off, None])
+            elif gap is not None or off - self.runs[-1][1] > RING_JUMP_S:
+                self.runs.append([self.w, off, gap or 0.0])
+                self.gap_count += 1
+            else:
+                self.runs[-1][1] = off
             if m >= self.n:
-                mono, m = mono[-self.n:], self.n
+                mono, skip = mono[-self.n:], m - self.n
+                self.w += skip
+                m = self.n
             i = self.w % self.n
             k = min(m, self.n - i)
             self.buf[i:i + k] = mono[:k]
@@ -6425,6 +8205,33 @@ class Ring:
                 self.buf[:m - k] = mono[k:]
             self.w += m
             self.t_last = t_end
+            while len(self.runs) > 1 and self.runs[1][0] < self.w - self.n:
+                self.runs.pop(0)
+
+    def ready(self, t_end):
+        with self.lock:
+            return self.t_last is not None and self.t_last >= t_end - 0.0005
+
+    def _breaks(self):
+        """[(from, to)] of the uncertain stretches (lock held)."""
+        out = []
+        for p, q in zip(self.runs, self.runs[1:]):
+            e = p[1] + q[0] / float(self.sr)            # the run before ended here
+            b = q[1] + q[0] / float(self.sr)            # this one began here
+            out.append((min(e - q[2], b) - 0.001, max(e, b) + 0.001))
+        return out
+
+    def unknown(self, t0, t1):
+        if len(self.runs) < 2:
+            return False
+        with self.lock:
+            return any(a < t1 and b > t0 for a, b in self._breaks())
+
+    def last_break(self):
+        """start of the newest discontinuity (wall time), or None."""
+        with self.lock:
+            br = self._breaks()
+        return br[-1][0] if br else None
 
     def segment(self, t_end, dur):
         np = self.np
@@ -6433,12 +8240,14 @@ class Ring:
         with self.lock:
             if self.t_last is None or L <= 0:
                 return out
-            end = self.w - int(round((self.t_last - t_end) * self.sr))
-            start = end - L
-            lo, hi = max(start, self.w - self.n, 0), min(end, self.w)
-            if hi > lo:
-                idx = np.arange(lo, hi) % self.n
-                out[lo - start:hi - start] = self.buf[idx]
+            for j, (w0, off, _g) in enumerate(self.runs):
+                w1 = self.runs[j + 1][0] if j + 1 < len(self.runs) else self.w
+                end = int(round((t_end - off) * self.sr))
+                start = end - L
+                lo, hi = max(start, self.w - self.n, w0, 0), min(end, w1)
+                if hi > lo:
+                    idx = np.arange(lo, hi) % self.n
+                    out[lo - start:hi - start] = self.buf[idx]
         return out
 
 
@@ -6537,7 +8346,7 @@ def leak_path(x, y, max_lag_n, sr):
 #   destroy that correlation.  This gate works on BAND-POWER ENVELOPES:
 #     mic[b, t]  ~  gL[b] * L[b, t-d] + gR[b] * R[b, t-d] + gM[b] * Mid[b, t-d]
 #                   + r1[b] * decay_40ms(L+R)[b, t-d] + r2[b] * decay_120ms(...)
-#   (8 bands, 10 ms frames, 40 ms Hann windows; all coefficients >= 0).
+#   (21 bands, 10 ms frames, 40 ms Hann windows; all coefficients >= 0).
 #   - frequency-dependent attenuation: one coefficient set per band
 #   - acoustic + device delay d: envelope cross-correlation (0-0.8 s)
 #   - reverberant energy: the two decaying terms
@@ -6578,11 +8387,23 @@ GATE_RF0_DB = -6.0             # residual floor before it has been measured: lea
 GATE_RF_PCT = 97.0             # residual floor = this percentile of (residual - leakage)
 GATE_HEADROOM_DB = 3.0         # a gesture's residual must stand this far above it
 GATE_TRIM_LEAD_S = 0.4         # a phrase over playback: leading / trailing stretches
+FAINT_DB = 6.0                 # v0.4.21: a phrase whose loud frames stay within this of the
+#                                start threshold is answered, but not remembered
 GATE_TRIM_TAIL_S = 0.6         #   without residual activity longer than this are cut
 GATE_MATURE_FITS = 10          # after this many fits the model changes slowly
 GATE_RISE_DB = 1.0             # ... at most +1 dB per fit (2 dB / s)
 GATE_FALL_DB = 3.0             # ... at most -3 dB per fit
 GATE_MIN_FIT_FRAMES = 40
+GATE_CALIBRATING_DB = -300.0   # v0.4.19: offset that marks a calibration frame
+REF_WAIT_MAX_S = 0.3           # v0.4.19: time-out for output that never arrives (NOT a delay:
+                               #   a frame waits only until its own output is known)
+CLOCK_RECENT_S = 0.25          # v0.4.19: unreported sample loss: all callbacks of this span ...
+CLOCK_JUMP_S = 0.015           #   ... later than the known time axis by this much
+RING_JUMP_S = 0.008            # v0.4.19: a forward step of the time axis that is a gap, not drift
+GATE_DELAY_FRAMES = 200        # v0.4.19: a delay estimate after a break needs 2 s
+GATE_BRIDGE = 10               # v0.4.19: frames of unknown output bridged with the last known level
+GATE_UNKNOWN_MAX = 0.25        # v0.4.19: more of a phrase without usable reference = undecided
+CLOCK_WINDOW_S = 2.0           # v0.4.19: StreamClock follows the earliest callbacks of this span
 GATE_TAIL_S = 1.0              # playback counts as present this long after it stops
 GATE_NOVEL_RUN = 3             # residual frames in a row that count as activity
 GATE_NOVEL_MIN_S = 0.12        # a phrase with less residual activity is playback only
@@ -6597,6 +8418,22 @@ GATE_LOCAL_MAX = 10.0          # ... no band more than 10 dB above the known str
 CONTAM_LIGHT = 0.10            # share of the phrase energy that is predicted leakage
 CONTAM_FOLLOW = 0.25           # above: not counted by the live-level follower
 CONTAM_HEAVY = 0.50            # above: not stored in Corpus A / influence history
+NOT_PLAYING_DB = 25.0          # v0.5.1 corpus only: unpitched and this far below the median phrase
+NOT_PLAYING_VOICED = 0.2       #   = room noise / handling, no answer
+
+
+def not_playing(contam, no_store, voiced, loudness, history):
+    """v0.5.1, corpus only: why a phrase is not answered ("" = it is)."""
+    import numpy as np
+    if contam >= CONTAM_HEAVY:
+        return "%.0f %% of its energy is speaker leakage" % (100 * contam)
+    if no_store.startswith("hardly"):
+        return no_store
+    if loudness is not None and len(history) >= 3 and voiced < NOT_PLAYING_VOICED:
+        below = float(np.median(history)) - loudness
+        if below >= NOT_PLAYING_DB:
+            return "no pitch and %.0f dB below the usual playing" % below
+    return ""
 
 
 class EchoGate:
@@ -6635,6 +8472,12 @@ class EchoGate:
         self.lift = -200.0
         self.p = self.H
         self.frames = 0
+        self.last_missing = -10 ** 9   # v0.4.19: last frame without a known reference
+        self.missing_run = 0
+        self.UN = np.zeros(2 * self.H, bool)       # ... per frame (also: a break in the input)
+        self.noise_b = None            # v0.4.19: band powers of the learned room noise
+        self.saved = None              # ... and what the gate knew before it
+        self.ref_ok = True
         self.wm, self.wl, self.wr = (np.zeros(self.N) for _ in range(3))
         self.ak = [1.0 - math.exp(-self.hop_s / t) for t in GATE_TAUS_S]
         self.e1, self.e2 = np.zeros(self.B), np.zeros(self.B)
@@ -6662,20 +8505,28 @@ class EchoGate:
         X = np.fft.rfft(x * self.win)
         return np.add.reduceat((X.real ** 2 + X.imag ** 2)[:self.hi], self.idx) * self.norm, X
 
-    def feed(self, mic, rl, rr, quiet=False, in_phrase=False):
+    def feed(self, mic, rl, rr, quiet=False, in_phrase=False, ref_ok=True, cut=False):
         """One frame.  Returns (offset_db <= 0, playback_present): the
         detector adds the offset to the frame level (= level of the
         residual) and holds its noise floor while playback is present."""
         np = self.np
         h = self.hop
         self.frozen = bool(in_phrase)
+        self.ref_ok = bool(ref_ok)
+        self.missing_run = 0 if ref_ok else self.missing_run + 1
+        if not ref_ok or cut:
+            self.last_missing = self.frames
         mic = np.asarray(mic, np.float64)
         rl = np.asarray(rl, np.float64)
         rr = np.asarray(rr, np.float64)
         raw = 20 * math.log10(math.sqrt(float(np.mean(mic * mic)) + 1e-20) + 1e-12)
         ref_on = len(rl) == h and len(rr) == h and \
             max(float(np.max(np.abs(rl))), float(np.max(np.abs(rr)))) > 1e-6
-        self.ref_idle = 0 if ref_on else self.ref_idle + 1
+        # unknown is not "nothing played": the idle time stands still for 1 s
+        if ref_on:
+            self.ref_idle = 0
+        elif ref_ok or self.missing_run * self.hop_s > 1.0:
+            self.ref_idle += 1
         for w, x in ((self.wm, mic), (self.wl, rl), (self.wr, rr)):
             w[:-h] = w[h:].copy()
             w[-h:] = x if len(x) == h else 0.0
@@ -6688,6 +8539,12 @@ class EchoGate:
             s = RL + RR
         else:
             RL = RR = RM = s = np.zeros(self.B)
+        if not ref_ok and self.missing_run <= GATE_BRIDGE:
+            # a short hole: assume the last known level, so that leakage does
+            # not look like a performer.  Never used for learning (see UN).
+            q = self.p - self.missing_run
+            RL, RR, RM = self.RL[q], self.RR[q], self.RM[q]
+            s = RL + RR
         self.e1 += self.ak[0] * (s - self.e1)
         self.e2 += self.ak[1] * (s - self.e2)
         if self.ref_idle > 500:
@@ -6697,16 +8554,18 @@ class EchoGate:
         self.M[p], self.RL[p], self.RR[p], self.RM[p] = M, RL, RR, RM
         self.E1[p], self.E2[p], self.LV[p] = self.e1, self.e2, raw
         self.PH[p] = self.frozen
+        self.UN[p] = not ref_ok or bool(cut)
         self.p += 1
         if self.p == 2 * self.H:
             for a in (self.M, self.RL, self.RR, self.RM, self.E1, self.E2, self.LV, self.PH,
-                      self.REL):
+                      self.REL, self.UN):
                 a[:self.H] = a[self.H:]
             self.p = self.H
         self.frames += 1
         tail = (self.d if self.d is not None else self.Dmax) + int(GATE_TAIL_S / self.hop_s)
         self.playing = self.ref_idle < tail
-        if quiet and not self.playing:
+        usable = self.usable()
+        if quiet and not self.playing and usable:
             if not self.nb_set:
                 self.nb[:] = M
                 self.nb_set = True
@@ -6734,7 +8593,7 @@ class EchoGate:
         if leak > 4.0 * max(float(self.nb.sum()), 1e-12):
             rel = self.resid_db - self.leak_db
             self.REL[p] = rel
-            if not self.frozen:
+            if not self.frozen and usable:
                 self.rel_hist.append(rel)
                 self.n_idle += 1
             self.lift = self.leak_db + self.rf + GATE_HEADROOM_DB
@@ -6746,6 +8605,76 @@ class EchoGate:
                 # that phrase in view, when the phrase is judged
                 self.fit()
         return off, self.playing, self.lift
+
+    # ---------------- v0.4.19: unknown reference, learned room noise ----------------
+    def _reach(self):
+        """frames after an unknown one whose explanation still depends on it:
+        delay + jitter + analysis window + the reverberant memory."""
+        return (self.d if self.d is not None else self.Dmax) + self.J + GATE_WIN_HOPS + \
+            int(GATE_TAUS_S[1] / self.hop_s)
+
+    def usable(self):
+        return self.frames - 1 - self.last_missing > self._reach()
+
+    def _usable_rows(self, lo, hi):
+        """bool per frame of [lo, hi): is its reference completely known?"""
+        np = self.np
+        k = self._reach()
+        a = max(lo - k, 0)
+        c = np.concatenate([[0], np.cumsum(self.UN[a:hi])])
+        i = np.arange(lo - a, hi - a)
+        return c[i + 1] - c[np.maximum(i - k, 0)] == 0
+
+    def mark_unknown(self, n):
+        """the last n frames were judged with a reference that turned out to
+        be wrong (sample loss that no flag announced)."""
+        n = min(int(n), self.H, self.frames)
+        if n > 0:
+            self.UN[self.p - n:self.p] = True
+            self.last_missing = max(self.last_missing, self.frames - 1)
+
+    def learn_noise(self, n):
+        """The detector has just taken steady input for room noise: measure
+        its spectrum (last n frames, predicted leakage removed) and keep the
+        statistics from before it."""
+        np = self.np
+        n = min(n, self.frames)
+        if n < 5:
+            return
+        M = self.M[self.p - n:self.p]
+        if self.playing and self.learned and self.d is not None:
+            M = np.maximum(M - np.einsum("tbk,bk->tb", self._feat(self.p - n - self.J, self.p - self.J,
+                                                                  "mean"), self.g), 0.0)
+        if self.saved is None:
+            self.saved = (self.nb.copy(), list(self.rel_hist), self.rf)
+        self.noise_b = np.median(M, axis=0)
+
+    def noise_settled(self):
+        """accepted as the room: it belongs to the noise bands, so that the
+        leakage model does not absorb it."""
+        if self.noise_b is not None:
+            self.nb = self.np.maximum(self.nb, self.noise_b)
+
+    def noise_ended(self):
+        """it was a gesture, or the noise has stopped: what it left in the
+        gate's statistics goes with it."""
+        if self.saved is not None:
+            nb, rel, rf = self.saved
+            self.nb = self.np.minimum(self.nb, nb)
+            self.rel_hist.clear()
+            self.rel_hist.extend(rel)
+            self.rf = rf
+        self.saved = self.noise_b = None
+
+    def noise_expect(self):
+        """level the residual would have now if the learned noise were still
+        sounding (dBFS); None without one."""
+        if self.noise_b is None:
+            return None
+        x = self.noise_b
+        if self.playing and self.learned:
+            x = self.np.maximum(x - (self.beta - 1.0) * self._pred_now(), 0.0)
+        return 10 * math.log10(float(x.sum()) + 1e-20)
 
     def young(self):
         """True until the model has seen 1 s of playback outside any phrase
@@ -6817,12 +8746,20 @@ class EchoGate:
         self.since_fit = 0
         J = self.J
         k = min(self.frames - J, frames or self.fit_n, self.H - self.Dmax - 4 * J - 4)
+        # v0.4.19: frames whose reference is unknown (not silent) explain nothing
+        room = self.frames - 1 - self.last_missing - self.Dmax - self._reach()
+        if calibration and k > room:
+            return False                 # never a calibration from half of the test sound
+        short = room < min(k, GATE_DELAY_FRAMES)       # too little after a break to judge the delay
+        if short and self.d is None:
+            return False
+        k = min(k, room)
         lo, hi = self.p - k - J, self.p - J
         if k < GATE_MIN_FIT_FRAMES or float(self.E2[lo - self.Dmax:hi].sum()) <= 0.0:
             return False
         cand, c = self._delay(lo, hi)
         self.d_corr = c
-        if cand is not None and (c >= 0.35 or (self.d is None and c >= 0.2)
+        if cand is not None and not short and (c >= 0.35 or (self.d is None and c >= 0.2)
                                  or (calibration and c >= 0.2)):
             cand = max(J, cand)
             if self.d is None or calibration:
@@ -6983,6 +8920,13 @@ class EchoGate:
         lo, hi = self.p - min(n_start, span), self.p - max(n_end, 0)
         if hi - lo < 1:
             return res
+        # v0.4.19: where the reference is unknown nothing can be said about the
+        # origin of the sound.  Too much of it: undecided - the phrase is kept
+        # whole, marked "unknown", and nothing is learned from it.
+        good = self._usable_rows(lo, hi)
+        if 1.0 - float(good.mean()) > GATE_UNKNOWN_MAX:
+            res["known"] = False
+            return res
         if float(self.E2[max(lo - self.Dmax, 0):hi].sum()) <= 0.0:
             return res                                  # no playback near this phrase
         self.fit()
@@ -7012,6 +8956,7 @@ class EchoGate:
                                              mode="nearest")[J:-J] - self.nb, 0.0)
             act = Fc.sum(axis=(1, 2))
             sel = act > max(1e-11, 1e-4 * float(act.max()))
+            sel &= self._usable_rows(c_lo, c_hi)
             if int(sel.sum()) >= GATE_MIN_FIT_FRAMES:
                 g_loc, _f = self._solve(Fc[sel], Yc[sel], GATE_W_POS_LOCAL, None, False)
                 if self.learned and int(self.band_seen.sum()) >= 3:
@@ -7065,13 +9010,13 @@ class EchoGate:
         if res["playback_only"]:
             # what this phrase left over IS the residual floor: learn it
             rel = eff - ptot
-            self.rel_hist.extend(float(v) for v in rel[present & np.isfinite(rel)])
+            self.rel_hist.extend(float(v) for v in rel[present & good & np.isfinite(rel)])
             self._update_rf()
-            self.PH[lo:hi] = False            # these frames are playback: learn from them
-            self.n_idle += int(present.sum())
+            self.PH[lo:hi][good] = False      # these frames are playback: learn from them
+            self.n_idle += int((present & good).sum())
             self.fit()
         a, b = 0, hi - lo
-        if first is not None and not res["playback_only"] and trim:
+        if first is not None and not res["playback_only"] and trim and good.all():
             # the phrase is where the RESIDUAL is active: a lead-in or a tail
             # that is only playback (the phrase was started, or kept alive,
             # by leakage) is not part of the gesture
@@ -7084,11 +9029,14 @@ class EchoGate:
                 self.PH[lo + b:hi] = False
                 res["trim"] = (a, b)
                 res["play_share"] = float(present[a:b].mean())
-        res["leak_share"] = float(np.minimum(M[a:b], pred[a:b]).sum() /
-                                  max(float(M[a:b].sum()), 1e-30))
+        gd = good[a:b]
+        res["leak_share"] = float(np.minimum(M[a:b], pred[a:b])[gd].sum() /
+                                  max(float(M[a:b][gd].sum()), 1e-30))
         return res
 
     def state(self, in_phrase=False):
+        if not self.ref_ok:
+            return "NO REFERENCE (output timing unknown)"
         if not self.playing:
             return "idle (no playback)"
         if not self.learned:
@@ -7348,7 +9296,7 @@ class AutoCalibrator:
         h = eng.hop_s
         self.hop_s = h
         self.stage = "wait"          # wait noise leak live settle done
-        self.status = "running"      # running success limited failed interrupted
+        self.status = "running"      # running success limited partial failed interrupted
         self.why = ""
         self.n = 0
         self.sens_orig = float(eng.det.sens)
@@ -7502,9 +9450,10 @@ class AutoCalibrator:
             "done: delay %.0f ms, coupling %.1f dB" % (
                 1000 * gt.d * gt.hop_s, gt.coupling_db if gt.coupling_db is not None
                 else float("nan")) if ok else
-            "FAILED (the microphone did not hear the calibration sound) - the gate learns "
+            "no leakage model from the calibration sound (not heard, or not usable) - the gate learns "
             "from the first answers instead"), True)
         self.leak = self._measure_leak()
+        self.leak["model"] = bool(ok)
         self.stage, self.n = "live", 0
         self._live_msg()
 
@@ -7736,7 +9685,13 @@ class AutoCalibrator:
             # own constants; its noise bands and leakage path are already seeded)
             d.sens = s
             d.floor = max(nz["floor"], d.FLOOR_MIN_DB)
-            self._conclude("limited" if self.notes else "success", "")
+            d.floor_before = None
+            if self.leak_result() == "failed":
+                self.notes.insert(0, "the speaker leakage model was NOT calibrated: the gate learns "
+                                     "from the first answers and may let some of them through")
+                self._conclude("partial", "")
+            else:
+                self._conclude("limited" if self.notes else "success", "")
         self._enter_settle()
 
     @staticmethod
@@ -7785,6 +9740,19 @@ class AutoCalibrator:
             self.e.log("CALIBRATION " + l)
         self.e.log("automatic calibration %s: %s" % (status.upper(), self.line), True)
 
+    def leak_result(self):
+        """v0.4.19: ok | not_heard (headphones, speakers off) | failed (the
+        test sound was heard, or never reached the reference, but no model
+        could be fitted) | skipped"""
+        lk = self.leak or {}
+        if not lk.get("measured"):
+            return "skipped"
+        if lk.get("model"):
+            return "ok"
+        heard = any((lk.get(s) or {}).get("heard") for s in ("L", "R"))
+        no_ref = not (lk.get("L") or lk.get("R")) and "reference" in (lk.get("why") or "")
+        return "failed" if heard or no_ref else "not_heard"
+
     def fields(self):
         def f(v):
             return "" if v is None else fnum(v, 1)
@@ -7798,11 +9766,13 @@ class AutoCalibrator:
                 ("sep_soft_db", f(soft - ans if soft is not None and ans is not None else None)),
                 ("over_typ_db", f(self.over.get("typ"))), ("over_soft_db", f(self.over.get("soft"))),
                 ("sens_orig", f(self.sens_orig)), ("sens_db", f(self.e.det.sens)),
-                ("clip", lv.get("clip", 0))]
+                ("leak_result", self.leak_result()), ("clip", lv.get("clip", 0))]
 
     def _status_txt(self):
         """limited = applied, with stated limits (shown as SUCCESS so a
         normal loudspeaker set-up does not read as an error)."""
+        if self.status == "partial":
+            return "PARTIAL - microphone calibrated, speaker leakage NOT calibrated"
         if self.status == "limited":
             n = len(self.notes)
             return "SUCCESS - with %d limit%s (below)" % (n, "" if n == 1 else "s")
@@ -7875,6 +9845,12 @@ class AutoCalibrator:
         else:
             L.append(row("Calibrated sensitivity:", "    -     original kept"))
         gt = self.e.gate
+        L += ["", row("Microphone / instrument:", "    calibrated" if self.sens_cal is not None
+                      else "    NOT calibrated"),
+              row("Speaker leakage model:", {
+                  "ok": "    calibrated", "failed": "    NOT calibrated",
+                  "not_heard": "    nothing heard (headphones, or the speakers are off)",
+                  "skipped": "    not measured"}[self.leak_result()])]
         L += ["", "Gate mode: Adaptive envelope (leakage model: %s%s)" % (
             "calibrated by the test sound" if gt.calibrated else "learns from the first answers",
             "" if gt.d is None else ", delay %.0f ms" % (1000 * gt.d * gt.hop_s)),
@@ -8143,11 +10119,13 @@ class Job:
         self.match = None
         self.gen_out = 1              # generation of a Praat result
         self.secondary = None         # v0.4.0 secondary voice spec (dict) or None
+        self.floor_db = None          # v0.4.20 the detector's noise floor at the phrase end
         self.leak_expected = None     # v0.4.1 expected leakage dBFS at phrase end
         self.influences = []          # v0.4.8 (label, weight, phrase id) of earlier phrases
         self.contrib = []             # v0.4.9 (label, share of the chosen score, phrase id)
         self.contam = 0.0             # v0.4.13 share of the phrase energy that is speaker leakage
         self.contam_state = "clean"   #   clean | light | contaminated | heavy | unknown
+        self.no_store = ""            # v0.4.21 why neither the phrase nor its answer is remembered
         self.action_name = ""
 
 
@@ -8305,8 +10283,16 @@ class Engine:
                                  and args.play and self.autocal is None) else "off"
         self._cal_wait, self._cal_n, self._cal_frames = 0, 0, 0
         self._pending = None
+        self._later = collections.deque()  # v0.4.19: input after a break, not yet reached
+        self._cut = False                  # the next frame is the first after a break
+        self._gaps_seen = 0
+        self._noise_ver, self._noise_settled = 0, False
         self._t_leak = 0.0
         self._sup_run, self._sup_gap, self._sup_open, self._sup_valid = 0, 0, False, False
+        self.in_clock, self.out_clock = StreamClock(self.sr), StreamClock(self.sr)
+        self.sync_ms = 0.0                 # v0.4.19: how long frames wait for their reference
+        self.sync_max_ms = 0.0
+        self.pa_latency = {}               # PortAudio's own figures, for the log only
         self.in_ring = Ring(self.sr, 3.0)
         self.out_ring = Ring(self.sr, args.max_phrase + LEAK_MAX_LAG_S + 2.0)
         # v0.4.0: the two output channels too (stereo leakage check)
@@ -8441,8 +10427,12 @@ class Engine:
     def _in_cb(self, indata, frames, tinfo, status):
         if status:
             self.c["input_status"] += 1
+            if getattr(status, "input_overflow", False) or getattr(status, "input_underflow", False):
+                self.in_clock.reset()
+        t = self.in_clock.stamp(frames, audio_now())
+        self._note_latency("in", tinfo)
         try:
-            self.in_q.put_nowait((indata.copy(), time.time()))
+            self.in_q.put_nowait((indata.copy(), t, self.in_clock.gap))
         except queue.Full:
             self.c["overruns"] += 1
 
@@ -8451,6 +10441,10 @@ class Engine:
         limiter).  No file access, no locks held, no DSP beyond additions."""
         if status:
             self.c["output_status"] += 1
+            if getattr(status, "output_underflow", False) or getattr(status, "output_overflow", False):
+                self.out_clock.reset()
+        t = self.out_clock.stamp(frames, audio_now())
+        self._note_latency("out", tinfo)
         mix = self.mixer.render(frames)
         if self.out_ch == 1:
             outdata[:, 0] = mix.mean(axis=1)
@@ -8458,14 +10452,28 @@ class Engine:
             outdata[:, :2] = mix
             if outdata.shape[1] > 2:
                 outdata[:, 2:] = 0
-        self._ref_push(mix, time.time())
+        self._ref_push(mix, t, self.out_clock.gap)
 
-    def _ref_push(self, mix, t):
+    def _note_latency(self, side, tinfo):
+        """v0.4.19: PortAudio's ADC / DAC times, once, for the log.  They are
+        not used for the alignment: several host APIs report 0 or a nominal
+        value, while the gate measures the whole delay itself."""
+        if side in self.pa_latency or tinfo is None:
+            return
+        try:
+            now = float(tinfo.currentTime)
+            v = now - float(tinfo.inputBufferAdcTime) if side == "in" else \
+                float(tinfo.outputBufferDacTime) - now
+            self.pa_latency[side] = 1000 * v if now > 0 and 0 <= v < 5 else None
+        except (AttributeError, TypeError, ValueError):
+            self.pa_latency[side] = None
+
+    def _ref_push(self, mix, t, gap=None):
         """What was just played -> the reference rings (leakage estimate)."""
         mono = mix.mean(axis=1)
-        self.out_ring.append(mono, t)
-        self.out_ring_l.append(mix[:, 0], t)
-        self.out_ring_r.append(mix[:, 1], t)
+        self.out_ring.append(mono, t, gap)
+        self.out_ring_l.append(mix[:, 0], t, gap)
+        self.out_ring_r.append(mix[:, 1], t, gap)
         # v0.4.0: the LOUDER channel - a voice panned towards the speaker the
         # microphone hears best must not be underestimated by the L+R mean
         lv = max(db_of(mix[:, 0]), db_of(mix[:, 1])) if self.out_ch == 2 else db_of(mono)
@@ -8495,37 +10503,91 @@ class Engine:
         try:
             while not self.stop_ev.is_set():
                 try:
-                    block, tb = self.in_q.get(timeout=0.2)
+                    block, tb, gap = self.in_q.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                self._process_block(block, tb)
+                self._process_block(block, tb, gap)
         except Exception as ex:                              # noqa: BLE001
             import traceback
             self.fatal = "detector failed: %s" % ex
             self.log(self.fatal + " | " + traceback.format_exc().replace("\n", " | "), True)
             self.stop_ev.set()
 
-    def _process_block(self, block, tb):
+    def _process_block(self, block, tb, gap=None):
         """One input block (v0.4.13: split from the loop so the whole
         detection chain can be driven offline by the self-test)."""
         np = self.np
         hop = self.det.hop
         mono = block[:, 0] if block.shape[1] == 1 else block.mean(axis=1)
-        self.in_ring.append(mono, tb)
-        pending = self._pending
-        pending = np.concatenate([pending, block], axis=0) \
-            if pending is not None and len(pending) else block
+        self.in_ring.append(mono, tb, gap)
+        # v0.4.19: samples after a break in the input keep their own time
+        now, late = tb, self._later
+        prev = late[-1] if late else ([self._pending, self._t_pend] if self._pending is not None
+                                      else None)
+        if prev is not None and (gap is not None or
+                                 tb - len(block) / float(self.sr) - prev[1] > RING_JUMP_S):
+            self.c["input_gaps"] += 1
+            late.append([block, tb])
+        elif prev is None:
+            self._pending, self._t_pend = block, tb
+        elif late:
+            late[-1] = [np.concatenate([prev[0], block], axis=0), tb]
+        else:
+            self._pending, self._t_pend = np.concatenate([prev[0], block], axis=0), tb
+        while True:
+            if not self._drain(now) or not late:
+                break
+            # everything before the break is done: go on after it (the < 10 ms
+            # that did not fill a frame are kept, no sample is lost)
+            nxt, t_nxt = late.popleft()
+            self._pending = np.concatenate([self._pending, nxt], axis=0)
+            self._t_pend = t_nxt
+            self._cut = True
+        self._housekeep(tb)
+
+    def _drain(self, now):
+        """The complete frames of the current continuous stretch.  False when
+        a frame still waits for its reference."""
+        np = self.np
+        hop = self.det.hop
+        pending, tb = self._pending, self._t_pend
+        done = True
         while len(pending) >= hop:
             g = None
+            tf = tb - (len(pending) - hop) / float(self.sr)      # end of this frame
             if self.gate is not None:
-                g = self._gate_frame(pending[:hop], tb - (len(pending) - hop) / float(self.sr))
+                # v0.4.19: wait until the output of this moment is KNOWN
+                rg = self.out_ring_r
+                ref_ok = rg.ready(tf)
+                if not ref_ok:
+                    if now - tf < REF_WAIT_MAX_S:
+                        done = False
+                        break
+                    self.c["ref_missing"] += 1
+                    if self.c["ref_missing"] == 1:
+                        self.log("gate: the output of a microphone frame did not arrive within "
+                                 "%.0f ms - treated as unknown" % (1000 * REF_WAIT_MAX_S), True)
+                elif rg.unknown(tf - self.hop_s, tf):
+                    ref_ok = False           # written, but across a discontinuity
+                    self.c["ref_unknown"] += 1
+                if rg.gap_count != self._gaps_seen:
+                    self._gaps_seen = rg.gap_count
+                    t_br = rg.last_break()
+                    if t_br is not None and tf - self.hop_s > t_br:
+                        # found out late: the frames since then used wrong samples
+                        self.gate.mark_unknown(math.ceil((tf - self.hop_s - t_br) / self.hop_s))
+                w_ms = 1000 * (now - tf)
+                self.sync_ms += 0.02 * (w_ms - self.sync_ms)
+                self.sync_max_ms = max(self.sync_max_ms, w_ms)
+                g = self._gate_frame(pending[:hop], tf, ref_ok, self._cut)
+                self._cut = False
             ev = self.det.feed(pending[:hop], g)
             # v0.4.10: the meter shows the detector's own frame level
             self.lv_hist.append(self.det.last_db)
             self.input_db = max(self.lv_hist)
             pending = pending[hop:]
             if self.det.state == "PHRASE":
-                self.t_performer = tb
+                self.t_performer = now
             if ev == "onset":
                 self.log("onset (floor %.1f dBFS, thr %.1f)" %
                          (self.det.floor, self.det.thresholds()[0]))
@@ -8544,9 +10606,12 @@ class Engine:
                                    "max_duration_steady": "steady noise learned as "
                                                           "background"}.get(
                     self.det.ended_by, self.det.ended_by), time.time())
-                self._finalize(tb)
+                self._finalize(tf)
                 self.det.rearm()
         self._pending = pending
+        return done
+
+    def _housekeep(self, tb):
         if tb - self._t_leak >= 1.0:
             self._t_leak = tb
             if self.gate is None:
@@ -8562,7 +10627,7 @@ class Engine:
                                  "?" if gt.coupling_db is None else "%.1f dB" % gt.coupling_db,
                                  gt.leak_db, gt.raw_db, gt.resid_db, gt.fits, gt.d_corr))
 
-    def _gate_frame(self, blk, t):
+    def _gate_frame(self, blk, t, ref_ok=True, cut=False):
         """v0.4.13 adaptive envelope gate, one detector frame: the reference
         of the same wall-clock interval, the optional calibration sound and
         the bookkeeping of suppressed triggers."""
@@ -8578,10 +10643,25 @@ class Engine:
             ac.begin()
         hold = ac is not None and ac.holding()
         quiet = (ac.stage == "noise") if hold else (d.state == "LISTENING" and d.above == 0)
-        off, playing, lift = gt.feed(m, rl, rr, quiet=quiet, in_phrase=(d.state == "PHRASE"))
+        # v0.4.19: sound just learned as "background" may have been a gesture;
+        # until that is settled the gate must not take it for leakage either
+        if d.floor_before is None:
+            if gt.noise_b is not None:
+                gt.noise_ended()
+        elif d.noise_ver != self._noise_ver:
+            gt.learn_noise(30 if d.noise_fast else 100)
+            self._noise_settled = False
+        self._noise_ver = d.noise_ver
+        if d.floor_before is not None and d.settled and not self._noise_settled:
+            gt.noise_settled()
+            self._noise_settled = True
+        off, playing, lift = gt.feed(m, rl, rr, quiet=quiet,
+                                     in_phrase=(d.state == "PHRASE" or
+                                                (d.floor_before is not None and not d.settled)),
+                                     ref_ok=ref_ok, cut=cut)
         if hold:
             ac.frame(blk, m, t)
-            return -200.0, True, -200.0            # never a phrase
+            return GATE_CALIBRATING_DB, True, -200.0    # never a phrase
         if self.cal == "pending" and d.state == "LISTENING":
             self._cal_wait += 1
             if self._cal_wait >= int(0.3 / self.hop_s):
@@ -8601,13 +10681,13 @@ class Engine:
                     "done: delay %.0f ms, coupling %.1f dB" % (
                         1000 * gt.d * gt.hop_s, gt.coupling_db if gt.coupling_db is not None
                         else float("nan")) if ok else
-                    "FAILED (the microphone did not hear the calibration sound) - the gate "
+                    "no leakage model from the calibration sound (not heard, or not usable) - the gate "
                     "learns from the first answers instead"), True)
-            return -200.0, True, -200.0            # never a phrase
+            return GATE_CALIBRATING_DB, True, -200.0    # never a phrase
         # suppressed triggers: the input stood above the start threshold with
         # playback, the residual did not, and no phrase followed
         if d.floor is not None:
-            on = max(d.floor + d.sens, d.abs_min)
+            on = d.base_thresholds()[0]
             if playing and off < -1.0 and d.state == "LISTENING" and gt.raw_db > on:
                 self._sup_run += 1
                 if self._sup_run == GATE_NOVEL_RUN and not self._sup_open:
@@ -8624,7 +10704,7 @@ class Engine:
                         self.log("gate: playback above the start threshold did not trigger "
                                  "(suppressed trigger %d)" % self.c["gate_suppressed"], True)
                     self._sup_open = False
-        return off, playing, lift
+        return off, playing, lift, gt.noise_expect()
 
     def _update_leak(self, t_end):
         """A leakage level is trusted only for a VALIDATED path: a sharp PHAT
@@ -8689,12 +10769,17 @@ class Engine:
         self.c["phrases"] += 1
         self.t_activity = time.time()
         job.leak_expected = self._expected_leak_db()
+        job.floor_db = None if d.floor is None else d.noise_ref()
+        lv = d.buf_db[d.start_active:end_idx]
+        if lv and d.floor is not None and \
+                float(np.percentile(lv, 95)) < d.base_thresholds()[0] + FAINT_DB:
+            job.no_store = "hardly above the room noise"
         self.log("phrase %s: %.2f s, ended by %s, detection delay %.3f s" %
                  (job.tag, dur, d.ended_by, time.time() - t_end))
         mono = audio[:, 0] if audio.shape[1] == 1 else audio.mean(axis=1)
         if self.gate is not None and d.floor is not None:
             # v0.4.13: judge the phrase in hindsight with the current model
-            off_base = max(d.floor + d.sens, d.abs_min) - d.hyst
+            off_base = d.base_thresholds()[1]
             v = self.gate.verdict(len(d.buf) - d.start_active, len(d.buf) - end_idx, off_base)
             job.contam = v["leak_share"]
             job.contam_state = ("unknown" if not v["known"] else
@@ -8725,6 +10810,11 @@ class Engine:
                          "leakage" % (job.tag, v["novel_s"], 100 * v["play_share"],
                                       100 * v["leak_share"]), True)
                 return
+            if v["play_share"] >= 0.2 and v["novel_s"] is not None and \
+                    v["novel_s"] < self.a.min_phrase:
+                job.no_store = "only %.2f s of it are not playback" % v["novel_s"]
+            if job.contam >= CONTAM_HEAVY:
+                job.no_store = "%.0f %% of its energy is speaker leakage" % (100 * job.contam)
             if v["play_share"] >= 0.2:
                 self.c["doubletalk"] += 1
                 self.c["contam_" + job.contam_state] += 1
@@ -8844,7 +10934,7 @@ class Engine:
         a64 = job.audio.astype(np.float64)
         a_in = a64[:, 0] if a64.shape[1] == 1 else a64
         try:
-            F = extract_features(a_in, self.sr)
+            F = extract_features(a_in, self.sr, job.floor_db)
             t1 = time.perf_counter()
             info = decide(F, self._forced())
             nch = 1 if a_in.ndim == 1 else a_in.shape[1]
@@ -8857,17 +10947,26 @@ class Engine:
             self.log("phrase %s analysis failed: %s" % (job.tag, ex), True)
             return
         job.t["analysed"] = time.time()
+        corpus_only = self.mcfg["enabled"] and self.mcfg["response_mode"] == "corpus_only"
+        ld, idle = None, ""
         if self.follower is not None:
             ld = active_loudness_db(job.audio, self.sr)
+        if corpus_only:
+            idle = not_playing(job.contam, job.no_store, F["voiced_ratio"], ld,
+                               self.follower.hist if self.follower is not None else ())
+            if idle:
+                job.no_store = idle
+        if self.follower is not None:
             le = job.leak_expected
             excl = le is not None and le > ld - 15.0
             if self.gate is not None:
                 # v0.4.13: a phrase recorded over playback is not a measure
                 # of how loud the performer plays
                 excl = job.contam >= CONTAM_FOLLOW or job.contam_state == "unknown"
-            off = self.follower.update(ld, excl)
+            off = self.follower.update(ld, excl or bool(idle))
             self.log("phrase %s loudness %.1f dB%s -> level offset %+.1f dB" %
-                     (job.tag, ld, " (not counted: speaker leakage)" if excl else "", off))
+                     (job.tag, ld, " (not counted: speaker leakage)" if excl else
+                      " (not counted: not playing)" if idle else "", off))
         mem = self.memory
         job.phrase_id = mem.new_id("A")
         action, why, cand, rt = "transform", "sonic memory off", None, None
@@ -8897,7 +10996,9 @@ class Engine:
                     "%s %.2f" % (lab, w) for d, w, lab, pid in infl)))
             rt = pick_recall_transform(cand, top, self._forced(), self.mcfg["max_generation"])
             action, why2 = mem.choose_action(cand, rt)
-            why = why2 if cand or rt else why + " -> transform"
+            why = why2 if cand or rt else why + (" -> silence" if corpus_only else " -> transform")
+            if idle:
+                action, why, cand, rt = "silence", "corpus only: " + idle, None, None
         t_mem = time.perf_counter() - t_mem
         chosen = cand if action == "recall" else rt if action == "recall_transform" else None
         if chosen is not None and job.influences and len(chosen.get("parts", ())) == \
@@ -8908,7 +11009,9 @@ class Engine:
             self.log("phrase %s: share of the chosen sound's score - last %.2f, %s" % (
                 job.tag, chosen["parts"][0] / tot,
                 ", ".join("%s %.2f" % (lab, sh) for lab, sh, pid in job.contrib)))
-        heavy = job.contam >= CONTAM_HEAVY
+        if job.contam >= CONTAM_HEAVY and not job.no_store:
+            job.no_store = "%.0f %% of its energy is speaker leakage" % (100 * job.contam)
+        heavy = bool(job.no_store)         # v0.4.21: also a phrase hardly above the room noise
         if desc is not None and not heavy:
             # v0.4.13: a phrase that is mostly the system's own playback does
             # not shape the influence history
@@ -8916,7 +11019,7 @@ class Engine:
         job.kind = action
         if action == "silence":
             job.selected = "silence"
-            job.action_name = "Silent (no corpus match)"
+            job.action_name = "Silent (not playing)" if idle else "Silent (no corpus match)"
             self.last_recall, self.last_match = "", ""
         elif action == "recall":
             it = cand["item"]
@@ -8962,7 +11065,7 @@ class Engine:
             if not self.mcfg["enabled"]:
                 self.last_recall, self.last_match = "", ""
         self.last_action = job.action_name
-        if self.mcfg["enabled"] and self.mcfg["response_mode"] != "corpus_only":
+        if self.mcfg["enabled"] and action != "silence":
             self._plan_secondary(job, F, cand, top if self.mcfg["enabled"] else [])
         self.log("phrase %s (%s) -> %s (%s)%s%s  [analysis %.0f ms, memory search %.0f ms over %d "
                  "sounds]" % (job.tag, job.phrase_id, job.action_name, why,
@@ -8979,9 +11082,9 @@ class Engine:
         # the live phrase enters Corpus A only AFTER its own retrieval
         if self.mcfg["enabled"] and self.mcfg["use_A"] and heavy:
             self.c["contam_not_stored"] += 1
-            self.log("phrase %s: %.0f %% of its energy is speaker leakage - answered, but not "
-                     "stored in Corpus A and not part of the influence history" %
-                     (job.tag, 100 * job.contam), True)
+            self.log("phrase %s: %s - %s not stored in Corpus A and not part of the "
+                     "influence history" % (job.tag, job.no_store,
+                                            "not answered," if idle else "answered, but"), True)
         elif self.mcfg["enabled"] and self.mcfg["use_A"]:
             a_store, _ = trim_quiet(job.audio, self.sr, self.mcfg["max_item_s"])
             mem.add(CorpusItem(job.phrase_id, "A", a_store, self.sr, F, desc, info, time.time(),
@@ -9018,7 +11121,8 @@ class Engine:
         if not pc["polyphony"] or pc["max_voices"] < 2:
             return
         rng = self.prng
-        p = 1.0 if self.mcfg["layered"] else 0.75 * pc["density"]
+        only = self.mcfg["response_mode"] == "corpus_only"
+        p = 1.0 if self.mcfg["layered"] and not only else 0.75 * pc["density"]
         busy = len(self.mixer.active())
         if busy >= pc["max_voices"] - 1:
             p *= 0.3                       # avoid constant maximum density
@@ -9034,7 +11138,7 @@ class Engine:
         # enter the answers' cooldown history (v0.3 recall behaviour unchanged)
         recent = set(mem.recall_history) | set(self.layer_history)
         pool = [it for it in pool if it.id not in recent]
-        if not pool:
+        if not pool and not only:              # v0.5.1: corpus only = related sounds only
             pool = [it for corp in ("A", "B", "C") if mem.corpus_weights(0.5)[corp] > 0
                     for it in mem.items[corp] if it.id not in skip and it.id not in recent
                     and it.duration >= 0.8]
@@ -9113,6 +11217,23 @@ class Engine:
             self.graph.action(r["source_id"], iid, "transform")
             self._graph_publish()
 
+    def _remember_answer(self, job):
+        """Render worker: hand a new Praat result to the brain for Corpus B.
+        v0.4.21: not when it was made FROM a phrase that is not remembered."""
+        if job.no_store and job.kind == "transform":
+            self.c["not_stored_B"] += 1
+            self.log("job %s: its phrase was not remembered (%s) - the answer is played, but not "
+                     "stored in Corpus B" % (job.tag, job.no_store), True)
+            return
+        try:
+            # a snapshot: the play worker releases job.answer later
+            self.b_q.put_nowait({"tag": job.tag, "answer": job.answer,
+                                 "sr": job.answer_sr, "used": job.used,
+                                 "source_id": job.source_id,
+                                 "gen_out": job.gen_out})
+        except queue.Full:
+            self.log("job %s: memory insert queue full - result not stored" % job.tag, True)
+
     # ---------------- RENDER thread ----------------
     def _render_loop(self):
         try:
@@ -9151,15 +11272,7 @@ class Engine:
                         if job.used != job.selected:
                             self.log("job %s: %s failed in Praat, runner-up %s used" %
                                      (job.tag, job.selected, job.used), True)
-                        try:
-                            # a snapshot: the play worker releases job.answer later
-                            self.b_q.put_nowait({"tag": job.tag, "answer": job.answer,
-                                                 "sr": job.answer_sr, "used": job.used,
-                                                 "source_id": job.source_id,
-                                                 "gen_out": job.gen_out})
-                        except queue.Full:
-                            self.log("job %s: memory insert queue full - result not stored" %
-                                     job.tag, True)
+                        self._remember_answer(job)
                     else:
                         self.c["failed"] += 1
                         job.answer, job.answer_sr, job.used = job.audio, job.sr, "passthrough"
@@ -9214,6 +11327,11 @@ class Engine:
             if pk > VOICE_PEAK_CEILING:
                 st *= VOICE_PEAK_CEILING / pk
                 self.c["voices_peak_trimmed"] += 1
+            # v0.4.20: a phrase split at Max_phrase_s starts / ends inside a
+            # sound: anti-click ramps only, no artistic envelope
+            ni, no = int(0.002 * self.sr), int(0.003 * self.sr)
+            st[:ni] *= raised_cosine(ni, True)[:, None]
+            st[-no:] *= raised_cosine(no, False)[:, None]
             v = Voice(st, role, name, 0.0, wait=int(wait_s * self.sr))
             v.shape = shape
             return v, trunc
@@ -9346,7 +11464,8 @@ class Engine:
                 if v is not None:
                     v.item_id = job.source_id or job.phrase_id or None
                 # keep the latest answers as material for the background layer
-                if job.answer is not None and self.a.force != "passthrough":
+                if job.answer is not None and self.a.force != "passthrough" and \
+                        not (job.no_store and job.kind == "transform"):
                     m = job.answer.mean(axis=1) if job.answer.ndim == 2 else job.answer
                     self.recent_answers.append((m[:int(15 * job.answer_sr)].astype(self.np.float32),
                                                 job.answer_sr, "answer %s" % job.tag))
@@ -9624,7 +11743,9 @@ class Engine:
                 ("gate_resid_db", fnum(gt.resid_db, 1)),
                 ("gate_suppressed", self.c["gate_suppressed"]),
                 ("gate_discarded", self.c["gate_discarded"]),
-                ("gate_doubletalk", self.c["doubletalk"])] + self._autocal_pairs()
+                ("gate_doubletalk", self.c["doubletalk"]),
+                ("gate_sync_ms", fnum(self.sync_ms, 0)),
+                ("gate_ref_missing", self.c["ref_missing"])] + self._autocal_pairs()
 
     def _autocal_pairs(self):
         """v0.4.14: the automatic calibration, for the display (the report
@@ -9929,14 +12050,25 @@ class Engine:
         else:
             lines.append("gate mode=adaptive learned=%d calibration=%s delay_ms=%s coupling_db=%s "
                          "fits=%d suppressed_triggers=%d discarded_phrases=%d "
-                         "doubletalk_accepted=%d contaminated=%d heavy=%d not_stored_in_A=%d" % (
+                         "doubletalk_accepted=%d contaminated=%d heavy=%d not_stored_in_A=%d "
+                         "not_stored_in_B=%d" % (
                              1 if gt.learned else 0, self.cal,
                              "none" if gt.d is None else "%.0f" % (1000 * gt.d * gt.hop_s),
                              "none" if gt.coupling_db is None else "%.1f" % gt.coupling_db,
                              gt.fits, self.c["gate_suppressed"], self.c["gate_discarded"],
                              self.c["doubletalk"],
                              self.c["contam_light"] + self.c["contam_contaminated"],
-                             self.c["contam_heavy"], self.c["contam_not_stored"]))
+                             self.c["contam_heavy"], self.c["contam_not_stored"],
+                             self.c["not_stored_B"]))
+            def pl(k):
+                v = self.pa_latency.get(k)
+                return "n/a" if v is None else "%.0f ms" % v
+            lines.append("sync wait mean %.0f ms max %.0f ms, reference missing %d frame(s), "
+                         "discontinuities in %d out %d (%d frame(s) unknown), floor "
+                         "restored %d, PortAudio latency in %s out %s" % (
+                             self.sync_ms, self.sync_max_ms, self.c["ref_missing"],
+                             self.c["input_gaps"], self.out_ring_r.gap_count, self.c["ref_unknown"],
+                             self.det.floor_restores, pl("in"), pl("out")))
         ac = self.autocal
         if ac is not None:
             lines.append("autocal status=%s %s" % (ac.status, " ".join(

@@ -3,7 +3,7 @@
 # Script:      AudioTools_CallResponse.praat
 # Author:      Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
-# Version:     0.4.18 (2026) - Staggered polyphonic Direct Echo
+# Version:     0.5.1 (2026) - Corpus only as a partner
 # Direct Echo: 3 staggered original copies per phrase, 4 voice slots by default; no corpus or transformations.
 # Direct Echo always opens its Polyphony / Max_voices dialog in interactive runs.
 # Unattended runs retain the default settings unless Playback_settings is ticked.
@@ -16,12 +16,12 @@
 #   existing AudioTools transformations plus gesture-derived parameters;
 #   the transformation is rendered by that AudioTools script in Praat.
 #
-#     Paulstretch ............. stable harmonic material
-#     Markov Soundscape Weaver  noisy / aperiodic material
-#     MDS Space Navigator ..... discrete separable attacks
-#     Spiral Pitch Dance ...... continuous glissando
+#     Paulstretch ............. held tones, even air
+#     Markov Soundscape Weaver  fast scales, changing noise
+#     MDS Space Navigator ..... slow melodies with leaps, separate sounds
+#     Spiral Pitch Dance ...... trills, bends, glissandi
 #     8-Channel Speed Deviations complex envelope -> eight constant channel speeds
-#     Percussive Groove Creator percussive events, changing density
+#     Percussive Groove Creator repeated or single short attacks
 #
 # Source modes:
 #   Live - continuous (v0.2.0, default)
@@ -41,6 +41,48 @@
 #     Unchanged v0.1.3 behaviour: one blocking listen, render, Play.
 #   Selected Sound(s) / Test all six / List audio devices
 #     As in v0.1.3 (List now shows output devices too).
+#
+# Changelog v0.5.1 - Corpus only as a partner (from v0.5.0):
+#   Preset "Corpus only - hybrid match": Influence_depth 3 -> 1 (answers the
+#   last phrase only), Candidates 5 -> 3, Minimum_similarity 0.25 -> 0.4,
+#   Polyphonic_density 0 -> 0.25 (now and then a second corpus sound joins).
+#   The other presets are unchanged.  Corpus only: Polyphonic_density now
+#   has an effect (it was ignored); it starts at 0 in the Custom preset, so
+#   nothing changes unless it is raised in Playback_settings.
+#   Leakage and room noise get no answer in Corpus only (engine).
+#   Form and arguments are unchanged.
+#
+# Changelog v0.5.0 - The choice follows the performer (from v0.4.22):
+#   Engine only (details in audiotools_call_response.py): the automatic choice
+#   is calibrated on 29 gestures labelled by the performer; breaths separate
+#   gestures.  Form, dialogs, defaults, presets and arguments are unchanged.
+#
+# Changelog v0.4.22 - Spiral, high sounds (from v0.4.21):
+#   Spiral Pitch Dance receives a pitch range up to 6300 Hz (floor up to
+#   2940 Hz) instead of 1200 / 400 Hz: a whistle was analysed too low.
+#   Form, dialogs, defaults and presets are unchanged.
+#
+# Changelog v0.4.21 - Room noise and memory (from v0.4.20):
+#   Engine only (details in audiotools_call_response.py): phrases end, and
+#   silence stays silent, in a room whose noise fluctuates; answers made from
+#   speaker leakage or near-noise are played but not remembered.  Form,
+#   dialogs, defaults, presets and engine arguments are unchanged.
+#
+# Changelog v0.4.20 - Listening (from v0.4.19):
+#   Engine only (details in audiotools_call_response.py): noisy gestures are
+#   answered instead of being taken for room noise; the features describe the
+#   gesture without its pre-roll, tail and the room; pitch up to 4200 Hz;
+#   Direct Echo copies start and end without a click.  Form, dialogs,
+#   defaults, presets and engine arguments are unchanged.
+#
+# Changelog v0.4.19 - Technical stability (from v0.4.18):
+#   Engine fixes (details in audiotools_call_response.py): the noise floor
+#   recovers during playback after a noisy gesture; the adaptive gate no
+#   longer depends on the order in which the sound card delivers input and
+#   output.  Form, dialogs, defaults and engine arguments are unchanged.
+#   Display: an automatic calibration whose leakage part failed is shown as
+#   PARTIAL; the GATE line says NO REFERENCE when the output timing is
+#   unknown; the final Info text has a "sync" line.
 #
 # Changelog v0.4.14 - Automatic microphone and gate calibration (from v0.4.13):
 #   Advanced_settings, under Feedback_protection: Auto_calibrate_gate
@@ -407,7 +449,7 @@
 #     session / idle limits).
 # ============================================================
 
-form: "AudioTools Call & Response 0.4.18"
+form: "AudioTools Call & Response 0.5.1"
     optionmenu: "Preset", 1
         option: "Custom (form and dialogs)"
         option: "Classic transform (v0.2)"
@@ -471,7 +513,7 @@ praatExe$ = ""
 # ------------------------------------------------------------------------
 waitTimeout = 30
 preroll = 0.25
-version$ = "0.4.18"
+version$ = "0.5.1"
 diagnostics = 0
 
 # ---- Advanced settings: defaults (also used when the dialog is skipped) ----
@@ -747,10 +789,14 @@ if preset > 1 and source = 1
         background_layer = 0
         follow_live_input = 1
         if preset = 6
-            # Live-tested value for Corpus only - hybrid match;
-            # all other presets retain their own similarity thresholds.
+            # v0.5.1: a partner - answers the last phrase, chooses among the
+            # three closest sounds, sometimes with a second voice; the other
+            # presets retain their own values.
             similarity_mode = 1
-            minimum_similarity = 0.25
+            minimum_similarity = 0.4
+            candidates = 3
+            influence_depth = 1
+            polyphonic_density = 0.25
         elsif preset = 7
             similarity_mode = 2
             minimum_similarity = 0.5
@@ -848,10 +894,14 @@ if preset > 1 and source = 1
 elsif preset > 1
     presetName$ = "Custom (form and dialogs)"
 endif
+if preset = 1 and response_mode = 5
+    # v0.5.1: density now works in Corpus only; one voice unless asked for
+    polyphonic_density = 0
+endif
 
 # ---- Advanced dialog (GUI only; keep the box unticked for batch runs) ----
 if advanced_settings
-    beginPause: "Call & Response 0.4.18 - advanced"
+    beginPause: "Call & Response 0.5.1 - advanced"
         comment: "Audio"
         positive: "Sample_rate", string$ (sample_rate)
         natural: "Channels", string$ (channels)
@@ -885,7 +935,7 @@ endif
 # Direct Echo is deliberately interactive even if Playback_settings is unticked.
 # The headless render child exits above; unattended live sessions can skip this.
 if source = 1 and directEcho and (not headless or playback_settings)
-    beginPause: "Call & Response 0.4.18 - Direct Echo playback"
+    beginPause: "Call & Response 0.5.1 - Direct Echo playback"
         boolean: "Polyphony", polyphony
         natural: "Max_voices", string$ (max_voices)
         natural: "Echoes_per_phrase", string$ (echoes_per_phrase)
@@ -895,7 +945,7 @@ if source = 1 and directEcho and (not headless or playback_settings)
         exitScript: "Cancelled."
     endif
 elsif playback_settings and source = 1
-    beginPause: "Call & Response 0.4.18 - playback"
+    beginPause: "Call & Response 0.5.1 - playback"
         comment: "Polyphony"
         boolean: "Polyphony", polyphony
         natural: "Max_voices", string$ (max_voices)
@@ -929,7 +979,7 @@ if memory_settings and sonic_memory and source = 1
     memPage = 1
     while memPage > 0
         if memPage = 1
-            beginPause: "Call & Response 0.4.18 - sonic memory"
+            beginPause: "Call & Response 0.5.1 - sonic memory"
                 comment: "Corpora (C also needs Corpus_C_folder in the main form)"
                 boolean: "Use_live_corpus_A", use_live_corpus_A
                 boolean: "Use_processed_corpus_B", use_processed_corpus_B
@@ -958,7 +1008,7 @@ if memory_settings and sonic_memory and source = 1
             endif
             memPage = if memClicked = 2 then 2 else 0 fi
         else
-            beginPause: "Call & Response 0.4.18 - memory limits and influence"
+            beginPause: "Call & Response 0.5.1 - memory limits and influence"
                 natural: "Max_generation", string$ (max_generation)
                 natural: "Max_live_phrases", string$ (max_live_phrases)
                 natural: "Max_processed_responses", string$ (max_processed_responses)
@@ -1415,9 +1465,9 @@ procedure runT: .k, .src, .tag$
         @num: "p_spiral_acceleration", 1.5, 1, 2
         @s: num.v
         .ac$ = s.s$
-        @num: "p_spiral_floor", 75, 50, 400
+        @num: "p_spiral_floor", 75, 50, 2940
         .fl = num.v
-        @num: "p_spiral_ceiling", 800, 100, 1200
+        @num: "p_spiral_ceiling", 800, 100, 6300
         .ce = min (num.v, 0.449 * .srcSR)
         if .ce <= .fl * 1.5
             .ce = min (0.449 * .srcSR, .fl * 4)
@@ -2427,6 +2477,12 @@ procedure perfState
                     @stField: "autocal_sens_db"
                     .sub$ = "Calibrated: sensitivity " + stField.v$ + " dB - the report is in the Info window."
                     .col$ = "{0.15, 0.55, 0.25}"
+                elsif .acst$ = "partial"
+                    # v0.4.19: the microphone part worked, the leakage part did not
+                    .head$ = "CALIBRATION PARTIAL"
+                    .sub$ = "Microphone calibrated, speaker leakage NOT calibrated - see the Info window. You can play."
+                    .short$ = "leakage not calibrated"
+                    .col$ = "{0.85, 0.38, 0.18}"
                 else
                     .sub$ = "Calibration " + .acst$ + " - original settings kept (see the Info window)."
                     .col$ = "{0.85, 0.38, 0.18}"
@@ -3009,6 +3065,10 @@ if continuous
         gt$ = extractLine$ (sm$, newline$ + "gate ")
         if gt$ <> ""
             final$ = final$ + "gate " + gt$ + newline$
+        endif
+        sy$ = extractLine$ (sm$, newline$ + "sync ")
+        if sy$ <> ""
+            final$ = final$ + "sync " + sy$ + newline$
         endif
         lg$ = extractLine$ (sm$, newline$ + "log_kept=")
         if lg$ <> ""
