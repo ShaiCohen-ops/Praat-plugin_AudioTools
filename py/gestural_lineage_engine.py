@@ -6,6 +6,43 @@ Author: Shai Cohen, Department of Music, Bar-Ilan University
 
 Called by Gestural_Lineage_Composer.praat — not run directly.
 
+Version 2.1.4 (2026) - temporal composition as a stage of its own:
+    * The path (which gestures are related) and its layout in time are
+      separate: compose_time() sets only the silences, after the path is
+      chosen. Layouts: compact, original, expanded, rearticulated; 'all'
+      writes the four of one path. --target sets the total duration. The audio
+      is never stretched and the choice of gestures never changes.
+    * Montage and branches have original silences too (2.1.3: none between
+      different paths): every path keeps its own pace.
+    * Status 'untested' (0 surrogates): a choice, not a failure.
+    * The search for relations and the order test are those of 2.1.3.
+
+Version 2.1.3 (2026) - relations, pauses and compositional roles:
+    * Relations: window grid 1/25 window (was 1/8: a recurring gesture was
+      sampled at a different phase each time and its generations skipped); K
+      counts distinct gestures, not overlapping copies of one; the typical
+      distance has a floor (near-identical material no longer cuts its own
+      links); equally close gestures are linked nearest in time first.
+    * Phrases: the articulation reference grows gradually and stays below the
+      next longer pause (a third short pause could merge a whole recording);
+      acoustic change is measured against a fixed audible scale, so stationary
+      sound has no boundary; boundaries set only by duration or Phrase detail
+      are named so.
+    * Direction 'cumulative': every step small, the distance from the FIRST
+      gesture grows. --min_apart: linked gestures lie far apart in time.
+    * A direction no step follows: the continuity path is built and reported.
+    * Additional paths (montage, branches) are reported as not tested.
+    * Matching: cells 25 dB below their surroundings (releases, pause edges)
+      count as pause; drift is measured after aligning the windows, and a path
+      whose last gesture still has the first one's shape is a recurrence.
+    * Order test (gesture windows): shuffles are cut in pauses, not through
+      gestures, and score differences within alignment accuracy are ties.
+      Measured: 0 of 208 false positives on material without development, 6 of
+      72 on exactly identical, evenly spaced gestures (4 of them with the
+      cumulative direction); it is on the cautious side.
+    * Known limits: pauses of mixed length around 0.15-0.4 s stay ambiguous for
+      automatic phrases; recordings over 2 min use a coarser window grid.
+
 Version 1.0.2 (2026) - sound change after the third external review:
     * Trend strength and trend confidence are separate. The trend is named
       from its strength alone; its p (exact, adjusted for the number of
@@ -89,7 +126,7 @@ import json
 import argparse
 import platform
 
-VERSION = "2.1.2"
+VERSION = "2.1.4"
 
 
 # ------------------------------------------------------------ numba cache
@@ -385,6 +422,32 @@ def block_reorder(T, block, order):
     return np.concatenate([blocks[o] for o in order] + [T[nb * block:]])
 
 
+def quiet_cuts(loud, block):
+    """v2.1.3: block edges for the evolution-path order test: every `block`
+    cells, moved to the quietest cell within 0.4 block. Fixed edges cut
+    gestures apart, so regularly repeated IDENTICAL gestures looked ordered
+    beyond chance: only the shuffled versions contained broken ones."""
+    loud = np.asarray(loud, float)
+    cuts, w = [0], max(1, int(0.4 * block))
+    for k in range(1, len(loud) // block + 1):
+        c = k * block
+        seg = loud[c - w:min(len(loud), c + w + 1)]
+        low = np.nonzero(seg <= seg.min() + 1.0)[0] + c - w         # nearest to the nominal edge among the quietest
+        q = int(low[np.argmin(np.abs(low - c))])
+        a = b = q                                                   # the middle of that quiet stretch
+        while a > cuts[-1] + 1 and c - a < block // 2 and loud[a - 1] <= seg.min() + 1.0:
+            a -= 1
+        while b < len(loud) - 1 and b - c < block // 2 and loud[b + 1] <= seg.min() + 1.0:
+            b += 1
+        cuts.append(max(cuts[-1] + 1, (a + b + 1) // 2))
+    return cuts + [len(loud)]
+
+
+def reorder_at(T, cuts, order):
+    blocks = [T[a:b] for a, b in zip(cuts[:-2], cuts[1:-1])]
+    return np.concatenate([blocks[o] for o in order] + [T[cuts[-2]:]])
+
+
 def block_surrogate(T, block, rng):
     return block_reorder(T, block, rng.permutation(len(T) // block))
 
@@ -665,30 +728,156 @@ def choose(cands, how):
 
 
 # ================================================================ plan
-def plan_rows(seq, win_s, order, gap_mode, gap_scale, max_out):
-    """seq: list of (lineage stats, member position). Output rows in order."""
-    rows, out_t, prev = [], 0.0, None
+def plan_rows(seq, win_s, args):
+    """seq: list of (lineage stats, member position). Output rows in order,
+    then their layout in time (compose_time)."""
+    rows = []
     for st, k in seq:
         t0 = st["start_times"][k]
         dur = st["durations"][k] if "durations" in st else win_s      # phrases: their own duration
-        sil = 0.0
-        if gap_mode == "proportional" and prev is not None and prev[0] is st:
-            # silence = original time between the two units, scaled
-            # (fixed windows: |t0 - t0'| - window, as before)
-            gap = max(t0, prev[1]) - min(t0 + dur, prev[1] + prev[2])
-            sil = max(0.0, gap) * gap_scale
-        if max_out > 0 and out_t + sil + dur > max_out + 1e-9 and rows:
-            break
         lr = st["link_ratio"][k - 1] if 0 < k else float("nan")
         lc = st["link_corr"][k - 1] if 0 < k else float("nan")
-        if order == "backward" and k < len(st["start_times"]) - 1:
-            lr = st["link_ratio"][k]
-            lc = st["link_corr"][k]
+        if args.order == "backward":
+            last = k >= len(st["start_times"]) - 1
+            lr = float("nan") if last else st["link_ratio"][k]
+            lc = float("nan") if last else st["link_corr"][k]
         rows.append({"src_start": t0, "src_end": t0 + dur, "lineage": st["id"], "generation": k + 1,
-                     "silence_before": sil, "link_ratio": lr, "link_corr": lc})
-        out_t += sil + dur
-        prev = (st, t0, dur)
-    return rows
+                     "silence_before": 0.0, "link_ratio": lr, "link_corr": lc})
+    return compose_time(rows, args)
+
+
+# ================================================================ temporal composition (v2.1.4)
+# Input: the gestures of the path(s) in playing order. Output: the silence
+# before each. Nothing here changes which gestures are used, their order or
+# their audio.
+#   scaled         silence = original distance (original_gaps) x scale
+#                  (0 compact, 1 original timing, 2 expanded)
+#   rearticulated  a new rhythm, independent of the source's:
+#     pulse          onsets on a regular pulse; a longer gesture takes more pulses
+#     accelerating   silences shrink steadily (first 8 x the last)
+#     slowing        silences grow steadily
+#     relation       the less two neighbours resemble each other, the longer the
+#                    silence between them (proportional to the link distance)
+#   target         total duration: the silences share what the gestures leave
+#                  free, in the proportions of the layout (compact: equally)
+LAYOUTS = (("compact", 0.0), ("original", 1.0), ("expanded", 2.0), ("rearticulated", None))
+RHYTHM_RANGE = 8.0
+
+
+def original_gaps(rows, branching=False):
+    """Source time before each gesture.
+      next generation of the path just played    the distance between the two
+      first gesture of a branch                  its distance from the fork
+      montage (other paths sound in between)     the distance to its own
+          previous generation, shared equally by the steps since: every path
+          keeps its own pace (summing the jumps between paths made 158 s of a
+          30 s recording)
+      a new beginning (path or section)          the median of the others"""
+    def dist(p, q):
+        return max(0.0, max(p["src_start"], q["src_start"]) - min(p["src_end"], q["src_end"]))
+    g, seen = [0.0], {}
+    for i, q in enumerate(rows):
+        if i > 0:
+            p, j = rows[i - 1], seen.get(q["lineage"])
+            if j is not None and abs(rows[j]["generation"] - q["generation"]) == 1:
+                g.append(dist(rows[j], q) / (i - j))
+            elif j is None and branching and q["generation"] == 1:
+                g.append(dist(p, q))
+            else:
+                g.append(np.nan)
+        seen[q["lineage"]] = i
+    g = np.array(g)
+    known = np.isfinite(g[1:])
+    return np.where(np.isfinite(g), g, float(np.median(g[1:][known])) if known.any() else 0.0)
+
+
+def pulse_silences(dur, total):
+    """Onsets on a regular pulse, the last gesture ending at `total`. Returns
+    (silences, pulse) or (None, None) when the gestures do not fit."""
+    n = len(dur)
+    unit = 0.55 * float(np.median(dur))          # a typical gesture takes two pulses, small differences ignored
+    for _ in range(6):                            # finer pulse if the first does not fit
+        steps = np.maximum(1, np.ceil(dur[:-1] / unit - 1e-9))
+        pulse = (total - dur[-1]) / steps.sum()
+        if np.all(steps * pulse >= dur[:-1] - 1e-9):
+            return np.concatenate([[0.0], np.maximum(0.0, steps * pulse - dur[:-1])]), pulse
+        unit /= 2
+    return None, None
+
+
+def layout_silences(rows, scale, rhythm, rhythm_silence, target, branching=False):
+    """Silence before every row for one layout (scale None = rearticulated).
+    Returns (silences, note, pulse)."""
+    n = len(rows)
+    dur = np.array([q["src_end"] - q["src_start"] for q in rows])
+    if n < 2:
+        return np.zeros(n), "a single gesture: no silences to compose" if target > 0 else "", None
+    if target > 0 and target < dur.sum() - 1e-6:
+        return np.zeros(n), ("the target duration %.2f s is shorter than the gestures themselves (%.2f s): they are "
+                             "joined without silence (nothing is stretched or left out; Max output s cuts)"
+                             % (target, dur.sum())), None
+    free = target - dur.sum() if target > 0 else None
+    if scale is not None:
+        gaps = original_gaps(rows, branching)
+        if free is None:
+            return gaps * scale, "", None
+        w = gaps if scale > 0 and gaps.sum() > 1e-9 else np.concatenate([[0.0], np.ones(n - 1)])
+        return free * w / w.sum(), "", None
+    if free is None:
+        free = rhythm_silence * float(dur.mean()) * (n - 1)
+    if rhythm == "pulse":
+        sil, pulse = pulse_silences(dur, dur.sum() + free)
+        if sil is not None:
+            return sil, "", pulse
+        w = np.ones(n - 1)
+        note = "no regular pulse fits these gestures in this duration: equal silences instead"
+        return np.concatenate([[0.0], free * w / w.sum()]), note, None
+    if rhythm == "relation":
+        w = np.array([q["link_ratio"] for q in rows[1:]], float)
+        ok = np.isfinite(w)
+        w = np.where(ok, w, np.median(w[ok]) if ok.any() else 1.0)
+        # neighbours of different paths have no link: they take the median
+        for i in range(n - 1):
+            if rows[i]["lineage"] != rows[i + 1]["lineage"] and ok.any():
+                w[i] = np.median(w[ok])
+        w = np.maximum(w, 1e-3)
+    else:
+        w = np.geomspace(RHYTHM_RANGE, 1.0, n - 1) if n > 2 else np.ones(1)
+        if rhythm == "slowing":
+            w = w[::-1]
+    return np.concatenate([[0.0], free * w / w.sum()]), "", None
+
+
+def compose_time(rows, args):
+    """Adds the silences of the chosen layout ("silence_before") and of all
+    four ("sil") to the rows; applies Max output to the chosen one (to the
+    compact one for 'all': the layouts share their gestures)."""
+    if not rows:
+        return rows
+    branching = args.mode == "branching" and args.order == "forward"
+    chosen = {"scaled": args.silence_scale, "rearticulated": None}.get(args.timing, 0.0)
+    main, note, pulse = layout_silences(rows, chosen, args.rhythm, args.rhythm_silence, args.target, branching)
+    four, notes = [], [note]
+    for name, scale in LAYOUTS:
+        v, nt, pu = layout_silences(rows, scale, args.rhythm, args.rhythm_silence, args.target, branching)
+        four.append(v)
+        if args.timing == "all":
+            notes.append(nt)
+            pulse = pu or pulse
+    out, keep = 0.0, []
+    for i, q in enumerate(rows):
+        q["silence_before"] = float(main[i])
+        q["sil"] = [float(v[i]) for v in four]
+        out += q["silence_before"] + q["src_end"] - q["src_start"]
+        if args.max_output > 0 and out > args.max_output + 1e-9 and keep:
+            notes.append("cut at Max output: %d of %d gestures" % (len(keep), len(rows)))
+            break
+        keep.append(q)
+    args.time_info = {"timing_note": " | ".join(dict.fromkeys(x for x in notes if x)),
+                      "pulse_s": float(pulse) if pulse else float("nan"),
+                      "silence_total": sum(q["silence_before"] for q in keep),
+                      "original_gap_total": float(original_gaps(rows, branching).sum())}
+    return keep
 
 
 def build_plan(mode, stats, cands, args, prof, hop_s, xmin, win_s, tabs, root_pool=None):
@@ -741,8 +930,7 @@ def build_plan(mode, stats, cands, args, prof, hop_s, xmin, win_s, tabs, root_po
         idx = list(range(len(ch)))
         if order == "backward":
             idx = idx[::-1]
-        return plan_rows([(st, k) for k in idx], win_s, order, args.gap_mode, args.gap_scale,
-                         args.max_output), info, [st]
+        return plan_rows([(st, k) for k in idx], win_s, args), info, [st]
     if not cands:
         return [], info, []
     root = choose(root_pool or cands, args.select)
@@ -811,7 +999,7 @@ def build_plan(mode, stats, cands, args, prof, hop_s, xmin, win_s, tabs, root_po
             for s in used:
                 seq2 += [(s, k) for k in range(s["length"] - 1, -1, -1)]
             seq = seq2
-    return plan_rows(seq, win_s, order, args.gap_mode, args.gap_scale, args.max_output), info, used
+    return plan_rows(seq, win_s, args), info, used
 
 
 # ================================================================ export
@@ -841,18 +1029,19 @@ def fmt(x, nd=6):
 # one feature misses a gesture's identity. The evolution-path engine keeps
 # the relations (trajectory distances in time order) but composes with the
 # best PATH through them instead of requiring a complete chain:
-#   * windows on a stride grid (1/8 window), at least 80% sounding; centroid
+#   * windows on a stride grid (1/25 window), at least 80% sounding; centroid
 #     and flatness are bridged across pauses for matching only
 #   * distance: RMS over the matched features of the z-normalised (Shape) or
 #     reference-scaled (Absolute) Euclidean distance; exact full matrix
-#   * links: mutual k-nearest neighbours in time order (K = 1 is exactly a
-#     chain link), within tol x the typical nearest-neighbour distance
+#   * links: mutual k-nearest DISTINCT gestures in time order, within tol x
+#     the typical nearest-neighbour distance (v2.1.3: see build_links)
 #   * path: exact dynamic programming over the time-ordered windows; each step
 #     earns 1 - c/tol (c = distance / typical) plus, for a direction, up to 1
 #     for progress (capped at half an audible reference per step); a step
 #     audibly against the direction is not allowed
 #   * order evidence: the same search on block-shuffled versions (all features
-#     and the silence mask shuffled together, blocks of 2 windows)
+#     and the silence mask shuffled together, blocks of about 2 windows
+#     cut at the quietest nearby point)
 # Calibration (path_sweep.py, path_null.py): see the technical report, s13.
 PATH_REF = {"centroid": 0.5, "loudness": 3.0, "flatness": 0.25}
 PATH_FEATS = ("centroid", "loudness", "flatness")
@@ -860,33 +1049,51 @@ DIRECTIONS = {
     "brighter": ("centroid", +1), "darker": ("centroid", -1),
     "louder": ("loudness", +1), "softer": ("loudness", -1),
     "noisier": ("flatness", +1), "more_tonal": ("flatness", -1),
-    "continuity": (None, 0),
+    "continuity": (None, 0), "cumulative": (None, 0),
 }
 AUTO_DIRECTIONS = ("brighter", "darker", "louder", "softer", "noisier", "more_tonal")
 DIRECTION_WORD = {"brighter": "brighter", "darker": "darker", "louder": "louder", "softer": "softer",
-                  "noisier": "noisier", "more_tonal": "more tonal", "continuity": "continuity"}
-PATH_K, PATH_TOL, PATH_CAP, PATH_BACK, PATH_SOUNDING = 3, 2.0, 0.5, 0.1, 0.8
+                  "noisier": "noisier", "more_tonal": "more tonal", "continuity": "continuity", "cumulative": "cumulative change"}
+PATH_K, PATH_TOL, PATH_CAP, PATH_BACK, PATH_SOUNDING = 4, 2.0, 0.5, 0.1, 0.8
+PATH_GRID = 25               # window positions per window length
+MAX_WINDOWS = 3000           # longer recordings: coarser grid (reported)
+MATCH_RANGE_DB = 25.0        # see fill_gaps
+LINK_FLOOR = 0.3             # smallest typical distance, per cell (shape r = 0.955)
+LINK_TIE = 0.25              # distances within this x typical count as equally close
+LINK_SLACK = 0.125           # alignment slack of a mutual link, in windows
+PHRASE_TIE = 0.05            # the same for phrases
+CUM_STEP, CUM_BACK = 1.0, 0.1   # cumulative change: full reward per step / tolerated return, x typical
 
 
 def fill_gaps(feats):
     """Centroid and flatness are undefined in silence. For MATCHING, undefined
     cells are bridged by linear interpolation (held at the ends), so a pause is
     part of a gesture's contour; member means still use sounding cells only."""
+    # v2.1.3: cells more than MATCH_RANGE_DB below the loudest cell within half a
+    # second (releases, pause edges) count as pause for matching: one such cell
+    # at a window's edge outweighed the whole contour (identical gestures 40 ms
+    # out of phase had r = 0.80)
+    from scipy.ndimage import maximum_filter1d
     out = dict(feats)
+    loud = np.asarray(feats["loudness"], float)
+    floor = maximum_filter1d(loud, 2 * int(round(0.5 / feats.get("hop_s", 0.02))) + 1) - MATCH_RANGE_DB
+    soft = loud < floor
     for f in ("centroid", "flatness"):
-        v = np.asarray(feats[f], float)
+        v = np.array(feats[f], float)
+        if np.isfinite(v[~soft]).any():
+            v[soft] = np.nan
         ok = np.isfinite(v)
         if ok.any() and not ok.all():
             x = np.arange(len(v))
             v = np.interp(x, x[ok], v[ok])
         out[f + "_filled"] = v
-    out["loudness_filled"] = np.asarray(feats["loudness"], float)
+    out["loudness_filled"] = np.maximum(loud, floor)
     return out
 
 
 def path_windows(feats, use, m, stride, min_sounding=PATH_SOUNDING):
-    """Start cells of candidate windows: every `stride` cells, at least half
-    sounding, and not flat in ALL used features (that carries no gesture)."""
+    """Start cells of candidate windows: every `stride` cells, at least
+    min_sounding (80%) sounding, and not flat in ALL used features (that carries no gesture)."""
     n = len(feats["loudness"])
     starts = np.arange(0, n - m + 1, stride)
     snd = (~np.asarray(feats["silent"], bool)).astype(float)
@@ -940,68 +1147,126 @@ def member_means(feats, starts, m):
         return {f: np.nanmean(snd[f][idx], axis=1) / PATH_REF[f] for f in PATH_FEATS}
 
 
-def build_links(D, starts, m, K=PATH_K, tol=PATH_TOL, distinct=False):
-    """Mutual k-nearest-neighbour links in time order: i -> j (j later, no
-    overlap) if j is among the K nearest LATER windows of i AND i is among the
-    K nearest EARLIER windows of j, and the distance is within tol x typical.
-    K = 1 is exactly the reciprocal left/right link of a time series chain;
-    larger K relaxes it (a gesture may have a closer relative elsewhere).
-    typical = median over windows of the nearest non-overlapping distance."""
+def build_links(D, starts, m, K=PATH_K, tol=PATH_TOL, times=None, min_apart=0.0):
+    """Mutual k-nearest links in time order: i -> j (j later, no shared audio)
+    if j is among the K nearest later gestures of i AND i among the K nearest
+    earlier gestures of j, within tol x the typical nearest distance.
+    v2.1.3 (measured jointly: grid, K, distinct gestures, tolerance):
+      * windows a grid step apart are copies of one gesture: K counts the local
+        minima of the distance over half a window, and mutuality allows an
+        alignment slack of 1/8 window
+      * typical distance >= LINK_FLOOR (per cell): with near-identical
+        gestures it would shrink to alignment noise and cut their links
+      * distances within LINK_TIE x typical are equally close: the one nearest
+        in time is taken first, so no generation is jumped arbitrarily
+    times, min_apart: only link gestures whose times differ by >= min_apart."""
     N = len(starts)
-    sep = np.abs(starts[:, None] - starts[None, :]) >= m
-    Dm = np.where(sep, D, np.inf)
-    nearest = Dm.min(axis=1)
-    typ = float(np.median(nearest[np.isfinite(nearest)])) if np.isfinite(nearest).any() else float("nan")
     links = [[] for _ in range(N)]
-    if not np.isfinite(typ):
-        return links, typ, nearest
-    if typ <= 1e-6:                    # distances are of order 1: below 1e-6 is rounding of an exact 0
-        # v2.1.1: identical repetitions (distance 0) are a valid relation, not
-        # an absence of one; scale by the typical NON-zero distance, or 1 if
-        # every unit is identical (all links then cost 0)
-        nz = nearest[np.isfinite(nearest) & (nearest > 1e-6)]
-        typ = float(np.median(nz)) if len(nz) else 1.0
-    later = starts[None, :] >= starts[:, None] + m          # later[i, j]: j after i
-    DL = np.where(later, D, np.inf)                         # row i: later windows
-    DE = np.where(later.T, D, np.inf)                       # row j: earlier windows
-    # distinct=True (branch search): K counts DISTINCT gestures - windows a
-    # stride apart are near-copies of one gesture, so a candidate within half
-    # a window of an already chosen one is skipped. The main path uses the
-    # plain K nearest windows (measured better: path_sweep.py, report s13).
-    half = max(1, m // 2)
-    pool = min(N, K * (2 * (m // max(1, int(np.min(np.diff(starts))) if N > 1 else 1)) + 2))
-    pool = max(pool, min(N, K))
+    sep = np.abs(starts[:, None] - starts[None, :]) >= m
+    if min_apart > 0:
+        t = np.asarray(starts if times is None else times, float)
+        sep &= np.abs(t[:, None] - t[None, :]) >= min_apart - 1e-9
+    nearest = np.where(sep, D, np.inf).min(axis=1)
+    fin = np.isfinite(nearest)
+    if not fin.any():
+        return links, float("nan"), nearest
+    typ = max(float(np.median(nearest[fin])), LINK_FLOOR * math.sqrt(m))
+    later = sep & (starts[None, :] > starts[:, None])
+    step = int(np.min(np.diff(starts))) if N > 1 else 1
+    half = int(round(0.5 * m / step)) if m > 1 else 0
+    slack = int(round(LINK_SLACK * m / step)) if m > 1 else 0
+    pos = (starts - starts[0]) // step
+    M = int(pos[-1]) + 1
+    dt = np.abs(starts[:, None] - starts[None, :]) / float(starts[-1] - starts[0] + 1)
+    rank = (np.floor(D / ((LINK_TIE if m > 1 else PHRASE_TIE) * typ)) + dt).astype(np.float32)
+    limit = D <= tol * typ + 1e-6
+    kk = min(K, N)
 
-    def knn(Drow):
-        if pool < N:
-            cand = np.argpartition(Drow, pool - 1)[:pool]
-        else:
-            cand = np.arange(N)
-        cand = cand[np.argsort(Drow[cand], kind="stable")]
-        out = []
-        for c in cand:
-            if not np.isfinite(Drow[c]):
-                break
-            if all(abs(int(starts[c]) - int(starts[o])) >= half for o in out):
-                out.append(int(c))
-                if len(out) == K:
-                    break
+    def pick(mask):
+        """K nearest distinct gestures of every row, as a boolean matrix."""
+        ok = mask
+        if half > 0:
+            from scipy.ndimage import minimum_filter1d
+            full = np.full((N, M), np.inf, dtype=np.float32)
+            full[:, pos] = np.where(mask, D, np.inf)
+            low = minimum_filter1d(full, 2 * half + 1, axis=1, mode="constant", cval=np.inf)
+            ok = mask & (full <= low)[:, pos]
+        y = np.where(ok, rank, np.inf)
+        c = np.argpartition(y, kk - 1, axis=1)[:, :kk]
+        good = np.isfinite(np.take_along_axis(y, c, 1))
+        out = np.zeros((N, N), bool)
+        out[np.repeat(np.arange(N), kk)[good.ravel()], c.ravel()[good.ravel()]] = True
         return out
 
-    def knn_plain(Drow):
-        kk = min(K, N)
-        cand = np.argpartition(Drow, kk - 1)[:kk]
-        return [int(c) for c in cand if np.isfinite(Drow[c])]
+    def widen(B):
+        if slack < 1:
+            return B
+        from scipy.ndimage import maximum_filter1d
+        f = np.zeros((N, M), np.uint8)
+        f[:, pos] = B
+        return maximum_filter1d(f, 2 * slack + 1, axis=1, mode="constant")[:, pos] > 0
 
-    pick = knn if distinct else knn_plain
-    later_k = [pick(DL[i]) for i in range(N)]
-    early_sets = [set(pick(DE[j])) for j in range(N)]
-    for i in range(N):
-        for j in later_k[i]:
-            if D[i, j] <= tol * typ + 1e-6 and i in early_sets[j]:
-                links[i].append((j, float(D[i, j] / typ)))
-        links[i].sort()
+    ahead, before = pick(later), pick(later.T)
+    G = ((ahead & widen(before).T) | (widen(ahead) & before.T)) & later & limit
+    for i, j in zip(*np.nonzero(G)):
+        links[i].append((int(j), float(D[i, j] / typ)))
+    for row in links:
+        row.sort()
     return links, typ, nearest
+
+
+def aligned_distance(D, starts, m):
+    """Distance from window i to the gesture at j, whatever the exact phase:
+    the smallest D(i, k) over windows k within LINK_SLACK of a window of j.
+    Growth and drift are measured on it, so that sliding a window along
+    identical gestures cannot pass for a development."""
+    N = len(starts)
+    step = int(np.min(np.diff(starts))) if N > 1 else 1
+    slack = int(round(LINK_SLACK * m / step)) if m > 1 else 0
+    if slack < 1:
+        return D
+    from scipy.ndimage import minimum_filter1d
+    pos = (starts - starts[0]) // step
+    full = np.full((N, int(pos[-1]) + 1), np.inf, dtype=np.float32)
+    full[:, pos] = D
+    return minimum_filter1d(full, 2 * slack + 1, axis=1, mode="constant", cval=np.inf)[:, pos]
+
+
+def best_cumulative(D, typ, links, tol=PATH_TOL, banned=None, through=None, start=None):
+    """Cumulative change: the path in which every step is small (link cost, as
+    everywhere) while the distance from its FIRST gesture keeps growing. A step
+    earns 1 - c/tol plus up to 1 for the growth of D(first, .); a step back
+    toward the first gesture by more than CUM_BACK x typical is not allowed.
+    Exact: one dynamic programme per possible first gesture, run together."""
+    N = len(links)
+    if N == 0:
+        return 0.0, []
+    banned = banned or set()
+    Dn = np.asarray(D, float) / typ
+    f = np.full((N, N), -np.inf)                 # f[a, j]: best score from first gesture a to j
+    origins = [start] if start is not None else \
+        [a for a in range(N if through is None else through + 1) if a not in banned]
+    f[origins, origins] = 0.0
+    prev = np.full((N, N), -1, dtype=np.int32)
+    for i in range(N):
+        fi = f[:, i]
+        if i in banned or not np.isfinite(fi).any():
+            continue
+        for j, c in links[i]:
+            if j in banned or (through is not None and i < through < j):
+                continue
+            grow = Dn[:, j] - Dn[:, i]
+            cand = np.where(grow >= -CUM_BACK, fi + 1.0 - c / tol + np.minimum(grow, CUM_STEP) / CUM_STEP, -np.inf)
+            better = cand > f[:, j]
+            f[better, j] = cand[better]
+            prev[better, j] = i
+    if through is not None:
+        f[:, :through] = -np.inf
+    a, k = np.unravel_index(int(np.argmax(f)), f.shape)
+    score, path = float(f[a, k]), [int(k)]
+    while prev[a, path[-1]] >= 0:
+        path.append(int(prev[a, path[-1]]))
+    return score, path[::-1]
 
 
 def step_gain(mu, direction, i, j, c, tol=PATH_TOL, cap=PATH_CAP, back=PATH_BACK):
@@ -1088,21 +1353,21 @@ def best_path(links, mu, direction, tol=PATH_TOL, cap=PATH_CAP, back=PATH_BACK, 
     return float(f[end]), walk_back(prev, end)
 
 
-def path_analysis(feats, use, m, shape=True, K=PATH_K, tol=PATH_TOL, min_sounding=PATH_SOUNDING):
+def path_analysis(feats, use, m, shape=True, K=PATH_K, tol=PATH_TOL, min_sounding=PATH_SOUNDING, min_apart=0):
     """Candidate windows, distance matrix, links, member means (None if fewer
     than two candidate windows)."""
     ff = fill_gaps(feats)
     n = len(ff["loudness"])
-    stride = max(1, m // 8)
-    while (n - m) / stride > 3000:             # keep the matrix tractable (<= ~3000 windows)
+    stride = max(1, int(round(m / float(PATH_GRID))))
+    while (n - m) / stride > MAX_WINDOWS:      # keep the matrix tractable
         stride += 1
     starts = path_windows(ff, use, m, stride, min_sounding)
     if len(starts) < 2:
         return None
     D = distance_matrix(ff, use, starts, m, shape)
-    links, typ, nearest = build_links(D, starts, m, K, tol)
+    links, typ, nearest = build_links(D, starts, m, K, tol, min_apart=min_apart)
     mu = member_means(feats, starts, m)
-    return {"starts": starts, "D": D, "typ": typ, "links": links, "nearest": nearest, "mu": mu,
+    return {"starts": starts, "D": D, "DA": aligned_distance(D, starts, m), "typ": typ, "links": links, "nearest": nearest, "mu": mu,
             "stride": stride, "n_positions": len(range(0, n - m + 1, stride)), "m": m}
 
 
@@ -1110,20 +1375,25 @@ def path_best(A, directions, tol=PATH_TOL, banned=None, through=None, start=None
     """Best (score, direction, path) over the given directions."""
     best = (-np.inf, None, [])
     for d in directions:
-        sc, p = best_path(A["links"], A["mu"], d, tol, banned=banned, through=through, start=start)
+        if d == "cumulative":
+            sc, p = best_cumulative(A.get("DA", A["D"]), A["typ"], A["links"], tol, banned=banned, through=through, start=start)
+        else:
+            sc, p = best_path(A["links"], A["mu"], d, tol, banned=banned, through=through, start=start)
         if sc > best[0] + 1e-12:
             best = (sc, d, p)
     return best
 
 
-def path_evidence(feats, use, m, shape, directions, observed, plan, K, tol, min_sounding):
+def path_evidence(feats, use, m, shape, directions, observed, plan, K, tol, min_sounding, min_apart=0, margin=1e-12):
     """Order evidence: p = (1 + #shuffled versions whose best path scores at
     least as high) / (1 + #versions), max over the same directions."""
     best_scores, best_lens = [], []
+    cuts = quiet_cuts(feats["loudness"], plan["block"])
     for order in plan["orders"]:
-        fs = {f: block_reorder(np.asarray(feats[f], float), plan["block"], order) for f in PATH_FEATS}
-        fs["silent"] = block_reorder(np.asarray(feats["silent"], bool), plan["block"], order)
-        A = path_analysis(fs, use, m, shape, K, tol, min_sounding)
+        fs = {f: reorder_at(np.asarray(feats[f], float), cuts, order) for f in PATH_FEATS}
+        fs["hop_s"] = feats.get("hop_s", 0.02)
+        fs["silent"] = reorder_at(np.asarray(feats["silent"], bool), cuts, order)
+        A = path_analysis(fs, use, m, shape, K, tol, min_sounding, min_apart)
         if A is None:
             best_scores.append(0.0)
             best_lens.append(0)
@@ -1133,7 +1403,9 @@ def path_evidence(feats, use, m, shape, directions, observed, plan, K, tol, min_
         best_lens.append(len(p))
     if not best_scores:
         return float("nan"), [], []
-    hits = sum(1 for b in best_scores if b >= observed - 1e-12)
+    # v2.1.3: joins shift gestures against the window grid, which costs every
+    # link a little; scores closer than half of LINK_TIE per step are a tie
+    hits = sum(1 for b in best_scores if b >= observed - margin)
     return (1 + hits) / (1 + len(best_scores)), best_scores, best_lens
 
 
@@ -1143,9 +1415,10 @@ def path_stats(path, direction, A, feats, m, hop, xmin, shape, p, alpha, sid):
     D, typ, starts = A["D"], A["typ"], A["starts"]
     mem = [int(starts[k]) for k in path]
     links = [float(D[a, b]) for a, b in zip(path[:-1], path[1:])]
-    end = float(D[path[0], path[-1]]) if len(path) > 1 else 0.0
+    DA = A["DA"]                               # drift: aligned distances from the first gesture
+    end = float(DA[path[0], path[-1]]) if len(path) > 1 else 0.0
     mean_link = float(np.mean(links)) if links else 0.0
-    ff = [float(D[path[0], k]) for k in path]
+    ff = [float(DA[path[0], k]) for k in path]
     mono = float(np.corrcoef(np.arange(len(path)), ff)[0, 1]) if len(path) >= 3 and np.std(ff) > 0 else 0.0
     dmax = 2 * math.sqrt(m)
     st = {
@@ -1187,7 +1460,9 @@ def path_stats(path, direction, A, feats, m, hop, xmin, shape, p, alpha, sid):
                                                                  len(path), rho if rho is not None else float("nan")))
         st["acoustic_confidence"] = "target"
         st["acoustic_p_adj"] = float("nan")
-    if st["end_to_end_norm"] < 0.02 or st["drift_ratio"] < 1.5:
+    # v2.1.3: first and last still alike (shape r > 0.955) = recurrence, however
+    # small the links are (near-zero links made any ratio look like evolution)
+    if end < LINK_FLOOR * math.sqrt(m) or st["drift_ratio"] < 1.5:
         st["kind"] = "recurrence"
     elif st["drift_ratio"] >= 2.0 and mono >= 0.8 and len(path) >= 4:
         st["kind"] = "structural evolution"
@@ -1196,17 +1471,31 @@ def path_stats(path, direction, A, feats, m, hop, xmin, shape, p, alpha, sid):
     return st
 
 
+def tie_margin(path, tol):
+    return 1e-12 + max(0, len(path) - 1) * 0.5 * LINK_TIE / tol
+
+
+def no_step_note(direction):
+    return ("no two related gestures follow the direction '%s' in this recording: the path is built for continuity "
+            "instead" % DIRECTION_WORD.get(direction, direction))
+
+
+def untested_note(used):
+    return ("the order test covers path 1 only; path(s) 2-%d are not tested" % len(used)) if len(used) > 1 else ""
+
+
 def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
     """The v2.0 evolution-path engine (args.engine == 'path')."""
     use = list(PATH_FEATS) if args.match == "all" else [args.feature]
     shape = args.similarity == "shape"
     directions = list(AUTO_DIRECTIONS) if args.direction == "auto" else [args.direction]
     win, adapt = args.window_s, []
+    apart = args.min_apart * F["n"]            # cells
     A = None
     for _ in range(6):
         m = int(round(win / hop))
         if F["n"] >= m + 1:
-            A = path_analysis(F, use, m, shape, args.k_links, args.tolerance)
+            A = path_analysis(F, use, m, shape, args.k_links, args.tolerance, min_apart=apart)
             if A is not None and any(A["links"]):
                 break
         if win / 2 < 0.1 - 1e-9:
@@ -1214,21 +1503,31 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
         adapt.append("fewer than two linked %.2f s windows: window halved" % win)
         win /= 2
     if A is None or not any(A["links"]):
-        unchanged("no two sounding windows of this recording can be linked (too short, or silent)")
+        unchanged("no two sounding windows of this recording can be linked (too short, or silent)" if apart <= 0 else
+                  "no two related windows lie %.0f%% of the recording apart" % (100 * args.min_apart))
         return
     m = A["m"]
     win_s = m * hop
     disp = args.feature if args.match != "all" else None
     st_out.update({"engine": "path", "match": args.match, "matched_features": "+".join(use),
-                   "direction_requested": args.direction, "k_links": args.k_links, "tolerance": args.tolerance,
+                   "direction_requested": args.direction, "min_apart": args.min_apart, "k_links": args.k_links, "tolerance": args.tolerance,
                    "window_cells": m, "window_s": win_s, "adapted": " | ".join(adapt),
                    "stride_cells": A["stride"], "typical_link_distance": A["typ"]})
     # ---- the path(s) ----
     sc0, d0, p0 = path_best(A, directions, args.tolerance)
+    dir_note = ""
+    if len(p0) < 2:                            # links exist, but none goes in the requested direction
+        dir_note = no_step_note(args.direction)
+        directions = ["continuity"]
+        sc0, d0, p0 = path_best(A, directions, args.tolerance)
+    if A["stride"] > max(1, int(round(m / float(PATH_GRID)))):
+        adapt.append("long recording: window grid %.2f s instead of %.2f s, so some generations may be missed"
+                     % (A["stride"] * hop, max(1, int(round(m / float(PATH_GRID)))) * hop))
+        st_out["adapted"] = " | ".join(adapt)
     plan = shuffle_plan(F["n"], m, args.surrogates, args.seed) if args.surrogates > 0 else None
     if plan and plan["orders"]:
         pval, nb_sc, nb_len = path_evidence(F, use, m, shape, directions, sc0, plan, args.k_links,
-                                            args.tolerance, PATH_SOUNDING)
+                                            args.tolerance, PATH_SOUNDING, apart, tie_margin(p0, args.tolerance))
     else:
         pval, nb_sc, nb_len = float("nan"), [], []
     test_possible = bool(plan) and plan["min_p"] <= args.alpha + 1e-12
@@ -1258,7 +1557,7 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
         info["anchor_position"] = path.index(a) + 1
         # the anchored path against the shuffled versions' best FREE paths
         # (conservative: an anchored path never scores above the free best)
-        pg = (1 + sum(1 for b in nb_sc if b >= sc - 1e-12)) / (1 + len(nb_sc)) if nb_sc else float("nan")
+        pg = (1 + sum(1 for b in nb_sc if b >= sc - tie_margin(path, args.tolerance))) / (1 + len(nb_sc)) if nb_sc else float("nan")
         root = path_stats(path, d, A, F, m, hop, args.xmin, shape, pg, args.alpha, 1)
         used = [root]
         seq = [(root, k) for k in range(root["length"])]
@@ -1286,10 +1585,6 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
         elif args.mode == "branching":
             # a branch leaves the root path at one of its gestures (the fork)
             # and continues through gestures the root does not use
-            # branch search on distinct-gesture links: otherwise a fork's K
-            # nearest later windows are copies of the root's next gesture
-            Ab = dict(A)
-            Ab["links"], _t, _n = build_links(A["D"], A["starts"], m, args.k_links, args.tolerance, distinct=True)
             banned_root = overlapping(p0)
             forks = []
             taken = set()
@@ -1297,7 +1592,7 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
                 best = None
                 for k, w in enumerate(p0[:-1]):
                     ban = (banned_root | taken) - {w}
-                    sc, d, path = path_best(Ab, directions, args.tolerance, banned=ban, start=w)
+                    sc, d, path = path_best(A, directions, args.tolerance, banned=ban, start=w)
                     if len(path) >= 3 and (best is None or sc > best[0]):     # 2+ gestures past the fork
                         best = (sc, d, path, k)
                 if best is None:
@@ -1330,7 +1625,7 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
             for s in used:
                 seq2 += [(s, k) for k in range(s["length"] - 1, -1, -1)]
             seq = seq2
-    rows = plan_rows(seq, win_s, args.order, args.gap_mode, args.gap_scale, args.max_output)
+    rows = plan_rows(seq, win_s, args)
     # ---- display feature: the matched one, or (all three) the target's / most changing one ----
     if disp is None:
         tf = DIRECTIONS[root["direction"]][0]
@@ -1374,7 +1669,7 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
         f.write(plan_header)
         for r in rows:
             f.write("\t".join([fmt(r["src_start"]), fmt(r["src_end"]), str(r["lineage"]), str(r["generation"]),
-                               fmt(r["silence_before"]), fmt(r["link_ratio"], 4), fmt(r["link_corr"], 4)]) + "\n")
+                               fmt(r["silence_before"]), fmt(r["link_ratio"], 4), fmt(r["link_corr"], 4)] + [fmt(x) for x in r["sil"]]) + "\n")
     for k, v in info.items():
         st_out[k] = v
     s_ = used[0]
@@ -1408,7 +1703,9 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
         "plan_rows": len(rows),
         "planned_duration": sum(r["silence_before"] + (r["src_end"] - r["src_start"]) for r in rows),
     })
-    notes = [x for x in (st_out.get("phrase_fallback", ""), " | ".join(adapt), info.get("note", "")) if x]
+    notes = [x for x in (st_out.get("phrase_fallback", ""), dir_note, " | ".join(adapt), info.get("note", ""),
+                         untested_note(used)) if x]
+    st_out["untested_paths"] = len(used) - 1
     if not args.allow_weak and not s_["significant"]:
         # Strict: no Sound unless the path's order is beyond chance
         for name in ("_plan.tsv",):
@@ -1455,8 +1752,9 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
 #                     before, drop after) / 12); drops over 0.15 s each side).
 #                     MODIFIED: lenN = clip((dur - articulation) / 0.5) with
 #                     articulation = 2 x the median of the recording's gaps
-#                     under min(0.25 s, half the longest pause) (3+ of them),
-#                     at most 0.35 s, else 0, and
+#                     under min(0.25 s, half the longest pause), at most 0.35 s
+#                     and below the next longer pause, phased in from 2 to 4
+#                     such gaps (v2.1.3), and
 #                     edge weighted by lenN - Sonic Syntax's
 #                     absolute lenN and additive edge made every articulation
 #                     gap a boundary (measured: precision 0.38 on phrases
@@ -1466,7 +1764,9 @@ def run_path(args, F, hop, st_out, finish, unchanged, plan_header, P):
 #                     0.6 s (mean and spread of loudness, mean centroid and
 #                     flatness over sounding cells, mean spectral flux, the
 #                     sounding share), kernel half-width = half the minimum
-#                     phrase; normalised per recording by median and MAD;
+#                     phrase; features scaled by the larger of the recording's
+#                     MAD and a fixed audible step, and a peak needs novelty
+#                     >= 1 such step (v2.1.3: stationary sound has none);
 #                     evidence = clip((z - 2) / 4) x 2; the cut is
 #                     snapped to the loudness minimum in the 80 ms before the
 #                     peak so it does not split an attack
@@ -1503,7 +1803,7 @@ def _runs(mask):
     return out
 
 
-def _robust_z(x):
+def _robust_z(x, floor=0.0):
     x = np.asarray(x, float)
     ok = np.isfinite(x)
     if not ok.any():
@@ -1513,6 +1813,7 @@ def _robust_z(x):
     if mad < 1e-12:
         sd = float(np.std(x[ok]))
         mad = sd if sd > 1e-12 else 1.0
+    mad = max(mad, floor)
     return np.where(ok, (x - med) / mad, 0.0)
 
 
@@ -1575,13 +1876,20 @@ def texture_features(F, w_s):
     return np.stack(out, axis=1)
 
 
+# v2.1.3: smallest scale of each texture feature (level dB, level spread dB,
+# centroid oct, flatness log10, relative flux, sounding share)
+TEXTURE_FLOOR = (1.0, 0.75, 0.10, 0.08, 0.15, 0.10)
+NOVELTY_MIN = 1.0
+
+
 def novelty_curve(F, h, w_s=0.3):
     """Foote-style novelty of the texture features: distance between the mean
     (robust-standardised) texture vector of the h cells before and the h cells
     after each cell."""
     n = F["n"]
     T = texture_features(F, w_s)
-    X = np.stack([_robust_z(T[:, j]) for j in range(T.shape[1])], axis=1)
+    T[:, 4] = T[:, 4] / max(float(np.median(T[:, 4])), 1e-9)          # flux relative to its median
+    X = np.stack([_robust_z(T[:, j], TEXTURE_FLOOR[j]) for j in range(T.shape[1])], axis=1)
     X = np.clip(X, -6, 6)
     nov = np.zeros(n)
     if n < 2 * h + 2:
@@ -1604,6 +1912,7 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
     loud = np.asarray(F["loudness"], float)
     snd_mask = ~np.asarray(F["silent"], bool)
     notes = []
+    adaptive_min, auto_max = min_phrase <= 0, max_phrase <= 0
     # ---- adaptive minimum / maximum phrase duration ----
     if min_phrase <= 0:
         # Sonic Syntax TUNING 4 (spacing of intensity peaks), scaled from a
@@ -1619,7 +1928,7 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
         med = float(np.median(np.diff(pk)) * hop) if len(pk) > 2 else 0.5
         min_phrase = float(min(3.0, max(0.8, 2.5 * med)))
         notes.append("minimum phrase %.2f s (adaptive: 2.5 x median intensity-peak spacing %.2f s)" % (min_phrase, med))
-    if max_phrase <= 0:
+    if auto_max:
         max_phrase = float(max(4 * min_phrase, max_default))
     max_phrase = max(max_phrase, 2 * min_phrase)
     total = n * hop
@@ -1647,7 +1956,15 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
         # a gap is short only next to longer ones: equal pauses cannot be told
         # apart by length, so none of them is articulation
         short = durs[durs < min(0.25, 0.5 * float(durs.max()))] if len(durs) else durs
-        art = min(art_factor * float(np.median(short)), 0.35) if len(short) >= 3 else 0.0
+        # v2.1.3: the reference grows with the number of short gaps (1: none, 4:
+        # full) and stays below the next longer pause (geometric mean). v2.1.1
+        # switched it on at the third short gap, up to 0.35 s: one more short gap
+        # could reject every longer pause of the recording.
+        art = 0.0
+        if len(short) >= 2:
+            full = min(art_factor * float(np.median(short)), 0.35,
+                       math.sqrt(float(short.max()) * float(durs[durs > short.max()].min())))
+            art = full * min(1.0, (len(short) - 1) / 3.0)
         for a, b in pr:
             lin = 10 ** (loud[a:b] / 10)
             at = 10 * np.log10(lin.mean())
@@ -1663,6 +1980,18 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
             ev = 2.0 * math.sqrt(depth_n * len_n) + min(min(dpre, dpost) / 12.0, 1.0) * len_n
             cands.append({"cell": (a + b) // 2, "kind": "pause", "evidence": ev, "a": a, "b": b,
                           "pause_s": (b - a) * hop, "depth_db": depth, "articulation_s": art})
+        # v2.1.3: loudness peaks inside a gesture can put the adaptive minimum
+        # above the distance between clear pauses, and the hard minimum then
+        # joined gestures in pairs across them. Clear pauses win: the minimum is
+        # at most 0.9 x the median stretch between them.
+        clear = [q for q in cands if q["evidence"] >= PHRASE_SELECTION_COST]
+        if adaptive_min and len(clear) >= 3:
+            spans = np.array([(v["a"] - u["b"]) * hop for u, v in zip(clear[:-1], clear[1:])])
+            lim = max(0.4, 0.9 * float(np.median(spans)))
+            if lim < min_phrase:
+                notes.append("minimum phrase lowered from %.2f to %.2f s: clear pauses lie closer together"
+                             % (min_phrase, lim))
+                min_phrase = lim
     # ---- B. acoustic change ----
     nov = None
     if evidence in ("both", "change"):
@@ -1674,7 +2003,7 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
         for i in range(h, n - h):
             if i < first_s + h or i > last_s - h:        # the recording starting / ending is no boundary
                 continue
-            if z[i] < z0 or z[i] < z[max(0, i - h):i + h + 1].max():
+            if nov[i] < NOVELTY_MIN or z[i] < z0 or z[i] < z[max(0, i - h):i + h + 1].max():
                 continue
             if not snd_mask[max(0, i - h):i + h].any():
                 continue
@@ -1733,6 +2062,10 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
     chosen = set(chain[1:-1])
     for i, q in enumerate(nodes[1:-1], start=1):
         q["chosen"] = i in chosen
+        # v2.1.3: evidence below the selection cost: the cut was made by the
+        # duration limit or Phrase detail, not found in the sound
+        if q["chosen"] and q["evidence"] < PHRASE_SELECTION_COST:
+            q["kind"] = "duration"
     # ---- D. phrase intervals ----
     phrases = []
     for u, v in zip(chain[:-1], chain[1:]):
@@ -1750,6 +2083,10 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
                         "evidence_after": nodes[v].get("evidence", float("nan"))})
     if len(chain) == 2:
         notes.append("no credible boundary: the recording is one phrase (%d candidate(s) rejected)" % len(cands))
+    n_dur = sum(1 for q in nodes[1:-1] if q["chosen"] and q["kind"] == "duration")
+    if n_dur:
+        notes.append("%d boundary(ies) set by phrase length / Phrase detail at the best available point, without "
+                     "clear acoustic evidence" % n_dur)
     long_ = [p for p in phrases if (p["c1"] - p["c0"]) * hop > max_phrase]
     if long_:
         notes.append("%d phrase(s) longer than the maximum %.1f s: no credible boundary inside them"
@@ -1771,7 +2108,7 @@ def segment_phrases(F, xmin, min_phrase=0.0, max_phrase=0.0, evidence="both", bi
 # pauses (they do not exist in silence); loudness keeps the pauses, so the
 # articulation stays visible in the contour.
 PHRASE_GRID = 48
-PHRASE_K = 5                 # mutual K nearest links between phrases (gesture windows: PATH_K = 3)
+PHRASE_K = 5                 # mutual K nearest links between phrases (gesture windows: PATH_K)
 PHRASE_W_DURATION = 0.5      # distance added per doubling of duration
 PHRASE_W_ARTICULATION = 1.0  # distance added per 0.5 difference of silent share
 
@@ -1902,23 +2239,25 @@ def read_phrase_tsv(path, F, xmin, labelled_only=True):
     return out, notes
 
 
-def phrase_links(D, K, tol):
-    """Mutual K nearest links in time order between phrases (index order)."""
+def phrase_links(D, K, tol, times=None, min_apart=0.0):
+    """Mutual K nearest links in time order between phrases (index order).
+    times: when each POSITION sounds (kept when the order is permuted)."""
     P = len(D)
     idx = np.arange(P)
-    return build_links(D, idx, 1, K, tol)
+    return build_links(D, idx, 1, K, tol, times=times, min_apart=min_apart)
 
 
-def phrase_analysis(units, use, shape, K, tol):
+def phrase_analysis(units, use, shape, K, tol, min_apart=0.0):
     D, parts = phrase_distance(units, use, shape)
-    links, typ, nearest = phrase_links(D, K, tol)
+    times = np.array([(u["t0"] + u["t1"]) / 2 for u in units])
+    links, typ, nearest = phrase_links(D, K, tol, times, min_apart)
     mu = {f: np.array([u["mean_" + f] for u in units]) / PATH_REF[f] for f in PATH_FEATS}
     for f in PATH_FEATS:                       # undefined mean (no sounding cell) -> no progress either way
         bad = ~np.isfinite(mu[f])
         if bad.any():
             mu[f][bad] = np.nanmedian(mu[f]) if np.isfinite(mu[f]).any() else 0.0
     return {"D": D, "parts": parts, "links": links, "typ": typ, "nearest": nearest, "mu": mu,
-            "starts": np.arange(len(units))}
+            "starts": np.arange(len(units)), "times": times, "min_apart": min_apart}
 
 
 def phrase_null(A, directions, observed, n_surr, seed, K, tol):
@@ -1945,9 +2284,9 @@ def phrase_null(A, directions, observed, n_surr, seed, K, tol):
     scores, lens = [], []
     for o in orders:
         Dp = A["D"][np.ix_(o, o)]
-        links, _t, _n = phrase_links(Dp, K, tol)
+        links, typ, _n = phrase_links(Dp, K, tol, A["times"], A["min_apart"])
         mu = {f: A["mu"][f][o] for f in PATH_FEATS}
-        sc, d, p = path_best({"links": links, "mu": mu}, directions, tol)
+        sc, d, p = path_best({"links": links, "mu": mu, "D": Dp, "typ": typ}, directions, tol)
         scores.append(sc)
         lens.append(len(p))
     if not scores:
@@ -2015,7 +2354,7 @@ def phrase_stats(path, direction, A, units, p, alpha, sid):
                 st["acoustic_confidence"] = "measured"
             st["acoustic_detail"] = "strongest change: %s %+.2f %s (rho %+.2f)" % (
                 f, st[f + "_change"], unit_of[f], st.get(f + "_rho", 0.0))
-    if st["end_to_end_norm"] < 0.02 or st["drift_ratio"] < 1.5:
+    if end < LINK_FLOOR or st["drift_ratio"] < 1.5:
         st["kind"] = "recurrence"
     elif st["drift_ratio"] >= 2.0 and mono >= 0.8 and len(path) >= 4:
         st["kind"] = "structural evolution"
@@ -2055,6 +2394,8 @@ def run_phrase(args, F, hop, st_out, finish, unchanged, plan_header, P):
                    "min_phrase_s": seg.get("min_phrase", float("nan")),
                    "max_phrase_s": seg.get("max_phrase", float("nan")),
                    "pause_threshold_db": seg.get("pause_threshold_db", float("nan"))})
+    for kind in ("pause", "change", "duration"):
+        st_out["n_boundary_" + kind] = sum(1 for u in units[:-1] if u.get("boundary_after") == kind)
     # all phrases, for the picture and the optional TextGrid
     with open(P + "_phrases.tsv", "w") as f:
         f.write("id\tstart\tend\tduration\tboundary_after\tevidence_after\tlabel\n")
@@ -2073,12 +2414,17 @@ def run_phrase(args, F, hop, st_out, finish, unchanged, plan_header, P):
         st_out["unit_used"] = "gesture (fallback)"
         return False
     st_out["unit_used"] = "phrase"
-    A = phrase_analysis(units, use, shape, args.k_links, args.tolerance)
+    A = phrase_analysis(units, use, shape, args.k_links, args.tolerance, args.min_apart * F["n"] * hop)
     st_out.update({"engine": "path", "match": args.match, "matched_features": "+".join(use),
-                   "direction_requested": args.direction, "k_links": args.k_links, "tolerance": args.tolerance,
+                   "direction_requested": args.direction, "min_apart": args.min_apart, "k_links": args.k_links, "tolerance": args.tolerance,
                    "typical_link_distance": A["typ"], "window_s": float(np.median([u["dur"] for u in units])),
                    "adapted": "", "window_cells": 0})
     sc0, d0, p0 = path_best(A, directions, args.tolerance)
+    dir_note = ""
+    if len(p0) < 2 and any(A["links"]):
+        dir_note = no_step_note(args.direction)
+        directions = ["continuity"]
+        sc0, d0, p0 = path_best(A, directions, args.tolerance)
     pval, nb_sc, nb_len, exact, n_orders, min_p = (phrase_null(A, directions, sc0, args.surrogates, args.seed,
                                                                args.k_links, args.tolerance)
                                                    if args.surrogates > 0 else
@@ -2159,10 +2505,10 @@ def run_phrase(args, F, hop, st_out, finish, unchanged, plan_header, P):
         with open(P + "_plan.tsv", "w") as f:
             f.write(plan_header)
         finish("no_relation", "no two of the %d phrases are related within the link settings (mutual %d nearest, "
-               "%.1f x typical distance); no path, no Sound - raise Links per unit or Link tolerance" %
+               "%.1f x typical distance); no path, no Sound - raise Links per unit or Link tolerance, or lower Min time apart" %
                (Pn, args.k_links, args.tolerance))
         return True
-    rows = plan_rows(seq, 0.0, args.order, args.gap_mode, args.gap_scale, args.max_output)
+    rows = plan_rows(seq, 0.0, args)
     # ---- tables ----
     disp = args.feature if args.match != "all" else (DIRECTIONS[root["direction"]][0] or "centroid")
     st_out["feature_used"] = disp
@@ -2217,7 +2563,7 @@ def run_phrase(args, F, hop, st_out, finish, unchanged, plan_header, P):
         f.write(plan_header)
         for r in rows:
             f.write("\t".join([fmt(r["src_start"]), fmt(r["src_end"]), str(r["lineage"]), str(r["generation"]),
-                               fmt(r["silence_before"]), fmt(r["link_ratio"], 4), fmt(r["link_corr"], 4)]) + "\n")
+                               fmt(r["silence_before"]), fmt(r["link_ratio"], 4), fmt(r["link_corr"], 4)] + [fmt(x) for x in r["sil"]]) + "\n")
     for k, v in info.items():
         st_out[k] = v
     s_ = used[0]
@@ -2262,7 +2608,8 @@ def run_phrase(args, F, hop, st_out, finish, unchanged, plan_header, P):
             finish("no_lineage", "the phrase path's order is not beyond chance (p = %.3f); untick 'Strict' to hear "
                    "it anyway" % s_["p"])
         return True
-    note = " | ".join(x for x in notes + [info.get("note", "")] if x)
+    st_out["untested_paths"] = len(used) - 1
+    note = " | ".join(x for x in [dir_note] + notes + [info.get("note", ""), untested_note(used)] if x)
     if s_["significant"]:
         finish("ok", note)
     elif not test_possible:
@@ -2289,8 +2636,14 @@ def main():
     ap.add_argument("--mode", choices=("lineage", "montage", "branching", "guided"), default="lineage")
     ap.add_argument("--select", choices=SELECT, default="strongest")
     ap.add_argument("--order", choices=("forward", "backward"), default="forward")
-    ap.add_argument("--gap_mode", choices=("none", "proportional"), default="none")
-    ap.add_argument("--gap_scale", type=float, default=0.25)
+    ap.add_argument("--timing", choices=("scaled", "rearticulated", "all"), default="scaled",
+                    help="layout in time: original distances x --silence_scale, a new rhythm, or all four layouts")
+    ap.add_argument("--silence_scale", type=float, default=0.0,
+                    help="scaled: 0 compact, 1 original timing, 2 expanded")
+    ap.add_argument("--rhythm", choices=("pulse", "accelerating", "slowing", "relation"), default="pulse")
+    ap.add_argument("--rhythm_silence", type=float, default=0.5,
+                    help="rearticulated without --target: mean silence / mean gesture duration")
+    ap.add_argument("--target", type=float, default=0.0, help="total duration in s (0 = as the layout gives)")
     ap.add_argument("--n_lineages", type=int, default=3)
     ap.add_argument("--branch_ratio", type=float, default=3.0,
                     help="fork tolerance: a branch's first gesture must be within this many times "
@@ -2309,6 +2662,8 @@ def main():
     ap.add_argument("--match", choices=("all", "feature"), default="all",
                     help="path engine: match on all three features, or on --feature only")
     ap.add_argument("--direction", choices=("auto",) + tuple(DIRECTIONS), default="auto")
+    ap.add_argument("--min_apart", type=float, default=0.0,
+                    help="path engine: linked gestures lie at least this share of the recording apart (0-0.9)")
     ap.add_argument("--unit", choices=("gesture", "phrase_auto", "phrase_textgrid"), default="gesture",
                     help="analysis unit: fixed gesture windows (v2.0), automatic phrases, or TextGrid phrases")
     ap.add_argument("--phrases_tsv", default="", help="phrase_textgrid: start/end/label intervals (tab separated)")
@@ -2318,7 +2673,7 @@ def main():
     ap.add_argument("--phrase_detail", type=float, default=50.0,
                     help="boundary bias 0-100 (50 neutral; higher = more phrases)")
     ap.add_argument("--k_links", type=int, default=0,
-                    help="mutual K nearest links; 0 = automatic (3 for gesture windows, 5 for phrases)")
+                    help="mutual K nearest links; 0 = automatic (4 for gesture windows, 5 for phrases)")
     ap.add_argument("--tolerance", type=float, default=PATH_TOL)
     args = ap.parse_args()
     if args.k_links <= 0:
@@ -2327,17 +2682,22 @@ def main():
         args.k_links = PHRASE_K if args.unit != "gesture" else PATH_K
     args.k_links = max(1, min(20, args.k_links))
     args.tolerance = max(0.1, args.tolerance)
+    args.min_apart = min(0.9, max(0.0, args.min_apart))
     args.window_s = max(0.1, args.window_s)
     args.hop_s = min(max(0.005, args.hop_s), args.window_s / 5)
     args.surrogates = max(0, min(999, args.surrogates))
     args.n_lineages = max(1, min(12, args.n_lineages))
-    args.gap_scale = max(0.0, args.gap_scale)
+    args.silence_scale = max(0.0, args.silence_scale)
+    args.rhythm_silence = max(0.0, args.rhythm_silence)
+    args.target = max(0.0, args.target)
+    args.time_info = {}
     P = args.out_prefix
     st_out = {"engine_version": VERSION, "feature": args.feature, "similarity": args.similarity,
               "mode": args.mode, "select": args.select, "order": args.order,
               "window_s_requested": args.window_s, "surrogates": args.surrogates,
               "seed": args.seed, "alpha": args.alpha, "allow_weak": args.allow_weak,
-              "gap_mode": args.gap_mode, "gap_scale": args.gap_scale}
+              "timing": args.timing, "silence_scale": args.silence_scale, "rhythm": args.rhythm,
+              "target_s": args.target}
 
     def finish(status, reason=""):
         # Praat cannot read a header-only table: a table without rows is not left behind
@@ -2351,6 +2711,13 @@ def main():
                     os.remove(fp)
             except OSError:
                 pass
+        if status == "insufficient" and args.surrogates <= 0 and args.allow_weak:
+            # v2.1.4: the test was not asked for; nothing is insufficient
+            status = "untested"
+            parts = [x for x in reason.split(" | ") if not x.startswith(("NOT TESTED", "INSUFFICIENT DATA"))]
+            reason = " | ".join(["exploration: the order was not tested"] +
+                                [x for x in parts if not x.startswith("the order test covers")])
+        st_out.update(args.time_info)
         st_out["status"] = status
         st_out["reason"] = reason
         with open(P + "_stats.txt", "w", encoding="utf-8") as f:
@@ -2373,7 +2740,8 @@ def main():
     st_out["analysis_channel"] = ch
     st_out["channels"] = 1 if Y.ndim == 1 else Y.shape[1]
     st_out["source_duration"] = len(y) / sr
-    plan_header = "src_start\tsrc_end\tlineage\tgeneration\tsilence_before\tlink_ratio\tlink_corr\n"
+    plan_header = "src_start\tsrc_end\tlineage\tgeneration\tsilence_before\tlink_ratio\tlink_corr\t" \
+        "sil_compact\tsil_original\tsil_expanded\tsil_rearticulated\n"
 
     def unchanged(reason):
         """Nothing in the recording can be related (no movement at all): the
@@ -2518,7 +2886,7 @@ def main():
         f.write(plan_header)
         for r in rows:
             f.write("\t".join([fmt(r["src_start"]), fmt(r["src_end"]), str(r["lineage"]), str(r["generation"]),
-                               fmt(r["silence_before"]), fmt(r["link_ratio"], 4), fmt(r["link_corr"], 4)]) + "\n")
+                               fmt(r["silence_before"]), fmt(r["link_ratio"], 4), fmt(r["link_corr"], 4)] + [fmt(x) for x in r["sil"]]) + "\n")
     for k, v in info.items():
         st_out[k] = v
     if used:

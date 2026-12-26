@@ -3,7 +3,26 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 2.1.2 (2026)
+# Version: 2.1.4 (2026)
+#   v2.1.4: layout in time is a stage of its own, after the choice of gestures.
+#   New Timing (compact, original, expanded, rearticulated, or all four from
+#   one analysis) and Target duration; audio is never stretched. The order test
+#   is off by default (new Order test box; Strict switches it on): the path is
+#   the same with and without it, and most of the running time was the test
+#   (strict chains always run it: they choose their lineage by it).
+#   Montage and branches can now have silences between different paths.
+#   v2.1.3 (seventh review): Gesture windows no longer skip generations (finer
+#   window grid, links counted per distinct gesture). Automatic phrases: a few
+#   short pauses no longer merge the recording, clear pauses win over the
+#   automatic minimum length, stationary sound is not cut, and boundaries set
+#   only by length are named so. Presets have distinct roles: Gradual Evolution
+#   = cumulative change of the gesture itself (new Evolve toward option),
+#   Distant Relatives = links far apart in time, also for phrases (new setting
+#   Min time apart). A direction nothing follows gives a continuity path (was a
+#   single gesture, or no Sound for phrases). Additional paths are reported as
+#   not tested. The order test cuts its shuffles in pauses. TextGrid tier and
+#   Phrase TextGrid now take effect (renamed Phrase tier and Make phrase
+#   textgrid). Advanced settings on two pages.
 #   v2.1.2 (sixth review): phrase durations are measured over the sounding
 #   range only - leading or trailing silence no longer forces a cut.
 #   v2.1.1 (fifth review): pause threshold never below the silence floor;
@@ -44,44 +63,75 @@
 #   Gestural Lineage Composer - composing with the evolutionary relations
 #   inside one recording.
 #
-#   v2.0 default (Evolution path): see the Version note above and the HTML
-#   guide. Strict chains (Advanced settings: Engine), as in v1:
-#   A feature trajectory of the selected Sound (spectral centroid,
-#   loudness or spectral flatness) is cut into every overlapping window of
-#   a fixed duration. The Python engine (STUMPY) finds each window's
-#   nearest neighbour among EARLIER windows and among LATER ones. A time
-#   series chain is a run of windows in which every consecutive pair is
-#   mutually linked - B is A's closest later window AND A is B's closest
-#   earlier window. Such a chain is a lineage: a gesture that returns, each
-#   time most like the time before, so that its first and last appearances
-#   can differ a great deal while every step is small.
+#   Evolution path (default engine): the recording is cut into gestures (all
+#   windows of Window_s, or phrases). Two gestures are linked when each is
+#   among the other's nearest relatives, in time order. The best path through
+#   the links is found exactly. Evolve toward sets what it follows: a change of
+#   sound (brighter, softer ...), Continuity only, or Cumulative change (every
+#   step small, the distance from the first gesture growing).
 #
-#   Every lineage is tested against the same material with its time order
-#   shuffled; only lineages beyond chance are composed with (unless Allow
-#   weak lineages is ticked). If there is none, the script says so and
-#   makes no Sound.
+#   Presets:
+#     Hidden Recurrences  short gestures that return, close links, continuity
+#     Gradual Evolution   cumulative change: small steps, a distant end
+#     Distant Relatives   linked gestures at least 20% of the recording apart
+#     Branching Memory    further paths leave the main path at a shared gesture
+#     Sparse Lineage      a path with part of its original distances as silence
 #
-#   Modes (all cut the ORIGINAL audio, all channels, no processing):
-#     Lineage reconstruction  the lineage's gestures in chain order
-#     Evolutionary montage    several lineages interleaved generation by
+#   Timing (which gestures and how they lie in time are separate choices):
+#     Compact         gestures joined (Sparse Lineage: 25% of the original
+#                     silences)
+#     Original timing the source time between the gestures: one path keeps
+#                     the time structure of the recording; in a montage every
+#                     path keeps its own pace
+#     Expanded timing the same silences doubled
+#     Rearticulated   a new rhythm (Advanced settings): a regular pulse,
+#                     accelerating, slowing, or longer silence where neighbours
+#                     resemble each other less
+#     All four        four Sounds of the same gestures
+#   Silence scale (Advanced settings) changes the silences of the first three.
+#   Target duration: the silences share the time the gestures leave free, in
+#   the proportions of the layout (compact: equally; original and expanded are
+#   then the same). Gestures are never stretched, so a target shorter than
+#   their sum cannot be met; this is reported.
+#
+#   Order test (off by default; Order test or Strict): the same search is repeated on the same material in shuffled
+#   order. p says whether the ORIGINAL ORDER gives a stronger path than chance
+#   orders do. It does not measure resemblance (see r), the size of the change
+#   (see Sound change, Drift) or musical value. It covers path 1 only. By
+#   default a path is built and labelled whatever p is; with Strict (Advanced
+#   settings) a Sound is made only if p <= 0.05.
+#
+#   What is found and what is made: the gestures, their links and p describe
+#   the recording; the choice of a path, its joins and silences are the
+#   composition. Phrase boundaries marked "length" were set by the duration
+#   limits, not found in the sound.
+#
+#   Modes (all cut the ORIGINAL audio, all channels; joins are crossfaded, the
+#   two ends faded over 5 ms, the level reduced only if the peak passes 0.999):
+#     Lineage reconstruction  the path's gestures in order
+#     Evolutionary montage    several paths interleaved generation by
 #                             generation
-#     Branching lineages      lineages whose first gestures resemble one
-#                             another, one after the other
-#     Guided exploration      the lineage through a chosen moment
-#                             (Anchor_time_s, or the first labelled
-#                             interval of a TextGrid selected with the Sound)
+#     Branching lineages      the path, then for every branch the gesture it
+#                             leaves from and the branch
+#     Guided exploration      the best path through a chosen moment
+#                             (Anchor_time_s, or the start of the first
+#                             labelled interval of a TextGrid selected with
+#                             the Sound)
+#
+#   Strict chains (Advanced settings: Engine) is the v1 method: STUMPY time
+#   series chains on one feature, every consecutive pair each other's single
+#   nearest neighbour. Lineage choice and Branch root ratio apply to it only.
 #
 #   Difference from SSM Composer: SSM Composer compares silence-separated
 #   EVENTS by their mean features (a symmetric similarity) and walks
 #   stochastically through them. This tool compares the SHAPES of feature
-#   trajectories in fixed windows on a continuous time grid, uses the
-#   DIRECTION of time (left and right neighbours), and its result is a
-#   deterministic, chronologically ordered lineage, with a chance test.
+#   trajectories, uses the DIRECTION of time, and its result is a
+#   deterministic, chronologically ordered path, with an order test.
 #
 # Dependencies (Python):
-#   pip install numpy scipy soundfile stumpy
-#   (the first run compiles STUMPY's kernels, about 10-20 s; later runs
-#   reuse a cache in the user's local cache folder)
+#   pip install numpy scipy soundfile
+#   Strict chains also need stumpy (the first run compiles its kernels, about
+#   10-20 s; later runs reuse a cache in the user's local cache folder)
 #
 # Citation:
 #   Cohen, S. (2026). Gestural Lineage Composer: Composing with Time
@@ -179,8 +229,8 @@ procedure cleanUpTempFiles
 endproc
 
 # ---- FORM ----
-form Gestural Lineage Composer v2.1.2
-    comment Preset (Custom uses the settings below)
+form Gestural Lineage Composer v2.1.4
+    comment Presets other than Custom also set Match, Evolve, Window and Mode
     optionmenu Preset: 1
         option Custom
         option Hidden Recurrences
@@ -206,15 +256,23 @@ form Gestural Lineage Composer v2.1.2
         option Noisier
         option More tonal
         option Continuity only
-    comment Window (gesture windows only)
+        option Cumulative change (away from the first gesture)
     positive Window_s 1.0
     optionmenu Mode: 1
         option Lineage reconstruction
         option Evolutionary montage
         option Branching lineages
         option Guided exploration
-    comment Guided exploration: anchor time (or select a TextGrid with the Sound)
+    comment Guided exploration only (or select a TextGrid with the Sound):
     real Anchor_time_s 0
+    optionmenu Timing: 1
+        option Compact (gestures joined)
+        option Original timing
+        option Expanded timing (silences doubled)
+        option Rearticulated (new rhythm)
+        option All four (four Sounds)
+    real Target_duration_s 0
+    boolean Order_test 0
     boolean Advanced_settings 0
     boolean Draw_visualization 1
     boolean Play_result 1
@@ -229,19 +287,21 @@ unitIdx = analysis_unit
 # 0 = automatic: 3 for gesture windows, 5 for phrases
 links_per_unit = 0
 link_tolerance = 2.0
+min_time_apart = 0
 min_phrase_s = 0
 max_phrase_s = 0
 phrase_boundaries = 1
 phrase_detail = 50
-textgrid_tier = 1
-phrase_textgrid = 1
+phrase_tier = 1
+make_phrase_textgrid = 1
 windowSec = window_s
 modeIdx = mode
 lineage_choice = 1
 order = 1
 similarity = 1
-silence_between = 1
-silence_scale = 0.25
+silence_scale = 0
+rhythm = 1
+rhythm_silence = 0.5
 lineages_used = 3
 branch_root_ratio = 3.0
 crossfade_ms = 10
@@ -258,24 +318,24 @@ if preset = 2
     link_tolerance = 1.5
     windowSec = 0.5
     modeIdx = 1
-    lineage_choice = 2
     crossfade_ms = 8
 elsif preset = 3
     presetName$ = "Gradual Evolution"
+    # small steps, and a distance from the first gesture that keeps growing
     featureIdx = 0
-    evolveIdx = 1
+    evolveIdx = 9
+    link_tolerance = 1.5
     windowSec = 1.0
     modeIdx = 1
-    lineage_choice = 3
     crossfade_ms = 15
 elsif preset = 4
     presetName$ = "Distant Relatives"
-    # the widest-span lineage: a strict-chain choice (v1 engine)
-    engine = 2
-    featureIdx = 1
+    # each gesture answers one at least 20% of the recording earlier
+    featureIdx = 0
+    evolveIdx = 8
+    min_time_apart = 20
     windowSec = 1.0
     modeIdx = 1
-    lineage_choice = 4
     crossfade_ms = 15
 elsif preset = 5
     presetName$ = "Branching Memory"
@@ -283,7 +343,6 @@ elsif preset = 5
     evolveIdx = 1
     windowSec = 1.0
     modeIdx = 3
-    lineage_choice = 1
     lineages_used = 3
     crossfade_ms = 15
 elsif preset = 6
@@ -292,65 +351,92 @@ elsif preset = 6
     evolveIdx = 1
     windowSec = 1.0
     modeIdx = 1
-    lineage_choice = 1
-    silence_between = 2
+    # Timing in the form wins; Compact keeps this preset's own silences
     silence_scale = 0.25
     crossfade_ms = 20
 else
     presetName$ = "Custom"
 endif
 
+if timing = 2
+    silence_scale = 1
+elsif timing = 3
+    silence_scale = 2
+endif
+
 # ---- ADVANCED (pre-filled with the preset's values, so presets stay inspectable) ----
 if advanced_settings
-    beginPause: "Gestural Lineage Composer: advanced settings"
-        choice: "Engine", engine
-            option: "Evolution path (v2: mutual k-nearest links, best path)"
-            option: "Strict chains (v1: reciprocal nearest neighbours only)"
-        integer: "Links per unit", string$(links_per_unit)
-        positive: "Link tolerance", string$(link_tolerance)
-        if unitIdx = 2
-            comment: "Phrases (automatic): 0 = adaptive duration; Phrase detail 50 = neutral, higher = more phrases"
-            real: "Min phrase s", string$(min_phrase_s)
-            real: "Max phrase s", string$(max_phrase_s)
-            choice: "Phrase boundaries", phrase_boundaries
-                option: "Pauses + acoustic change"
-                option: "Pauses only"
-                option: "Acoustic change only"
-            real: "Phrase detail", string$(phrase_detail)
-        elsif unitIdx = 3
-            comment: "Phrases (TextGrid): labelled intervals of this interval tier are the phrases"
-            natural: "TextGrid tier", string$(textgrid_tier)
+    advPage = 1
+    while advPage > 0
+        if advPage = 1
+            beginPause: "Gestural Lineage Composer: analysis (1/2)"
+                optionmenu: "Engine", engine
+                    option: "Evolution path (mutual nearest links, best path)"
+                    option: "Strict chains (v1: reciprocal nearest neighbours only)"
+                comment: "Links per unit: 0 = automatic (4 gesture windows, 5 phrases)"
+                integer: "Links per unit", string$(links_per_unit)
+                positive: "Link tolerance", string$(link_tolerance)
+                comment: "Min time apart: percent of the recording between linked gestures (0 = any)"
+                real: "Min time apart", string$(min_time_apart)
+                optionmenu: "Similarity", similarity
+                    option: "Shape (transposition and size ignored)"
+                    option: "Absolute (register and range count)"
+                if unitIdx = 2
+                    comment: "Phrases: 0 = automatic length; Phrase detail 50 = neutral, higher = more phrases"
+                    real: "Min phrase s", string$(min_phrase_s)
+                    real: "Max phrase s", string$(max_phrase_s)
+                    optionmenu: "Phrase boundaries", phrase_boundaries
+                        option: "Pauses + acoustic change"
+                        option: "Pauses only"
+                        option: "Acoustic change only"
+                    real: "Phrase detail", string$(phrase_detail)
+                elsif unitIdx = 3
+                    comment: "Phrases: the labelled intervals of this interval tier"
+                    natural: "Phrase tier", string$(phrase_tier)
+                endif
+                if unitIdx > 1
+                    boolean: "Make phrase textgrid", make_phrase_textgrid
+                endif
+            advClicked = endPause: "Page 2...", "Continue", 2
+            advPage = if advClicked = 1 then 2 else 0 fi
+        else
+            beginPause: "Gestural Lineage Composer: composition and test (2/2)"
+                optionmenu: "Order", order
+                    option: "Forward (ancestor to descendant)"
+                    option: "Backward (descendant to ancestor)"
+                if timing <= 3
+                    comment: "Silence scale: x the original silences (0 joined, 1 original, 2 doubled)"
+                    real: "Silence scale", string$(silence_scale)
+                else
+                    optionmenu: "Rhythm", rhythm
+                        option: "Regular pulse"
+                        option: "Accelerating (silences shrink)"
+                        option: "Slowing (silences grow)"
+                        option: "By relation (less alike = longer silence)"
+                    comment: "Rhythm silence = mean silence / mean gesture length"
+                    real: "Rhythm silence", string$(rhythm_silence)
+                endif
+                natural: "Lineages used", string$(lineages_used)
+                real: "Crossfade ms", string$(crossfade_ms)
+                real: "Max output s", string$(max_output_s)
+                comment: "Used only when Order test (main form) or Strict is on:"
+                natural: "Surrogates", string$(surrogates)
+                integer: "Seed", string$(seed)
+                comment: "Strict = make a Sound only if the order is beyond chance (runs the order test)"
+                boolean: "Strict", strict
+                comment: "Strict chains only:"
+                optionmenu: "Lineage choice", lineage_choice
+                    option: "Strongest (most beyond chance)"
+                    option: "Tightest (closest links)"
+                    option: "Most drift (sound changes most)"
+                    option: "Widest span (furthest apart in time)"
+                positive: "Branch root ratio", string$(branch_root_ratio)
+            advClicked = endPause: "Back", "Continue", 2
+            advPage = if advClicked = 1 then 1 else 0 fi
         endif
-        if unitIdx > 1
-            boolean: "Phrase TextGrid", phrase_textgrid
-        endif
-        comment: "Strict chains only: which lineage, and the branch tolerance"
-        choice: "Lineage choice", lineage_choice
-            option: "Strongest (most beyond chance)"
-            option: "Tightest (closest links)"
-            option: "Most drift (sound changes most)"
-            option: "Widest span (furthest apart in time)"
-        choice: "Order", order
-            option: "Forward (ancestor to descendant)"
-            option: "Backward (descendant to ancestor)"
-        choice: "Similarity", similarity
-            option: "Shape (transposition and size ignored)"
-            option: "Absolute (register and range count)"
-        choice: "Silence between", silence_between
-            option: "None (gestures crossfaded)"
-            option: "Proportional (original distance x scale)"
-        positive: "Silence scale", string$(silence_scale)
-        natural: "Lineages used", string$(lineages_used)
-        positive: "Branch root ratio", string$(branch_root_ratio)
-        real: "Crossfade ms", string$(crossfade_ms)
-        real: "Max output s", string$(max_output_s)
-        comment: "Order test (0 surrogates = no test; nothing then counts as beyond chance):"
-        integer: "Surrogates", string$(surrogates)
-        integer: "Seed", string$(seed)
-        comment: "Strict = make a Sound only if the order is beyond chance (off: always a result)"
-        boolean: "Strict", strict
-    endPause: "Continue", 1
+    endwhile
 endif
+min_time_apart = min(90, max(0, min_time_apart))
 
 if featureIdx = 0 and engine = 2
     # strict chains match on one feature
@@ -389,8 +475,14 @@ elsif evolveIdx = 6
     dirStr$ = "noisier"
 elsif evolveIdx = 7
     dirStr$ = "more_tonal"
+elsif evolveIdx = 9
+    dirStr$ = "cumulative"
 else
     dirStr$ = "continuity"
+endif
+dirLabel$ = replace$(dirStr$, "_", " ", 0)
+if dirStr$ = "cumulative"
+    dirLabel$ = "cumulative change"
 endif
 if unitIdx = 1
     unitStr$ = "gesture"
@@ -443,11 +535,58 @@ else
 endif
 orderStr$ = if order = 2 then "backward" else "forward" fi
 simStr$ = if similarity = 2 then "absolute" else "shape" fi
-gapStr$ = if silence_between = 2 then "proportional" else "none" fi
+silence_scale = max(0, silence_scale)
+rhythm_silence = max(0, rhythm_silence)
+if timing = 5
+    timeStr$ = "all"
+elsif timing = 4
+    timeStr$ = "rearticulated"
+else
+    timeStr$ = "scaled"
+endif
+if rhythm = 2
+    rhythmStr$ = "accelerating"
+elsif rhythm = 3
+    rhythmStr$ = "slowing"
+elsif rhythm = 4
+    rhythmStr$ = "relation"
+else
+    rhythmStr$ = "pulse"
+endif
+verName$[1] = "compact"
+verName$[2] = "original"
+verName$[3] = "expanded"
+verName$[4] = "rearticulated"
+if timing = 5
+    timeLabel$ = "all four (compact, original, expanded, rearticulated: " + rhythmStr$ + ")"
+elsif timing = 4
+    timeLabel$ = "rearticulated: " + rhythmStr$
+elsif silence_scale = 0
+    timeLabel$ = "compact"
+else
+    timeLabel$ = verName$[timing] + ", silences x " + fixed$(silence_scale, 2)
+    if timing = 1
+        timeLabel$ = "original silences x " + fixed$(silence_scale, 2)
+    endif
+endif
+if target_duration_s < 0
+    target_duration_s = 0
+endif
+if target_duration_s > 0
+    timeLabel$ = timeLabel$ + ", target " + fixed$(target_duration_s, 1) + " s"
+endif
 if crossfade_ms < 0
     crossfade_ms = 0
 endif
-if surrogates < 0
+# the order test runs only on request; strict chains choose their lineage by it
+testNote$ = "off"
+if engine = 2
+    testNote$ = "on (strict chains choose their lineage by it)"
+elsif strict
+    testNote$ = "on (Strict)"
+elsif order_test
+    testNote$ = "on"
+else
     surrogates = 0
 endif
 
@@ -459,16 +598,16 @@ if unitStr$ = "phrase_textgrid"
     endif
     selectObject: anchorTg
     nTiers = Get number of tiers
-    if textgrid_tier < 1 or textgrid_tier > nTiers
-        exitScript: "The TextGrid has " + string$(nTiers) + " tier(s); tier " + string$(textgrid_tier) + " does not exist (Advanced settings: TextGrid tier)."
+    if phrase_tier < 1 or phrase_tier > nTiers
+        exitScript: "The TextGrid has " + string$(nTiers) + " tier(s); tier " + string$(phrase_tier) + " does not exist (Advanced settings: Phrase tier)."
     endif
-    isInt = Is interval tier: textgrid_tier
+    isInt = Is interval tier: phrase_tier
     if not isInt
-        exitScript: "TextGrid tier " + string$(textgrid_tier) + " is a point tier; phrases need an interval tier."
+        exitScript: "TextGrid tier " + string$(phrase_tier) + " is a point tier; phrases need an interval tier."
     endif
-    tgName$ = Get tier name: textgrid_tier
-    nI = Get number of intervals: textgrid_tier
-    tgNote$ = "tier " + string$(textgrid_tier) + " """ + tgName$ + """, " + string$(nI) + " intervals"
+    tgName$ = Get tier name: phrase_tier
+    nI = Get number of intervals: phrase_tier
+    tgNote$ = "tier " + string$(phrase_tier) + " """ + tgName$ + """, " + string$(nI) + " intervals"
 endif
 
 # Guided anchor: a TextGrid selected with the Sound wins over the number
@@ -504,7 +643,7 @@ if modeStr$ = "guided" and (anchorT < srcStart or anchorT > srcEnd)
 endif
 
 clearinfo
-writeInfoLine: "=== Gestural Lineage Composer v2.1.2 ==="
+writeInfoLine: "=== Gestural Lineage Composer v2.1.4 ==="
 appendInfoLine: "Input:    ", origName$, " (", fixed$(dur, 2), " s, ", sr, " Hz, ", nChannels, " ch)"
 appendInfoLine: "Preset:   ", presetName$
 appendInfoLine: "Unit:     ", unitLabel$, if tgNote$ <> "" then " (" + tgNote$ + ")" else "" fi
@@ -512,14 +651,15 @@ if engineNote$ <> ""
     appendInfoLine: "          ", engineNote$
 endif
 if engineStr$ = "path"
-    appendInfoLine: "Engine:   evolution path | links per unit ", if links_per_unit = 0 then "auto" else string$(links_per_unit) fi, " | link tolerance ", fixed$(link_tolerance, 2)
+    appendInfoLine: "Engine:   evolution path | links per unit ", if links_per_unit = 0 then "auto" else string$(links_per_unit) fi, " | link tolerance ", fixed$(link_tolerance, 2), if min_time_apart > 0 then " | links at least " + fixed$(min_time_apart, 0) + "% of the recording apart" else "" fi
     appendInfoLine: "Match on: ", matchLabel$, if unitIdx = 1 then " | window " + fixed$(windowSec, 3) + " s" else "" fi, " | similarity ", simStr$
-    appendInfoLine: "Mode:     ", modeLabel$, " | evolve toward ", replace$(dirStr$, "_", " ", 0), " | order ", orderStr$
+    appendInfoLine: "Mode:     ", modeLabel$, " | evolve toward ", dirLabel$, " | order ", orderStr$
 else
     appendInfoLine: "Engine:   strict chains (v1)"
     appendInfoLine: "Feature:  ", featLabel$, " | window ", fixed$(windowSec, 3), " s | similarity ", simStr$
     appendInfoLine: "Mode:     ", modeLabel$, " | lineage choice ", selStr$, " | order ", orderStr$
 endif
+appendInfoLine: "Timing:   ", timeLabel$, " | order test ", testNote$
 if modeStr$ = "guided"
     appendInfoLine: "Anchor:   ", fixed$(anchorT, 3), " s from ", anchorSrc$
 endif
@@ -589,16 +729,16 @@ appendInfoLine: "  Python: ", pythonCmd$
 # ===========================================================================
 # Analysis (Python)
 # ===========================================================================
-appendInfoLine: "[2/4] Analysing trajectories, relations, " + if engineStr$ = "path" then "evolution path" else "chains" fi + " and order test..."
+appendInfoLine: "[2/4] Analysing trajectories, relations, " + if engineStr$ = "path" then "evolution path" else "chains" fi + if surrogates > 0 then " and order test..." else "..." fi
 # the TextGrid tier's intervals for the engine (written after the temp-file
 # clean-up of the Python detection)
 if unitStr$ = "phrase_textgrid"
     selectObject: anchorTg
     writeFileLine: tgInTsv$, "start" + tab$ + "end" + tab$ + "label"
     for iI to nI
-        t0 = Get start time of interval: textgrid_tier, iI
-        t1 = Get end time of interval: textgrid_tier, iI
-        lab$ = Get label of interval: textgrid_tier, iI
+        t0 = Get start time of interval: phrase_tier, iI
+        t1 = Get end time of interval: phrase_tier, iI
+        lab$ = Get label of interval: phrase_tier, iI
         lab$ = replace$(replace$(lab$, tab$, " ", 0), newline$, " ", 0)
         appendFileLine: tgInTsv$, fixed$(t0, 9) + tab$ + fixed$(t1, 9) + tab$ + lab$
     endfor
@@ -615,8 +755,11 @@ pythonCall$ = pythonCmd$ + " """ + pythonScriptJ$ + """"
     ... + " --mode " + modeStr$
     ... + " --select " + selStr$
     ... + " --order " + orderStr$
-    ... + " --gap_mode " + gapStr$
-    ... + " --gap_scale " + fixed$(silence_scale, 6)
+    ... + " --timing " + timeStr$
+    ... + " --silence_scale " + fixed$(silence_scale, 6)
+    ... + " --rhythm " + rhythmStr$
+    ... + " --rhythm_silence " + fixed$(rhythm_silence, 6)
+    ... + " --target " + fixed$(target_duration_s, 6)
     ... + " --n_lineages " + string$(lineages_used)
     ... + " --branch_ratio " + fixed$(branch_root_ratio, 6)
     ... + " --anchor_time " + fixed$(anchorT, 9)
@@ -635,6 +778,7 @@ pythonCall$ = pythonCmd$ + " """ + pythonScriptJ$ + """"
     ... + " --boundaries " + boundStr$
     ... + " --phrase_detail " + fixed$(phrase_detail, 6)
     ... + " --tolerance " + fixed$(link_tolerance, 6)
+    ... + " --min_apart " + fixed$(min_time_apart / 100, 6)
 stopwatch
 runSystem_nocheck: pythonCall$ + " > """ + replace_regex$(runLog$, "\\", "/", 0) + """ 2>&1"
 engineSec = stopwatch
@@ -649,7 +793,7 @@ if not fileReadable(statsTxt$)
     @cleanUpTempFiles
     if index(errTail$, "unrecognized arguments") > 0
         # an older engine does not know the v2.0 options
-        exitScript: "Engine version mismatch: the engine at" + newline$ + pythonScript$ + newline$ + "is older than this script (v2.1.2) and does not accept its options." + newline$ + "Replace it with gestural_lineage_engine.py v2.1.2 (plugin_AudioTools/py is searched before this script's folder)."
+        exitScript: "Engine version mismatch: the engine at" + newline$ + pythonScript$ + newline$ + "is older than this script (v2.1.4) and does not accept its options." + newline$ + "Replace it with gestural_lineage_engine.py v2.1.4 (plugin_AudioTools/py is searched before this script's folder)."
     endif
     exitScript: "Python engine failed (no statistics written)." + newline$ + newline$ + "Engine output:" + newline$ + errTail$
 endif
@@ -729,14 +873,12 @@ else
     winEffLabel$ = fixed$(winEff, 2) + " s windows"
 endif
 isWeak = (status$ = "exploratory" or status$ = "insufficient")
-if status$ = "insufficient" and surrogates <= 0
-    weakTag$ = "not_tested"
-    weakLabel$ = "Not tested"
-    weakTitle$ = "NOT TESTED - Surrogates = 0: the order test was not run"
-elsif status$ = "insufficient"
+# the order test was not asked for: a neutral state, not a weak result
+untested = (status$ = "untested")
+if status$ = "insufficient"
     weakTag$ = "insufficient"
     weakLabel$ = "Insufficient data"
-    weakTitle$ = if surrogates <= 0 then "NOT TESTED - Surrogates = 0: the order test was not run" else "INSUFFICIENT DATA - the " + if isPhrase then "order test cannot decide: too few phrases" else "chance test cannot decide for this Sound and window" fi fi
+    weakTitle$ = "INSUFFICIENT DATA - the " + if isPhrase then "order test cannot decide: too few phrases" else "chance test cannot decide for this Sound and window" fi
 else
     weakTag$ = "exploratory"
     weakLabel$ = "Exploratory"
@@ -745,9 +887,9 @@ endif
 # v1.0.2: the engine is loaded from plugin_AudioTools/py FIRST; a stale copy
 # there would silently run an older engine
 @stat: "engine_version"
-if stat.result$ <> "2.1.2"
+if stat.result$ <> "2.1.4"
     @cleanUpTempFiles
-    exitScript: "Engine version mismatch: this script is v2.1.2 but the engine it ran reports '" + stat.result$ + "'." + newline$ + "Engine used: " + pythonScript$ + newline$ + "Replace that file with gestural_lineage_engine.py v2.1.2 (note: plugin_AudioTools/py is searched before this script's folder)."
+    exitScript: "Engine version mismatch: this script is v2.1.4 but the engine it ran reports '" + stat.result$ + "'." + newline$ + "Engine used: " + pythonScript$ + newline$ + "Replace that file with gestural_lineage_engine.py v2.1.4 (note: plugin_AudioTools/py is searched before this script's folder)."
 endif
 if status$ = "error"
     errTail$ = ""
@@ -768,51 +910,8 @@ endif
 # ===========================================================================
 # Reconstruction from the original Sound (all channels, no processing)
 # ===========================================================================
-resultSound = 0
-nRows = 0
-xfadeEff = 0
-actualOutputDur = 0
-peakOut = 0
-peakScaled = 0
-nOverlapPairs = 0
-if (status$ = "ok" or isWeak) and fileReadable(planTsv$)
-    appendInfoLine: "[3/4] Reconstructing from the source..."
-    planT = Read Table from tab-separated file: planTsv$
-    nRows = Get number of rows
-    rowStart# = zero# (nRows)
-    rowEnd# = zero# (nRows)
-    rowSil# = zero# (nRows)
-    rowLin# = zero# (nRows)
-    rowGen# = zero# (nRows)
-    rowCorr# = zero# (nRows)
-    pieceId# = zero# (2 * nRows)
-    pieceRow# = zero# (2 * nRows)
-    pieceOut0# = zero# (2 * nRows)
-    pieceOut1# = zero# (2 * nRows)
-    crossfade_s = crossfade_ms / 1000
-    minChunk = 1e9
-    for iRow to nRows
-        selectObject: planT
-        r1 = Get value: iRow, "src_start"
-        r2 = Get value: iRow, "src_end"
-        rowStart#[iRow] = max(srcStart, r1)
-        rowEnd#[iRow] = min(srcEnd, r2)
-        rowSil#[iRow] = Get value: iRow, "silence_before"
-        rowLin#[iRow] = Get value: iRow, "lineage"
-        rowGen#[iRow] = Get value: iRow, "generation"
-        rowCorr#[iRow] = Get value: iRow, "link_corr"
-        minChunk = min(minChunk, rowEnd#[iRow] - rowStart#[iRow])
-    endfor
-    removeObject: planT
-    # overlapping source regions inside the output (possible across lineages)
-    for iRow to nRows
-        for jRow from iRow + 1 to nRows
-            if rowStart#[jRow] < rowEnd#[iRow] and rowStart#[iRow] < rowEnd#[jRow]
-                nOverlapPairs = nOverlapPairs + 1
-            endif
-        endfor
-    endfor
-    xfadeEff = min(crossfade_s, 0.45 * minChunk)
+# One layout: the same gestures with the silences rowSil#. Sets resultSound.
+procedure buildLayout: .v
     nPieces = 0
     for iRow to nRows
         if rowSil#[iRow] > 0.0005
@@ -827,13 +926,16 @@ if (status$ = "ok" or isWeak) and fileReadable(planTsv$)
         pieceRow#[nPieces] = iRow
     endfor
     # output position of every piece (Concatenate with overlap shortens each join by one crossfade)
-    tOut = 0
+    .tOut = 0
     for iP to nPieces
         selectObject: pieceId#[iP]
-        dP = Get total duration
-        pieceOut0#[iP] = tOut
-        pieceOut1#[iP] = tOut + dP
-        tOut = tOut + dP - xfadeEff
+        .dP = Get total duration
+        pieceOut0#[iP] = .tOut
+        pieceOut1#[iP] = .tOut + .dP
+        .tOut = .tOut + .dP - xfadeEff
+        if pieceRow#[iP] > 0
+            verOn##[.v, pieceRow#[iP]] = pieceOut0#[iP]
+        endif
     endfor
     selectObject: pieceId#[1]
     for iP from 2 to nPieces
@@ -849,31 +951,111 @@ if (status$ = "ok" or isWeak) and fileReadable(planTsv$)
         removeObject: pieceId#[iP]
     endfor
     selectObject: resultSound
-    Rename: origName$ + "_GLC_" + modeStr$ + if isPhrase then "_phrases" else "" fi + if fallback$ <> "" then "_windows_fallback" else "" fi + if isWeak then "_" + weakTag$ else "" fi
-    resultName$ = selected$("Sound")
-    actualOutputDur = Get total duration
     # the first and last cuts are not crossfaded: short raised-cosine fades
-    edge = min(0.005, actualOutputDur / 4)
-    if edge > 0
-        Formula (part): 0, edge, 1, nChannels, "self * (0.5 - 0.5 * cos(pi * x / " + fixed$(edge, 9) + "))"
-        Formula (part): actualOutputDur - edge, actualOutputDur, 1, nChannels, "self * (0.5 - 0.5 * cos(pi * (" + fixed$(actualOutputDur, 9) + " - x) / " + fixed$(edge, 9) + "))"
+    actualOutputDur = Get total duration
+    .edge = min(0.005, actualOutputDur / 4)
+    if .edge > 0
+        Formula (part): 0, .edge, 1, nChannels, "self * (0.5 - 0.5 * cos(pi * x / " + fixed$(.edge, 9) + "))"
+        Formula (part): actualOutputDur - .edge, actualOutputDur, 1, nChannels, "self * (0.5 - 0.5 * cos(pi * (" + fixed$(actualOutputDur, 9) + " - x) / " + fixed$(.edge, 9) + "))"
     endif
     peakOut = Get absolute extremum: 0, 0, "none"
+    peakScaled = 0
     if peakOut > 0.999
         Scale peak: 0.99
         peakScaled = 1
     endif
-    appendInfoLine: "  ", nRows, " gestures | output ", fixed$(actualOutputDur, 3), " s | crossfade ", fixed$(xfadeEff * 1000, 1), " ms | peak ", fixed$(peakOut, 4), if peakScaled then " (scaled to 0.99)" else "" fi
+endproc
+
+resultSound = 0
+nRows = 0
+nVer = 0
+xfadeEff = 0
+actualOutputDur = 0
+peakOut = 0
+peakScaled = 0
+nOverlapPairs = 0
+if (status$ = "ok" or isWeak or untested) and fileReadable(planTsv$)
+    appendInfoLine: "[3/4] Reconstructing from the source..."
+    planT = Read Table from tab-separated file: planTsv$
+    nRows = Get number of rows
+    nVer = if timing = 5 then 4 else 1 fi
+    rowStart# = zero# (nRows)
+    rowEnd# = zero# (nRows)
+    rowSil# = zero# (nRows)
+    rowLin# = zero# (nRows)
+    rowGen# = zero# (nRows)
+    rowCorr# = zero# (nRows)
+    verSil## = zero## (4, nRows)
+    verOn## = zero## (4, nRows)
+    verDur# = zero# (4)
+    verId# = zero# (4)
+    pieceId# = zero# (2 * nRows)
+    pieceRow# = zero# (2 * nRows)
+    pieceOut0# = zero# (2 * nRows)
+    pieceOut1# = zero# (2 * nRows)
+    crossfade_s = crossfade_ms / 1000
+    minChunk = 1e9
+    for iRow to nRows
+        selectObject: planT
+        r1 = Get value: iRow, "src_start"
+        r2 = Get value: iRow, "src_end"
+        rowStart#[iRow] = max(srcStart, r1)
+        rowEnd#[iRow] = min(srcEnd, r2)
+        rowLin#[iRow] = Get value: iRow, "lineage"
+        rowGen#[iRow] = Get value: iRow, "generation"
+        rowCorr#[iRow] = Get value: iRow, "link_corr"
+        minChunk = min(minChunk, rowEnd#[iRow] - rowStart#[iRow])
+        if nVer = 1
+            verSil##[1, iRow] = Get value: iRow, "silence_before"
+        else
+            for iV to 4
+                verSil##[iV, iRow] = Get value: iRow, "sil_" + verName$[iV]
+            endfor
+        endif
+    endfor
+    removeObject: planT
+    # overlapping source regions inside the output (possible across lineages)
+    for iRow to nRows
+        for jRow from iRow + 1 to nRows
+            if rowStart#[jRow] < rowEnd#[iRow] and rowStart#[iRow] < rowEnd#[jRow]
+                nOverlapPairs = nOverlapPairs + 1
+            endif
+        endfor
+    endfor
+    xfadeEff = min(crossfade_s, 0.45 * minChunk)
+    baseName$ = origName$ + "_GLC_" + modeStr$ + if isPhrase then "_phrases" else "" fi + if fallback$ <> "" then "_windows_fallback" else "" fi + if isWeak then "_" + weakTag$ else "" fi
+    for iV to nVer
+        for iRow to nRows
+            rowSil#[iRow] = verSil##[iV, iRow]
+        endfor
+        @buildLayout: iV
+        verId#[iV] = resultSound
+        verDur#[iV] = actualOutputDur
+        if nVer = 4
+            Rename: baseName$ + "_" + verName$[iV]
+        elsif timing > 1
+            Rename: baseName$ + "_" + verName$[timing]
+        else
+            Rename: baseName$
+        endif
+        resultName$[iV] = selected$("Sound")
+        verPeak[iV] = peakOut
+        appendInfoLine: "  ", if nVer = 4 then verName$[iV] + ": " else "" fi, nRows, " gestures | output ", fixed$(actualOutputDur, 3), " s | crossfade ", fixed$(xfadeEff * 1000, 1), " ms | peak ", fixed$(peakOut, 4), if peakScaled then " (scaled to 0.99)" else "" fi
+    endfor
 elsif status$ = "unchanged"
     # nothing in the recording can be related: the result is the source itself
     appendInfoLine: "[3/4] Nothing to relate: the result is the source, unchanged."
     selectObject: origSound
     resultSound = Copy: origName$ + "_GLC_unchanged"
-    resultName$ = selected$("Sound")
+    resultName$[1] = selected$("Sound")
+    nVer = 1
+    verId# = { resultSound }
     actualOutputDur = Get total duration
+    verPeak[1] = Get absolute extremum: 0, 0, "none"
+    verDur# = { actualOutputDur }
     peakOut = Get absolute extremum: 0, 0, "none"
 elsif status$ = "no_relation"
-    appendInfoLine: "[3/4] No two phrases are related within the link settings: no path, no Sound made."
+    appendInfoLine: "[3/4] No two gestures are related within the link settings: no path, no Sound made."
 elsif status$ = "no_lineage"
     appendInfoLine: "[3/4] Strict is on and the order is not beyond chance: no Sound made."
 elsif status$ = "insufficient"
@@ -1086,13 +1268,13 @@ if draw_visualization
     Select inner viewport: 0, 8, 0, 0.55
     Axes: 0, 1, 0, 1
     Colour: "Black"
-    Text: 0.5, "centre", 0.70, "half", "##Gestural Lineage Composer v2.1.2##"
+    Text: 0.5, "centre", 0.70, "half", "##Gestural Lineage Composer v2.1.4##"
     Font size: 7
     Select inner viewport: 0, 8, 0, 0.55
     Axes: 0, 1, 0, 1
     Colour: "{0.40, 0.40, 0.50}"
     if engineStr$ = "path"
-        subLine$ = replace$(origName$, "_", "-", 0) + " | " + presetName$ + " | " + modeLabel$ + " | evolution path, evolve toward " + replace$(dirStr$, "_", " ", 0) + " | " + if isPhrase then unitLabel$ + ": " + string$(nPhrases) + " " else "" fi + winEffLabel$ + ", matched on " + matchLabel$ + ", " + simStr$
+        subLine$ = replace$(origName$, "_", "-", 0) + " | " + presetName$ + " | " + modeLabel$ + " | evolution path, evolve toward " + dirLabel$ + if min_time_apart > 0 then ", links " + fixed$(min_time_apart, 0) + " percent apart" else "" fi + " | " + if isPhrase then unitLabel$ + ": " + string$(nPhrases) + " " else "" fi + winEffLabel$ + ", matched on " + matchLabel$ + ", " + simStr$
     else
         subLine$ = replace$(origName$, "_", "-", 0) + " | " + presetName$ + " | " + modeLabel$ + " | strict chains | " + featLabel$ + ", " + fixed$(winEff, 2) + " s windows, " + simStr$ + " similarity"
     endif
@@ -1126,7 +1308,8 @@ if draw_visualization
         Paint rectangle: linColour.light$, memS#[i], memE#[i], aLo, aHi
     endfor
     # every analysed phrase: a strip along the bottom (alternating greys),
-    # boundaries as thin lines (orange: acoustic-change boundary)
+    # boundaries as thin lines (orange: acoustic change; dashed violet: set by
+    # the length limits or Phrase detail without clear acoustic evidence)
     for i to nPhD
         Paint rectangle: if i mod 2 = 1 then "{0.62, 0.64, 0.70}" else "{0.80, 0.82, 0.86}" fi, pdS#[i], pdE#[i], aLo, aLo + 0.045 * (aHi - aLo)
     endfor
@@ -1137,6 +1320,11 @@ if draw_visualization
             if pdKind$[i] = "change"
                 Colour: "{0.88, 0.55, 0.20}"
                 Draw line: pdE#[i], aLo, pdE#[i], aHi
+            elsif pdKind$[i] = "duration"
+                Colour: "{0.55, 0.30, 0.65}"
+                Dashed line
+                Draw line: pdE#[i], aLo, pdE#[i], aHi
+                Solid line
             endif
         endif
     endfor
@@ -1177,7 +1365,7 @@ if draw_visualization
     endif
     Text left: "yes", unit$
     if isPhrase
-        Text top: "no", "##A. Source and phrases##  measured " + featLabel$ + "  |  grey strip: the " + string$(nPhrases) + " analysed phrases (orange line: acoustic-change boundary)  |  shaded: phrases of the path(s), by generation"
+        Text top: "no", "##A. Source and phrases##  measured " + featLabel$ + "  |  strip: the " + string$(nPhrases) + " phrases (orange: acoustic change, dashed: by length)  |  shaded: phrases of the path(s), by generation"
     else
         Text top: "no", "##A. Acoustic trajectory##  measured " + featLabel$ + "  |  shaded: gestures of the " + if engineStr$ = "path" then "path(s)" else "lineage(s)" fi + " used, numbered by generation"
     endif
@@ -1373,6 +1561,8 @@ if draw_visualization
         Text bottom: "yes", "Source time (s)"
         if isWeak and selP <> undefined
             Text top: "no", "##" + panelC$ + " (" + weakTag$ + ")##  " + soundLabel$ + ", " + selKind$ + ", " + fixed$(selLen, 0) + " generations, " + pLab$ + " = " + fixed$(selP, 3) + if simStr$ = "shape" then "  |  r = shape correlation of each link" else "" fi
+        elsif untested
+            Text top: "no", "##" + panelC$ + "##  " + soundLabel$ + ", " + selKind$ + ", " + fixed$(selLen, 0) + " generations, drift ratio " + fixed$(selDrift, 2) + "  |  order not tested" + if simStr$ = "shape" then "  |  r = shape correlation of each link" else "" fi
         elsif status$ = "ok" and selP <> undefined
             Text top: "no", "##" + panelC$ + "##  " + soundLabel$ + ", " + selKind$ + ", " + fixed$(selLen, 0) + " generations, " + pLab$ + " = " + fixed$(selP, 3) + ", drift ratio " + fixed$(selDrift, 2) + if simStr$ = "shape" then "  |  r = shape correlation of each link" else "" fi
         else
@@ -1384,7 +1574,36 @@ if draw_visualization
 
     # ---- D. Compositional reconstruction ----
     Font size: 7
-    if resultSound > 0 and nRows > 0
+    if nVer = 4 and nRows > 0
+        # four layouts of the same gestures on one time axis
+        maxOut = max(max(verDur#[1], verDur#[2]), max(verDur#[3], verDur#[4]))
+        @niceStep: maxOut, 8
+        Select inner viewport: 0.6, 7.7, 6.1, 7.05
+        Axes: 0, maxOut, 0, 4
+        Paint rectangle: "{0.98, 0.98, 0.99}", 0, maxOut, 0, 4
+        for iV to 4
+            for iRow to nRows
+                @linColour: rowLin#[iRow]
+                Paint rectangle: linColour.c$, verOn##[iV, iRow], verOn##[iV, iRow] + rowEnd#[iRow] - rowStart#[iRow], 4.2 - iV, 4.75 - iV
+            endfor
+        endfor
+        Font size: 6
+        Select inner viewport: 0.6, 7.7, 6.1, 7.05
+        Axes: 0, maxOut, 0, 4
+        Colour: "{0.25, 0.25, 0.30}"
+        for iV to 4
+            Text: 0, "right", 4.47 - iV, "half", if iV = 4 then "rearticul. " else verName$[iV] + " " fi
+            Text: maxOut, "left", 4.47 - iV, "half", " " + fixed$(verDur#[iV], 0) + " s"
+        endfor
+        Font size: 7
+        Colour: "Black"
+        Select inner viewport: 0.6, 7.7, 6.1, 7.05
+        Axes: 0, maxOut, 0, 4
+        Draw inner box
+        Marks bottom every: 1, niceStep.result, "yes", "yes", "no"
+        Text bottom: "yes", "Output time (s)"
+        Text top: "no", "##D. Temporal composition##  the same " + string$(nRows) + if isPhrase then " phrases" else " gestures" fi + " in four layouts  |  rearticulated: " + rhythmStr$ + if target_duration_s > 0 then "  |  target " + fixed$(target_duration_s, 1) + " s" else "" fi
+    elsif resultSound > 0 and nRows > 0
         selectObject: resultSound
         if nChannels > 1
             vizOut = Extract one channel: anaCh
@@ -1445,7 +1664,7 @@ if draw_visualization
         Draw inner box
         Marks bottom every: 1, tStepOut, "yes", "yes", "no"
         Text bottom: "yes", "Output time (s)"
-        Text top: "no", "##D. Compositional reconstruction##  " + fixed$(actualOutputDur, 2) + " s from " + string$(nRows) + if isPhrase then " source phrases (original durations)" else " source gestures" fi + "  |  top: generation, bottom: source time"
+        Text top: "no", "##D. Compositional reconstruction##  " + fixed$(actualOutputDur, 2) + " s from " + string$(nRows) + if isPhrase then " source phrases (original durations)" else " source gestures" fi + "  |  " + timeLabel$ + "  |  top: generation, bottom: source time"
     else
         Select inner viewport: 0.6, 7.7, 6.1, 7.05
         Axes: 0, 1, 0, 1
@@ -1478,11 +1697,11 @@ if draw_visualization
         dmin = statNum.result
         @statNum: "phrase_dur_max"
         dmax = statNum.result
-        Text: 0.015, "left", 0.62, "half", "Analysis: " + string$(nPhrases) + " phrases, " + segMethod$ + ", " + fixed$(dmin, 2) + " to " + fixed$(dmax, 2) + " s | links: mutual " + string$(kLinks) + " nearest, within " + fixed$(link_tolerance, 1) + " x typical (" + fixed$(typLink, 2) + ") | " + fixed$(nLin, 0) + " path(s) used"
-        Text: 0.015, "left", 0.42, "half", "Order test: " + fixed$(nSurr, 0) + if shuffleExact = 1 then " (all possible)" else "" fi + " other orders of the same phrases searched the same way, their best path median " + fixed$(nullMed, 0) + " / max " + fixed$(nullMax, 0) + " phrases | p " + if bestP = undefined then "-" else fixed$(bestP, 3) fi
+        Text: 0.015, "left", 0.62, "half", "Analysis: " + string$(nPhrases) + " phrases, " + segMethod$ + ", " + fixed$(dmin, 2) + " to " + fixed$(dmax, 2) + " s | links: mutual " + string$(kLinks) + " nearest, within " + fixed$(link_tolerance, 1) + " x typical (" + fixed$(typLink, 2) + ") | " + fixed$(nLin, 0) + " path(s) used" + if nLin > 1 and not untested then " (test: path 1 only)" else "" fi
+        Text: 0.015, "left", 0.42, "half", if untested then "Order test: off" else "Order test: " + fixed$(nSurr, 0) + if shuffleExact = 1 then " (all possible)" else "" fi + " other orders of the same phrases searched the same way, their best path median " + fixed$(nullMed, 0) + " / max " + fixed$(nullMax, 0) + " phrases | p " + if bestP = undefined then "-" else fixed$(bestP, 3) fi fi
     elsif engineStr$ = "path"
-        Text: 0.015, "left", 0.62, "half", "Analysis: " + fixed$(nGestW, 0) + " of " + fixed$(nWinAll, 0) + " windows are candidates (80 percent sounding; silent cells " + fixed$(nSilent, 0) + "/" + fixed$(nCells, 0) + ") | links: mutual " + string$(kLinks) + " nearest, within " + fixed$(link_tolerance, 1) + " x typical (" + fixed$(typLink, 2) + ") | " + fixed$(nLin, 0) + " path(s) used"
-        Text: 0.015, "left", 0.42, "half", "Order test: " + fixed$(nSurr, 0) + if shuffleExact = 1 then " (all possible)" else "" fi + " time-shuffled versions searched the same way, their best path median " + fixed$(nullMed, 0) + " / max " + fixed$(nullMax, 0) + " gestures | p " + if bestP = undefined then "-" else fixed$(bestP, 3) fi
+        Text: 0.015, "left", 0.62, "half", "Analysis: " + fixed$(nGestW, 0) + " of " + fixed$(nWinAll, 0) + " windows are candidates (80 percent sounding; silent cells " + fixed$(nSilent, 0) + "/" + fixed$(nCells, 0) + ") | links: mutual " + string$(kLinks) + " nearest, within " + fixed$(link_tolerance, 1) + " x typical (" + fixed$(typLink, 2) + ") | " + fixed$(nLin, 0) + " path(s) used" + if nLin > 1 and not untested then " (test: path 1 only)" else "" fi
+        Text: 0.015, "left", 0.42, "half", if untested then "Order test: off" else "Order test: " + fixed$(nSurr, 0) + if shuffleExact = 1 then " (all possible)" else "" fi + " time-shuffled versions searched the same way, their best path median " + fixed$(nullMed, 0) + " / max " + fixed$(nullMax, 0) + " gestures | p " + if bestP = undefined then "-" else fixed$(bestP, 3) fi fi
     else
     Text: 0.015, "left", 0.62, "half", "Analysis: " + fixed$(nGestW, 0) + " of " + fixed$(nWinAll, 0) + " windows carry a gesture (" + fixed$(nFlatW, 0) + " flat, silent cells " + fixed$(nSilent, 0) + "/" + fixed$(nCells, 0) + ") | " + fixed$(nLin, 0) + " distinct lineages, " + fixed$(nSig, 0) + " beyond chance"
     Text: 0.015, "left", 0.42, "half", "Chance test: " + fixed$(nSurr, 0) + if shuffleExact = 1 then " (all possible)" else "" fi + " time-shuffled versions run, their longest chain median " + fixed$(nullMed, 0) + " / max " + fixed$(nullMax, 0) + " | best p " + if bestP = undefined then "-" else fixed$(bestP, 3) fi
@@ -1496,8 +1715,8 @@ if draw_visualization
         Text: 0.015, "left", 0.05, "half", "Adapted: " + replace$(left$(adapted$, 150), "_", "-", 0)
         Colour: "{0.25, 0.25, 0.25}"
     endif
-    if status$ = "ok" or isWeak
-        Text: 0.015, "left", 0.22, "half", if isWeak then weakLabel$ + " - " else "Significant - " fi + if simStr$ = "shape" then if engineStr$ = "path" then "Path: mean link shape r " else "Lineage: mean link shape r " fi + fixed$(selCorr, 3) + ", first vs last r " + fixed$(selEndCorr, 3) else "Lineage: mean link distance " + fixed$(selDist, 3) fi + " | " + soundLabel$ + " | output " + fixed$(actualOutputDur, 2) + " s, peak " + fixed$(peakOut, 3) + if peakScaled then " (scaled)" else "" fi + ", crossfade " + fixed$(xfadeEff * 1000, 1) + " ms" + if nOverlapPairs > 0 then ", " + string$(nOverlapPairs) + " overlapping source pairs" else "" fi
+    if status$ = "ok" or isWeak or untested
+        Text: 0.015, "left", 0.22, "half", if isWeak then weakLabel$ + " - " else if untested then "" else "Significant - " fi fi + if simStr$ = "shape" then if engineStr$ = "path" then "Path: mean link shape r " else "Lineage: mean link shape r " fi + fixed$(selCorr, 3) + ", first vs last r " + fixed$(selEndCorr, 3) else "Lineage: mean link distance " + fixed$(selDist, 3) fi + " | " + soundLabel$ + " | " + if nVer = 4 then "four layouts" else "output " + fixed$(actualOutputDur, 2) + " s" fi + ", peak " + fixed$(peakOut, 3) + if peakScaled then " (scaled)" else "" fi + ", crossfade " + fixed$(xfadeEff * 1000, 1) + " ms" + if nOverlapPairs > 0 then ", " + string$(nOverlapPairs) + " overlapping source pairs" else "" fi
     else
         Text: 0.015, "left", 0.22, "half", "Status: " + replace$(status$, "_", " ", 0) + " - " + replace$(left$(reason$, 140), "_", "-", 0)
     endif
@@ -1536,6 +1755,12 @@ if fileReadable(statsTxt$)
             b$ = sf.r$
             @sf: "pause_threshold_db", 1
             appendInfoLine: "Segmentation:  phrase length ", a$, " - ", b$, " s | pause threshold ", sf.r$, " dB | phrase detail ", fixed$(phrase_detail, 0)
+            @sf: "n_boundary_pause", 0
+            a$ = sf.r$
+            @sf: "n_boundary_change", 0
+            b$ = sf.r$
+            @sf: "n_boundary_duration", 0
+            appendInfoLine: "Boundaries:    ", a$, " pauses, ", b$, " acoustic changes (found in the sound) | ", sf.r$, " set by length or Phrase detail"
         endif
         appendInfoLine: "Analysed:      matched on ", matchLabel$, " (contours on a shared grid; duration and pauses kept) | links: mutual ", kLinks, " nearest"
     elsif engineStr$ = "path"
@@ -1567,26 +1792,32 @@ if fileReadable(statsTxt$)
     @sf: "n_raw_chains_ge3", 0
     c$ = sf.r$
     if engineStr$ = "path"
-        appendInfoLine: "Paths used:    ", a$
+        @statNum: "untested_paths"
+        nExtra = statNum.result
+        appendInfoLine: "Paths used:    ", a$, if nExtra <> undefined and nExtra > 0 and not untested then " (the order test covers path 1 only)" else "" fi
     else
         appendInfoLine: "Lineages:      ", a$, " distinct (from ", c$, " raw chains of 3+), ", b$, " beyond chance"
     endif
-    @sf: "shuffle_versions", 0
-    a$ = sf.r$
-    @stat: "shuffle_exact"
-    if stat.result$ = "1"
-        a$ = a$ + " (every possible order)"
-    endif
-    @sf: "null_longest_median", 1
-    b$ = sf.r$
-    @sf: "null_longest_max", 0
-    c$ = sf.r$
-    if isPhrase
-        appendInfoLine: "Order test:    ", a$, " other orders of the same phrases searched the same way; their best path: median ", b$, ", max ", c$, " phrases"
-    elsif engineStr$ = "path"
-        appendInfoLine: "Order test:    ", a$, " time-shuffled versions searched the same way; their best path: median ", b$, ", max ", c$, " gestures"
+    if untested
+        appendInfoLine: "Order test:    off (tick Order test to run it; the path stays the same)"
     else
-        appendInfoLine: "Chance test:   ", a$, " time-shuffled versions; their longest chain: median ", b$, ", max ", c$
+        @sf: "shuffle_versions", 0
+        a$ = sf.r$
+        @stat: "shuffle_exact"
+        if stat.result$ = "1"
+            a$ = a$ + " (every possible order)"
+        endif
+        @sf: "null_longest_median", 1
+        b$ = sf.r$
+        @sf: "null_longest_max", 0
+        c$ = sf.r$
+        if isPhrase
+            appendInfoLine: "Order test:    ", a$, " other orders of the same phrases searched the same way; their best path: median ", b$, ", max ", c$, " phrases"
+        elsif engineStr$ = "path"
+            appendInfoLine: "Order test:    ", a$, " time-shuffled versions searched the same way; their best path: median ", b$, ", max ", c$, " gestures"
+        else
+            appendInfoLine: "Chance test:   ", a$, " time-shuffled versions; their longest chain: median ", b$, ", max ", c$
+        endif
     endif
     @stat: "sel_length"
     if stat.result$ <> "?"
@@ -1598,7 +1829,7 @@ if fileReadable(statsTxt$)
         c$ = sf.r$
         if engineStr$ = "path"
             @stat: "sel_direction"
-            appendInfoLine: "Path used:     ", a$, " generations, ", b$, ", evolve toward ", replace$(stat.result$, "_", " ", 0), ", order p = ", c$
+            appendInfoLine: "Path used:     ", a$, " generations, ", b$, ", evolve toward ", if stat.result$ = "cumulative" then "cumulative change" else replace$(stat.result$, "_", " ", 0) fi, if untested then "" else ", order p = " + c$ fi
             if isPhrase
                 @stat: "sel_phrases"
                 a$ = stat.result$
@@ -1656,12 +1887,22 @@ if fileReadable(statsTxt$)
         endif
     endif
 endif
-if resultSound > 0
-    appendInfoLine: "Output:        ", resultName$, " | ", fixed$(actualOutputDur, 3), " s | ", nRows, if isPhrase then " phrases" else " gestures" fi, " | peak ", fixed$(peakOut, 4)
+if nRows > 0
+    @stat: "timing_note"
+    if stat.result$ <> "" and stat.result$ <> "?"
+        appendInfoLine: "Timing:        ", stat.result$
+    endif
+    @statNum: "pulse_s"
+    if statNum.result <> undefined and timing >= 4
+        appendInfoLine: "Pulse:         ", fixed$(statNum.result, 3), " s"
+    endif
 endif
+for iV to nVer
+    appendInfoLine: "Output:        ", resultName$[iV], " | ", fixed$(verDur#[iV], 3), " s | ", nRows, if isPhrase then " phrases" else " gestures" fi, " | peak ", fixed$(verPeak[iV], 4)
+endfor
 # ---- optional TextGrid of the analysed phrases (path members marked) ----
 phraseTg = 0
-if isPhrase and unitIdx > 1 and phrase_textgrid and fileReadable(phrTsv$)
+if isPhrase and unitIdx > 1 and make_phrase_textgrid and fileReadable(phrTsv$)
     phT = Read Table from tab-separated file: phrTsv$
     nPh = Get number of rows
     phS# = zero# (nPh)
@@ -1709,11 +1950,18 @@ if isPhrase and unitIdx > 1 and phrase_textgrid and fileReadable(phrTsv$)
 endif
 @cleanUpTempFiles
 
-if resultSound > 0
-    selectObject: resultSound
+if nVer > 0
     if play_result
-        Play
+        # one after another
+        for iV to nVer
+            selectObject: verId#[iV]
+            Play
+        endfor
     endif
+    selectObject: verId#[1]
+    for iV from 2 to nVer
+        plusObject: verId#[iV]
+    endfor
 else
     selectObject: origSound
 endif
