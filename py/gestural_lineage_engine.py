@@ -126,7 +126,7 @@ import json
 import argparse
 import platform
 
-VERSION = "2.1.4"
+VERSION = "2.2.0"
 
 
 # ------------------------------------------------------------ numba cache
