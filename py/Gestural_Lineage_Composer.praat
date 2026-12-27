@@ -3,7 +3,12 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 2.2.0 (2026)
+# Version: 2.3.0 (2026)
+#   v2.3.0: the reconstructed Sounds of all iterations (and the layouts of All
+#   four) are joined into one Sound, name_Preset_Concatenated, which is played
+#   and selected at the end. New panel F shows it with its real boundaries.
+#   Panel E is more compact, so that A-F fit the 12 inch Picture window. The
+#   analysis engine is unchanged (2.2.0).
 #   v2.2.0: iterative relational composition. Iterations and a sequence of
 #   presets: the Sound made by one iteration is the input of the next, analysed
 #   from the beginning. Seven iterative presets; duration policies; iteration
@@ -144,6 +149,11 @@
 #     Objects         name_Preset_I01, _I02 ... _I04_Final, and two Tables:
 #                     _iterations (settings and measures of every step) and
 #                     _trace (where every fragment comes from in the source).
+#     Complete        name_Preset_Concatenated: the reconstructed Sounds joined
+#     composition     in iteration order, then the layouts of All four. Nothing
+#                     is added between them and levels are not changed; the
+#                     source is not part of it. This is what is played. With
+#                     one iteration, All four gives name_GLC_Concatenated.
 #
 #   Order test (off by default; Order test or Strict): the same search is repeated on the same material in shuffled
 #   order. p says whether the ORIGINAL ORDER gives a stronger path than chance
@@ -280,7 +290,7 @@ procedure cleanUpTempFiles
 endproc
 
 # ---- FORM ----
-form Gestural Lineage Composer v2.2.0
+form Gestural Lineage Composer v2.3.0
     comment Presets other than Custom also set Match, Evolve, Window and Mode
     optionmenu Preset: 1
         option Custom
@@ -1047,7 +1057,7 @@ if anyGuided and (anchorT < srcStart or anchorT > srcEnd)
 endif
 
 clearinfo
-writeInfoLine: "=== Gestural Lineage Composer v2.2.0 ==="
+writeInfoLine: "=== Gestural Lineage Composer v2.3.0 ==="
 appendInfoLine: "Input:    ", origName$, " (", fixed$(dur, 2), " s, ", sr, " Hz, ", nChannels, " ch)"
 appendInfoLine: "Preset:   ", presetName$
 if nIter > 1
@@ -1322,7 +1332,7 @@ procedure runPass
         failMsg$ = "Python engine failed (no statistics written)." + newline$ + newline$ + "Engine output:" + newline$ + errTail$
         if index(errTail$, "unrecognized arguments") > 0
             # an older engine does not know the v2.0 options
-            failMsg$ = "Engine version mismatch: the engine at" + newline$ + pythonScript$ + newline$ + "is older than this script (v2.2.0) and does not accept its options." + newline$ + "Replace it with gestural_lineage_engine.py v2.2.0 (plugin_AudioTools/py is searched before this script's folder)."
+            failMsg$ = "Engine version mismatch: the engine at" + newline$ + pythonScript$ + newline$ + "is older than the one this script needs (v2.2.0) and does not accept its options." + newline$ + "Replace it with gestural_lineage_engine.py v2.2.0 (plugin_AudioTools/py is searched before this script's folder)."
         endif
         @failPass: failMsg$
         statsText$ = newline$ + "status=failed" + newline$ + "reason=the analysis engine failed" + newline$ + "engine_version=2.2.0" + newline$
@@ -1390,7 +1400,7 @@ procedure runPass
     @stat: "engine_version"
     if stat.result$ <> "2.2.0"
         @cleanUpTempFiles
-        exitScript: "Engine version mismatch: this script is v2.2.0 but the engine it ran reports '" + stat.result$ + "'." + newline$ + "Engine used: " + pythonScript$ + newline$ + "Replace that file with gestural_lineage_engine.py v2.2.0 (note: plugin_AudioTools/py is searched before this script's folder)."
+        exitScript: "Engine version mismatch: this script (v2.3.0) works with engine v2.2.0, but the engine it ran reports '" + stat.result$ + "'." + newline$ + "Engine used: " + pythonScript$ + newline$ + "Replace that file with gestural_lineage_engine.py v2.2.0 (note: plugin_AudioTools/py is searched before this script's folder)."
     endif
     if status$ = "error"
         errTail$ = ""
@@ -2055,7 +2065,7 @@ if draw_visualization
     Select inner viewport: 0, 8, 0, 0.55
     Axes: 0, 1, 0, 1
     Colour: "Black"
-    Text: 0.5, "centre", 0.70, "half", "##Gestural Lineage Composer v2.2.0##"
+    Text: 0.5, "centre", 0.70, "half", "##Gestural Lineage Composer v2.3.0##"
     Font size: 7
     Select inner viewport: 0, 8, 0, 0.55
     Axes: 0, 1, 0, 1
@@ -2065,7 +2075,15 @@ if draw_visualization
     else
         subLine$ = replace$(origName$, "_", "-", 0) + " | " + presetName$ + if nIter > 1 then ", iteration " + string$(iterNow) + ": " + stepPreset$ else "" fi + " | " + modeLabel$ + " | strict chains | " + featLabel$ + ", " + fixed$(winEff, 2) + " s windows, " + simStr$ + " similarity"
     endif
-    Text: 0.5, "centre", 0.22, "half", subLine$
+    # too long for the page: continue on a second line
+    subW = Text width (world coordinates): subLine$
+    if subW > 0.96
+        subCut = index(subLine$, " | " + modeLabel$ + " | ")
+        Text: 0.5, "centre", 0.30, "half", left$(subLine$, subCut - 1)
+        Text: 0.5, "centre", 0.04, "half", mid$(subLine$, subCut + 3, length(subLine$))
+    else
+        Text: 0.5, "centre", 0.22, "half", subLine$
+    endif
 
     # ---- A. Acoustic trajectory ----
     yLo = 1e30
@@ -2534,13 +2552,19 @@ procedure sourceColour: .p
     .c$ = "{" + fixed$(.r, 2) + ", " + fixed$(.g, 2) + ", " + fixed$(.b, 2) + "}"
 endproc
 
-if nIter > 1 and nDone > 0 and draw_iteration_overview
-    oy = if draw_visualization then 8.75 else 0.1 fi
+overviewDrawn = (nIter > 1 and nDone > 0 and draw_iteration_overview)
+if overviewDrawn
+    oy = if draw_visualization then 8.5 else 0.1 fi
     if not draw_visualization
         Erase all
     endif
-    laneH = if nDone <= 5 then 0.34 else 0.24 fi
-    oTop = oy + 0.55
+    # below panels A-D the lanes share the height left for E (F comes under it)
+    if draw_visualization
+        laneH = min(0.34, 1.12 / (nDone + 1))
+    else
+        laneH = if nDone <= 5 then 0.34 else 0.24 fi
+    endif
+    oTop = oy + 0.5
     oBot = oTop + laneH * (nDone + 1)
     maxT = sourceDur
     selectObject: sumT
@@ -2582,13 +2606,14 @@ if nIter > 1 and nDone > 0 and draw_iteration_overview
     Font size: 6
     Select inner viewport: 0.6, 7.7, oTop, oBot
     Axes: 0, 7.1, 0, nDone + 1
+    yHead = nDone + 1 + 0.09 / laneH
     Text: 0, "left", nDone + 0.5, "half", "Source"
     Text: 5.05, "left", nDone + 0.5, "half", fixed$(sourceDur, 1)
-    Text: 5.05, "left", nDone + 1.35, "half", "s"
-    Text: 5.50, "left", nDone + 1.35, "half", "units"
-    Text: 5.90, "left", nDone + 1.35, "half", "link r"
-    Text: 6.30, "left", nDone + 1.35, "half", "first-last r"
-    Text: 6.85, "left", nDone + 1.35, "half", "source"
+    Text: 5.05, "left", yHead, "half", "s"
+    Text: 5.50, "left", yHead, "half", "units"
+    Text: 5.90, "left", yHead, "half", "link r"
+    Text: 6.30, "left", yHead, "half", "first-last r"
+    Text: 6.85, "left", yHead, "half", "source"
     for k to nDone
         yk = nDone - k + 0.5
         Text: 0, "left", yk, "half", string$(k) + "  " + itSettings$[k]
@@ -2606,7 +2631,7 @@ if nIter > 1 and nDone > 0 and draw_iteration_overview
     Axes: 0, 1, 0, 1
     Text: 0.5, "centre", 0.5, "half", "##E. Iteration overview##  colour: place of the material in the source  |  white: silence  |  last column: share of the source still used"
     Font size: 10
-    Select outer viewport: 0, 8, 0, oBot + 0.55
+    Select outer viewport: 0, 8, 0, oBot + 0.34
 endif
 
 
@@ -2845,28 +2870,204 @@ if nIter > 1
         appendInfoLine: "Stopped early: ", stopReason$
     endif
     appendInfoLine: "Tables: ", sourceName$, "_", seriesTag$, "_iterations, ", sourceName$, "_", seriesTag$, "_trace", if timing = 6 then " (trace of the last iteration: compact layout)" else "" fi
-    if not keep_intermediate_Sounds
-        for k to nDone - 1
-            removeObject: itSound[k]
-        endfor
-    endif
     if nDone = 0
         removeObject: sumT, traceT
     endif
 endif
 
-if nVer > 0
-    if play_result
-        # one after another
-        for iV to nVer
-            selectObject: verId#[iV]
-            Play
-        endfor
-    endif
-    selectObject: verId#[1]
-    for iV from 2 to nVer
-        plusObject: verId#[iV]
+# Assemble the completed reconstructions in chronological iteration order.
+# Include the final layouts once each (the first is already the final iteration).
+# Do this before optionally deleting the intermediate Sounds. No extra fades,
+# overlaps, silence or normalization: preserve each completed Sound as made.
+seriesSound = 0
+nSeries = 0
+layoutLab$[1] = "Compact"
+layoutLab$[2] = "Original timing"
+layoutLab$[3] = "Expanded"
+layoutLab$[4] = "Rearticulated"
+if nIter > 1 and nDone > 0
+    for k to nDone - 1
+        nSeries = nSeries + 1
+        seriesIds[nSeries] = itSound[k]
+        secIter[nSeries] = k
+        secLayout[nSeries] = 0
     endfor
+endif
+for iV to nVer
+    nSeries = nSeries + 1
+    seriesIds[nSeries] = verId#[iV]
+    secIter[nSeries] = iterNow
+    secLayout[nSeries] = if nVer = 4 then iV else 0 fi
+endfor
+for k to nSeries
+    selectObject: seriesIds[k]
+    secN[k] = Get number of samples
+    secLab$[k] = "I" + if secIter[k] < 10 then "0" else "" fi + string$(secIter[k])
+    if secLayout[k] > 0
+        secLab$[k] = secLab$[k] + " " + layoutLab$[secLayout[k]]
+    endif
+endfor
+if nSeries > 1
+    selectObject: seriesIds[1]
+    for k from 2 to nSeries
+        plusObject: seriesIds[k]
+    endfor
+    seriesSound = Concatenate
+    if nIter > 1
+        Rename: sourceName$ + "_" + seriesTag$ + "_Concatenated"
+    else
+        Rename: sourceName$ + "_GLC_Concatenated"
+    endif
+    seriesDur = Get total duration
+    appendInfoLine: "Concatenated result: ", selected$("Sound"), " | ", nSeries, " Sounds | ", fixed$(seriesDur, 3), " s"
+elsif nSeries = 1
+    seriesSound = seriesIds[1]
+endif
+if seriesSound > 0
+    # where every section lies: counted in samples of the Sound itself
+    selectObject: seriesSound
+    seriesStart = Get start time
+    seriesEnd = Get end time
+    seriesDur = seriesEnd - seriesStart
+    seriesDx = Get sampling period
+    secT1[0] = seriesStart
+    for k to nSeries
+        secT0[k] = secT1[k - 1]
+        secT1[k] = secT0[k] + secN[k] * seriesDx
+    endfor
+endif
+
+# ---- F. complete composition: the waveform of the Sound that is played ----
+# Sections are placed by their numbers of samples in the concatenated Sound.
+# Channels are drawn over each other on one axis; the Sound is not changed.
+procedure sectionColour: .k, .layout
+    .m = ((.k - 1) mod 10) + 1
+    .r# = { 0.85, 0.99, 0.85, 0.92, 0.97, 0.82, 0.98, 0.89, 0.90, 0.94 }
+    .g# = { 0.90, 0.90, 0.95, 0.87, 0.94, 0.94, 0.87, 0.93, 0.90, 0.88 }
+    .b# = { 0.98, 0.82, 0.87, 0.95, 0.80, 0.95, 0.89, 0.78, 0.90, 0.81 }
+    # the four layouts of one iteration: one hue, growing deeper
+    .w = if .layout = 0 then 1 else 0.4 + 0.45 * .layout fi
+    .c$ = "{" + fixed$(1 - .w * (1 - .r#[.m]), 3) + ", " + fixed$(1 - .w * (1 - .g#[.m]), 3) + ", " + fixed$(1 - .w * (1 - .b#[.m]), 3) + "}"
+endproc
+
+if seriesSound > 0 and nRows > 0 and (nIter = 1 or nDone > 0) and (draw_visualization or overviewDrawn)
+    if overviewDrawn
+        fy = oBot + 0.34
+    elsif draw_visualization
+        fy = 8.55
+    else
+        fy = 0.1
+        Erase all
+    endif
+    fLab = fy + 0.18
+    fTop = fLab + 0.27
+    fBot = fTop + if overviewDrawn and draw_visualization then 0.74 else 0.95 fi
+    # peak over all channels (one Sound per channel, removed after drawing)
+    fPk = 1e-6
+    for ch to nChannels
+        selectObject: seriesSound
+        if nChannels > 1
+            fCh[ch] = Extract one channel: ch
+        else
+            fCh[ch] = Copy: "glc_viz"
+        endif
+        chPk = Get absolute extremum: 0, 0, "none"
+        fPk = max(fPk, chPk)
+    endfor
+    fPk = 1.1 * fPk
+    Solid line
+    Line width: 1
+    Font size: 7
+    Select inner viewport: 0.6, 7.7, fTop, fBot
+    Axes: seriesStart, seriesEnd, -fPk, fPk
+    for k to nSeries
+        @sectionColour: secIter[k], secLayout[k]
+        Paint rectangle: sectionColour.c$, secT0[k], secT1[k], -fPk, fPk
+    endfor
+    Colour: "{0.20, 0.20, 0.25}"
+    for ch to nChannels
+        Select inner viewport: 0.6, 7.7, fTop, fBot
+        selectObject: fCh[ch]
+        Draw: 0, 0, -fPk, fPk, "no", "Curve"
+        removeObject: fCh[ch]
+    endfor
+    Select inner viewport: 0.6, 7.7, fTop, fBot
+    Axes: seriesStart, seriesEnd, -fPk, fPk
+    for k from 2 to nSeries
+        # solid: next iteration; dashed: next layout of the same iteration
+        Colour: "{0.75, 0.15, 0.15}"
+        if secIter[k] = secIter[k - 1]
+            Dashed line
+        endif
+        Draw line: secT0[k], -fPk, secT0[k], fPk
+        Solid line
+    endfor
+    Colour: "Black"
+    Draw inner box
+    @niceStep: seriesDur, 8
+    Marks bottom every: 1, niceStep.result, "yes", "yes", "no"
+    Text bottom: "yes", "Time in the complete composition (s)"
+    # labels: name and duration above each section; where sections are narrow
+    # the labels are moved apart and a line leads to the section
+    Font size: 6
+    Select inner viewport: 0.6, 7.7, fLab, fTop
+    Axes: 0, 7.1, 0, 1
+    fGap = 0.06
+    for k to nSeries
+        secDur$[k] = fixed$(secT1[k] - secT0[k], if secT1[k] - secT0[k] < 9.95 then 2 else 1 fi) + " s"
+        fW1 = Text width (world coordinates): secLab$[k]
+        fW2 = Text width (world coordinates): secDur$[k]
+        labW[k] = max(fW1, fW2) + fGap
+        secX[k] = 7.1 * ((secT0[k] + secT1[k]) / 2 - seriesStart) / seriesDur
+        labX[k] = max(secX[k], labW[k] / 2)
+        if k > 1
+            labX[k] = max(labX[k], labX[k - 1] + (labW[k - 1] + labW[k]) / 2)
+        endif
+    endfor
+    fRight = 7.1
+    for q to nSeries
+        k = nSeries + 1 - q
+        labX[k] = min(labX[k], fRight - labW[k] / 2)
+        fRight = labX[k] - labW[k] / 2
+    endfor
+    for k to nSeries
+        Colour: "{0.15, 0.15, 0.20}"
+        Text: labX[k], "centre", 0.80, "half", secLab$[k]
+        Colour: "{0.40, 0.40, 0.45}"
+        Text: labX[k], "centre", 0.42, "half", secDur$[k]
+        Draw line: labX[k], 0.20, secX[k], 0
+    endfor
+    Colour: "Black"
+    Font size: 7
+    Select inner viewport: 0.6, 7.7, fy, fLab
+    Axes: 0, 1, 0, 1
+    fHead$ = "##F. Complete composition" + if nIter > 1 then ": iterative development" else "" fi + "##  "
+    if nSeries = 1
+        fHead$ = fHead$ + "one Sound"
+    else
+        fHead$ = fHead$ + string$(nSeries) + " Sounds joined in order"
+    endif
+    fHead$ = fHead$ + "  |  total " + fixed$(seriesDur, 2) + " s"
+    if nChannels > 1
+        fHead$ = fHead$ + "  |  " + string$(nChannels) + " channels overlaid"
+    endif
+    Text: 0.5, "centre", 0.5, "half", fHead$
+    Font size: 10
+    Select outer viewport: 0, 8, 0, fBot + 0.35
+endif
+
+if nIter > 1 and not keep_intermediate_Sounds
+    for k to nDone - 1
+        removeObject: itSound[k]
+    endfor
+endif
+
+# Play only once, after all completed Sounds have been assembled.
+if seriesSound > 0
+    selectObject: seriesSound
+    if play_result
+        Play
+    endif
 else
     selectObject: origSound
 endif
