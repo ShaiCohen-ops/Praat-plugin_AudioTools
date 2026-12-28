@@ -3,1145 +3,1110 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 1.5 (2026) - VAE gradient + pitch/energy/phase correctness
-#
-# Changelog v1.5:
-#   - Paired with Python v1.5: corrected VAE log-variance gradients; pitch-aware
-#     duration scaling; plan energy preserved under RMS/loudness normalization;
-#     phase-safe anti-phase fallback; phase-safe dual-mono output; FLOAT WAV.
-#   - Latent plot uses world-coordinate markers (not Paint circle (mm)).
-#   - Summary exposes RMS target, plan mean energy, mono strategy and stereo mode.
-#   - Auto-plan anchor strategy "last" now targets the last pre-return point
-#     instead of i-1 on every return step.
-#
-# Changelog v1.4:
-#   - Navigation: drift and settle steps now move even when temperature=0.
-#     Previously the drift direction came only from accumulated velocity,
-#     which started at zero and was kicked into motion solely by the
-#     temperature noise - so at low/zero temperature the walk froze in
-#     place and step_size did nothing. A unit drift direction is now seeded
-#     whenever velocity is ~0, so step_size controls drift DISTANCE and
-#     temperature controls added WANDER (the two are decoupled). Verified by
-#     sweeping the live engine: step_size now produces monotonically growing
-#     latent travel at temperature=0. return_strength's homing behavior is
-#     unchanged (already correct and monotonic).
-#   - Synced the version string across header, form title, and banner.
-#
-# Changelog v1.3:
-#   - Viz: title/subtitle split into separate viewport bands (subtitle was
-#     at y=-1.2, rendering over the input waveform).
-#   - Python engine: fixed segment crossfade in execute_nav_plan that
-#     placed the faded-in head adjacent to (not overlapping) the faded-out
-#     tail, dipping to silence at every step junction. Now a proper
-#     equal-power overlap-add.
+# Version: 2.1 (2026)
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
+#
+# Needs: latent_barycentric.py v2.1 (in the plugin's py folder, or next to
+#        this script), Python 3 with numpy, scipy and soundfile. Praat 6.3+.
 #
 # Description:
 #   Latent Barycentric Mutation
 #
-#   Trains a VAE on-the-fly from event-level audio patches,
-#   then navigates the latent space according to a navigation plan.
-#   At each step K nearest-neighbor events are found and their
-#   waveforms are mixed with barycentric (inverse-distance) weights.
+#   Learns a small map of ONE recording and composes a new sequence from a
+#   path through that map. No external training material is used.
 #
-#   The navigation plan can be:
-#   (a) Loaded from an external CSV (e.g. the AI-generated latent_nav_plan.csv)
-#   (b) Generated internally by Python from the form controls below
+#     Sound -> events -> similarities -> VAE -> latent space
+#           -> path -> neighbouring events and their weights -> new Sound
 #
-#   Navigation plan modes:
-#   - drift:   coherent small steps, low temperature
-#   - mutate:  large exploratory steps, high temperature
-#   - return:  gravitational pull back to an anchor region
-#   - settle:  cool-down, converge to stability (external CSV only)
-#   - cycle:   auto preset that sequences drift → mutate → return
+#   The VAE only learns the relations between the events. What sounds is
+#   always the original material; the decoder is never used for synthesis.
+#
+#   Latent space    what counts as similar: spectrum, development in time,
+#                   energy gesture, pitch and noise, or a mixture.
+#   Navigation      how the path moves between the events. Step size 1 is the
+#                   typical distance between neighbouring events.
+#   Weight sharpness  0 = equal fusion, about 2 = one leading event with
+#                   audible companions, 6 or more = single identities.
+#   Rendering       how the weighted events become sound.
+#   Duration mode   Fixed: the given duration, divided between the steps.
+#                   Emergent: the steps and events decide the duration.
+#                   Time-scaled: the emergent form with every onset and every
+#                   event length multiplied by one factor, so that it lasts the
+#                   given duration. The finished mix itself is not stretched.
+#
+#   One stereo Sound is created. Both channels are equal, except with
+#   Spatial distribution. A stereo source is analysed and used as mono.
+#
+# What some controls do in detail:
+#   Step size       drift, exploration, repulsion: distance per step (the last
+#                   two move twice as far). Mutation: size of the leap. Orbit:
+#                   angle per step. Attraction, return, settle and journey are
+#                   paced by the length of their phase; there it only scales
+#                   Wander. 0 = no movement in the first five.
+#   Reach           multiplies the position of the events seen from the centre
+#                   of the space: above 1 the path passes outside the material,
+#                   below 1 nearer to the centre. It is not a distance per step.
+#   Memory          above 0 avoids heard events. A return, an attraction and a
+#                   settling let this fade, so that the goal itself is heard.
+#   Minimum event   smallest distance between two cuts. A shorter sound that
+#                   stands alone stays one event; below 0.03 s it is left out.
+#   Event fit       Morphological crossfade and Spectral fusion need equal
+#                   lengths and always stretch (phase vocoder). The Info window
+#                   states what was done and by which factors.
+#
+# External plan (CSV), one row per step. Only "mode" is required:
+#   mode (drift explore mutate attract repel return orbit settle journey),
+#   relative_time, step_size, temperature, k_neighbors, return_anchor
+#   (-1 = centre, n = position of step n), return_strength,
+#   segment_duration_scale, segment_energy_scale,
+#   and new: weight_sharpness, memory, target_event (from 1).
+#   relative_time (first 0, then rising, at most 1) sets the onsets in Fixed duration; the
+#   other duration modes ignore it. Plans of v1.5 load, but step_size is now
+#   measured in neighbour distances.
+#
+# Changelog v2.1:
+#   - Temporal interleaving no longer clicks when a short event repeats.
+#   - A return brings back the sound of the anchor, not only its place.
+#   - Exploration and repulsion cross wide gaps between tight families.
+#   - Weight sharpness 0 can be chosen in the main form (-1 = preset).
+#   - Pitch floor and ceiling can be set (Edit parameters, page 2).
+#   - Selected and heard events, latent weight and energy share are separate;
+#     length changes by the phase vocoder are reported.
+#   - Step size 0 and Wander 0 are really zero in every mode.
+#   - The unused intensity analysis was removed.
+#
+# Changelog v2.0:
+#   This version replaces the behaviour of v1.5; results differ, also for the
+#   presets that kept their names. The form changed, so old runScript: calls
+#   need new arguments.
+#   - Events begin at onsets instead of at intensity peaks.
+#   - The whole event is learned; the pitch and harmonicity measured by
+#     Praat take part in the Gestural and Harmonic spaces.
+#   - The path stays in contact with the material and remembers what was heard.
+#   - Weights have an audible range and may change over the piece.
+#   - Number of steps and duration no longer force a hidden time compression.
+#   - Seven rendering strategies, eleven new presets.
+#   - Fixed: Sounds that do not start at 0 s; a silent or cancelling channel;
+#     peaks above 1.0; paths with spaces; fixed temporary file names;
+#     very short Sounds; overlapping text in the figure.
+#   - "loudness (RMS proxy)" was removed: it was identical to RMS.
 #
 # Citation:
 #   Cohen, S. (2026). Praat AudioTools: An Offline Analysis-Resynthesis
 #   Toolkit for Experimental Composition.
 #   https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
-#
 # ============================================================
 
-# ---- INPUT CHECK ----
-if numberOfSelected("Sound") <> 1
-    exitScript: "Please select exactly one Sound object."
-endif
-
-sound = selected("Sound")
-soundName$ = selected$("Sound")
-
-# ---- OS-Specific Python Discovery ----
-if macintosh
-    if fileReadable("/opt/homebrew/bin/python3")
-        pythonCmd$ = "/opt/homebrew/bin/python3"
-    elsif fileReadable("/Library/Frameworks/Python.framework/Versions/3.14/bin/python3")
-        pythonCmd$ = "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3"
-    elsif fileReadable("/usr/local/bin/python3")
-        pythonCmd$ = "/usr/local/bin/python3"
-    else
-        pythonCmd$ = "python3"
-    endif
-elsif windows
-    pythonCmd$ = "python"
-else
-    pythonCmd$ = "python3"
-endif
-
-# ---- PATHS ----
-pluginDir$    = preferencesDirectory$ + "/plugin_AudioTools/"
-pythonScript$ = pluginDir$ + "py/latent_barycentric.py"
-navPlanCSV$   = pluginDir$ + "py/latent_nav_plan.csv"
-
-if not fileReadable(pythonScript$)
-    pythonScript$ = defaultDirectory$ + "/latent_barycentric.py"
-endif
-
-if not fileReadable(navPlanCSV$)
-    navPlanCSV$ = defaultDirectory$ + "/latent_nav_plan.csv"
-endif
-
-if not fileReadable(pythonScript$)
-    exitScript: "Cannot find Python script: latent_barycentric.py" + newline$
-        ... + "Expected at: " + pluginDir$ + "py/" + newline$
-        ... + "or next to this script."
-endif
-
-tempPlanCSV$ = temporaryDirectory$ + "/temp_latbary_plan_placeholder.csv"
-tempInput$   = temporaryDirectory$ + "/temp_latbary_input.wav"
-tempCSV$     = temporaryDirectory$ + "/temp_latbary_events.csv"
-tempOutput$  = temporaryDirectory$ + "/temp_latbary_output.wav"
-tempStats$   = temporaryDirectory$ + "/temp_latbary_stats.txt"
-probeMarker$ = temporaryDirectory$ + "/temp_latbary_probe.ok"
-
-# Replace backslashes for the Python inline probe
-probeMarkerJ$ = replace_regex$(probeMarker$, "\\", "/", 0)
-
-# ---- CLEANUP PROCEDURE ----
-procedure cleanUpTempFiles
-    if fileReadable(tempPlanCSV$)
-        deleteFile: tempPlanCSV$
-    endif
-    if fileReadable(tempInput$)
-        deleteFile: tempInput$
-    endif
-    if fileReadable(tempCSV$)
-        deleteFile: tempCSV$
-    endif
-    if fileReadable(tempOutput$)
-        deleteFile: tempOutput$
-    endif
-    if fileReadable(tempStats$)
-        deleteFile: tempStats$
-    endif
-    if fileReadable(probeMarker$)
-        deleteFile: probeMarker$
-    endif
-endproc
-
-@cleanUpTempFiles
-
-# ---- FORM ----
-form Latent Barycentric Mutation v1.5
-    # ── Core settings ─────────────────────────────────────────────────────
+form Latent Barycentric Mutation v2.1
     optionmenu Preset: 1
         option Custom
         option Gentle drift
         option Full mutation arc
         option Return focus
         option Slow settle
-    integer Latent_size 8
+        option Morphological drift
+        option Identity dissolution
+        option Identity reconstruction
+        option Distant relatives
+        option Latent counterpoint
+        option Memory and return
+        option Continuous mutation
+        option Attractor fields
+        option Emergent form
+        option Spectral journey
+        option Gestural journey
+    optionmenu Navigation: 1
+        option From preset
+        option Cycle (drift, mutation, return, settle)
+        option Local drift
+        option Exploration
+        option Mutation
+        option Attraction
+        option Repulsion
+        option Return
+        option Orbit
+        option Settle
+        option Morphological journey
+        option External plan (CSV)
+    optionmenu Latent_space: 1
+        option From preset
+        option Spectral
+        option Morphological
+        option Gestural
+        option Harmonic
+        option Hybrid
+    optionmenu Rendering: 1
+        option From preset
+        option Waveform fusion
+        option Dominant event
+        option Temporal interleaving
+        option Morphological crossfade
+        option Staggered layers
+        option Spatial distribution
+        option Spectral fusion
+    optionmenu Duration_mode: 1
+        option From preset
+        option Fixed duration
+        option Emergent duration
+        option Time-scaled composition
     real Duration_(0_=_original) 0
-    integer Seed 42
+    integer Number_of_steps_(0_=_automatic) 0
+    real Weight_sharpness_(-1_=_preset) -1
+    integer Random_seed_(0_=_new) 42
+    boolean Edit_parameters 0
     boolean Draw_visualization 1
     boolean Play_result 1
-    # ── Plan Generator ────────────────────────────────────────────────────
-    comment ── Plan source ──────────────────────────────────────────────
-    optionmenu Plan_source: 2
-        option External CSV (latent_nav_plan.csv)
-        option Auto-generate
-    comment ── Generator controls (used when Auto-generate is selected) ──
-    optionmenu Plan_mode_preset: 4
-        option drift
-        option mutate
-        option return
-        option cycle
-    integer Plan_steps 60
-    real Plan_step_size 0.35
-    real Plan_temperature 0.40
-    integer Plan_k_neighbors 4
-    real Plan_return_strength 0.65
-    optionmenu Plan_anchor_strategy: 1
-        option center
-        option step0
-        option last
-        option periodic
-    integer Plan_anchor_period 15
-    real Plan_dur_scale 1.0
-    real Plan_dur_jitter 0.0
-    real Plan_eng_scale 1.0
-    real Plan_eng_jitter 0.0
-    comment ── Output level ─────────────────────────────────────────────
-    optionmenu Normalize_mode: 3
-        option none
-        option peak
-        option rms
-        option loudness (RMS proxy)
-    comment ── Pitch preservation ──────────────────────────────────────
-    optionmenu Pitch_mode: 2
-        option off
-        option preserve_f0
-        option preserve_spectral_envelope
 endform
 
-# ---- PRESET APPLICATION (core settings) ----
-# Each preset configures the NAVIGATION cluster to match its name, not just
-# latent_size. (Previously presets set only latent_size, so GentleDrift and
-# SlowSettle were identical and FullMutationArc/ReturnFocus never actually
-# set mutate/return mode.)
-if preset = 2
-    # GentleDrift - small coherent steps, weak anchoring, low jitter
-    latent_size = 6
-    plan_mode_preset = 1
-    plan_return_strength = 0.2
-    plan_k_neighbors = 4
-    plan_anchor_strategy = 1
-    plan_dur_jitter = 0.0
-    plan_eng_jitter = 0.05
-    presetName$ = "GentleDrift"
-elsif preset = 3
-    # FullMutationArc - a full arc: drift -> mutate -> return (cycle mode),
-    # wider neighbourhood, more jitter for an evolving trajectory
-    latent_size = 10
-    plan_mode_preset = 4
-    plan_return_strength = 0.6
-    plan_k_neighbors = 6
-    plan_anchor_strategy = 4
-    plan_dur_jitter = 0.15
-    plan_eng_jitter = 0.2
-    presetName$ = "FullMutationArc"
-elsif preset = 4
-    # ReturnFocus - pull strongly back toward the opening identity (step0),
-    # high return strength, tight neighbourhood
-    latent_size = 8
-    plan_mode_preset = 3
-    plan_return_strength = 0.85
-    plan_k_neighbors = 3
-    plan_anchor_strategy = 2
-    plan_dur_jitter = 0.0
-    plan_eng_jitter = 0.0
-    presetName$ = "ReturnFocus"
-elsif preset = 5
-    # SlowSettle - a gentle, gradual settling toward a periodic anchor.
-    # NOTE: must use RETURN mode, not drift - the engine zeroes
-    # return_strength in every non-return mode, so "drift + return pull"
-    # would be identical to GentleDrift. Return mode with a low strength and
-    # a periodic anchor gives a slow, repeated settling distinct from the
-    # hard pull of ReturnFocus.
-    latent_size = 6
-    plan_mode_preset = 3
-    plan_return_strength = 0.4
-    plan_k_neighbors = 4
-    plan_anchor_strategy = 4
-    plan_anchor_period = 10
-    plan_dur_jitter = 0.0
-    plan_eng_jitter = 0.0
-    presetName$ = "SlowSettle"
+# ---- INPUT CHECK ----
+if numberOfSelected ("Sound") <> 1 or numberOfSelected () <> 1
+    exitScript: "Please select exactly one Sound object."
+endif
+sound = selected ("Sound")
+soundName$ = selected$ ("Sound")
+sourceStart = Get start time
+dur = Get total duration
+sr = Get sampling frequency
+nChannels = Get number of channels
+if dur < 0.15
+    exitScript: "The Sound is too short: at least 0.15 s is needed."
+endif
+if duration < 0 or number_of_steps < 0 or random_seed < 0
+    exitScript: "Duration, number of steps and seed cannot be negative."
+endif
+if number_of_steps > 1000
+    exitScript: "At most 1000 steps are possible."
+endif
+
+navName$# = { "cycle", "drift", "explore", "mutate", "attract", "repel", "return", "orbit", "settle", "journey", "external" }
+navLabel$# = { "Cycle", "Local drift", "Exploration", "Mutation", "Attraction", "Repulsion", "Return", "Orbit", "Settle", "Morphological journey", "External plan" }
+spaceName$# = { "spectral", "morphological", "gestural", "harmonic", "hybrid" }
+renderName$# = { "fusion", "dominant", "interleave", "crossfade", "stagger", "spatial", "spectral" }
+renderLabel$# = { "Waveform fusion", "Dominant event", "Temporal interleaving", "Morphological crossfade", "Staggered layers", "Spatial distribution", "Spectral fusion" }
+durName$# = { "fixed", "emergent", "scaled" }
+durLabel$# = { "Fixed duration", "Emergent duration", "Time-scaled composition" }
+segName$# = { "onsets", "regions", "grid" }
+anchorName$# = { "opening", "centre", "event", "families", "periodic" }
+neighbourName$# = { "nearest", "families" }
+methodName$# = { "distance", "convex" }
+fitName$# = { "cut", "stretch", "resample" }
+levelName$# = { "none", "peak", "rms" }
+presetName$# = { "Custom", "Gentle drift", "Full mutation arc", "Return focus", "Slow settle", "Morphological drift", "Identity dissolution", "Identity reconstruction", "Distant relatives", "Latent counterpoint", "Memory and return", "Continuous mutation", "Attractor fields", "Emergent form", "Spectral journey", "Gestural journey" }
+
+@presetValues
+
+# The menus of the main form have priority over the preset.
+if navigation > 1
+    nav = navigation - 1
+endif
+if latent_space > 1
+    space = latent_space - 1
+endif
+if rendering > 1
+    render = rendering - 1
+endif
+if duration_mode > 1
+    durMode = duration_mode - 1
+endif
+if weight_sharpness >= 0
+    sharp$ = string$ (weight_sharpness)
+endif
+
+if edit_parameters
+    @editWindow
+endif
+@checkValues
+
+if random_seed = 0
+    seed = randomInteger (1, 999999)
 else
-    presetName$ = "Custom"
+    seed = random_seed
 endif
 
-if latent_size < 2
-    latent_size = 2
+# ---- FILES ----
+@findPython
+pluginPy$ = preferencesDirectory$ + "/plugin_AudioTools/py/"
+engine$ = pluginPy$ + "latent_barycentric.py"
+if not fileReadable (engine$)
+    engine$ = defaultDirectory$ + "/latent_barycentric.py"
 endif
-if latent_size > 32
-    latent_size = 32
+if not fileReadable (engine$)
+    exitScript: "Cannot find latent_barycentric.py. Expected in " + pluginPy$ + " or next to this script."
 endif
-
-# ---- MAP FORM OPTION-MENUS TO STRING VALUES ----
-if plan_source = 1
-    planSourceStr$ = "external_csv"
-else
-    planSourceStr$ = "auto_generate"
-endif
-
-if plan_mode_preset = 1
-    planModeStr$ = "drift"
-elsif plan_mode_preset = 2
-    planModeStr$ = "mutate"
-elsif plan_mode_preset = 3
-    planModeStr$ = "return"
-else
-    planModeStr$ = "cycle"
-endif
-
-if plan_anchor_strategy = 1
-    planAnchorStr$ = "center"
-elsif plan_anchor_strategy = 2
-    planAnchorStr$ = "step0"
-elsif plan_anchor_strategy = 3
-    planAnchorStr$ = "last"
-else
-    planAnchorStr$ = "periodic"
-endif
-
-if normalize_mode = 1
-    normModeStr$ = "none"
-elsif normalize_mode = 2
-    normModeStr$ = "peak"
-elsif normalize_mode = 3
-    normModeStr$ = "rms"
-else
-    normModeStr$ = "loudness"
-endif
-
-if pitch_mode = 1
-    pitchModeStr$ = "off"
-elsif pitch_mode = 2
-    pitchModeStr$ = "preserve_f0"
-else
-    pitchModeStr$ = "preserve_spectral_envelope"
-endif
-
-# ---- EXTERNAL CSV CHECK ----
-if plan_source = 1
-    if not fileReadable(navPlanCSV$)
-        exitScript: "Cannot find navigation plan: " + navPlanCSV$ + newline$ + "Expected: " + navPlanCSV$ + newline$ + "Tip: switch Plan source to Auto-generate to skip this file."
+planFile$ = ""
+if navName$# [nav] = "external"
+    planFile$ = plan_file$
+    if planFile$ = ""
+        planFile$ = pluginPy$ + "latent_nav_plan.csv"
+        if not fileReadable (planFile$)
+            planFile$ = defaultDirectory$ + "/latent_nav_plan.csv"
+        endif
+    endif
+    if not fileReadable (planFile$)
+        exitScript: "Cannot find the navigation plan: " + planFile$
     endif
 endif
 
-# ---- CLAMP GENERATOR VALUES ----
-if plan_steps < 4
-    plan_steps = 4
+# Praat 7 asks for permission before a script may write files or start Python.
+if praatVersion >= 7000
+    trusted = askForTrust ()
+    if not trusted
+        exitScript: "This script needs permission to write temporary files and to start Python."
+    endif
 endif
-if plan_steps > 500
-    plan_steps = 500
-endif
-if plan_step_size < 0
-    plan_step_size = 0
-endif
-if plan_step_size > 1
-    plan_step_size = 1
-endif
-if plan_temperature < 0
-    plan_temperature = 0
-endif
-if plan_temperature > 1
-    plan_temperature = 1
-endif
-if plan_k_neighbors < 2
-    plan_k_neighbors = 2
-endif
-if plan_k_neighbors > 8
-    plan_k_neighbors = 8
-endif
-if plan_return_strength < 0
-    plan_return_strength = 0
-endif
-if plan_return_strength > 1
-    plan_return_strength = 1
-endif
-if plan_anchor_period < 1
-    plan_anchor_period = 1
-endif
-if plan_dur_scale < 0.25
-    plan_dur_scale = 0.25
-endif
-if plan_dur_scale > 4.0
-    plan_dur_scale = 4.0
-endif
-if plan_dur_jitter < 0
-    plan_dur_jitter = 0
-endif
-if plan_eng_scale < 0.1
-    plan_eng_scale = 0.1
-endif
-if plan_eng_scale > 3.0
-    plan_eng_scale = 3.0
-endif
-if plan_eng_jitter < 0
-    plan_eng_jitter = 0
-endif
+
+# Every run has its own file names, so runs cannot read each other's files.
+repeat
+    tag$ = string$ (randomInteger (100000, 999999)) + string$ (randomInteger (100000, 999999))
+    base$ = temporaryDirectory$ + "/temp_latbary_" + tag$ + "_"
+until not fileReadable (base$ + "settings.txt")
+tInput$ = base$ + "input.wav"
+tFrames$ = base$ + "frames.csv"
+tOutput$ = base$ + "output.wav"
+tStats$ = base$ + "stats.txt"
+tStatus$ = base$ + "status.txt"
+tEvents$ = base$ + "events.csv"
+tSteps$ = base$ + "steps.csv"
+tWeights$ = base$ + "weights.csv"
+tSettings$ = base$ + "settings.txt"
 
 # ---- INFO ----
-clearinfo
-writeInfoLine:  "=== Latent Barycentric Mutation v1.5 ==="
-appendInfoLine: "Input: ", soundName$
-appendInfoLine: "Preset: ", presetName$
-appendInfoLine: ""
-appendInfoLine: "Latent size:  ", latent_size
-appendInfoLine: "Duration:     ", if duration > 0 then fixed$(duration, 1) else "original" fi
+writeInfoLine: "=== Latent Barycentric Mutation v2.1 ==="
+appendInfoLine: "Input:        ", soundName$, "  (", fixed$ (dur, 2), " s, ", sr, " Hz, ", nChannels, " ch)"
+appendInfoLine: "Preset:       ", presetName$# [preset]
+appendInfoLine: "Latent space: ", spaceName$# [space], ", ", latent_size, " dimensions"
+appendInfoLine: "Navigation:   ", navLabel$# [nav]
+appendInfoLine: "Rendering:    ", renderLabel$# [render]
+appendInfoLine: "Duration:     ", durLabel$# [durMode]
 appendInfoLine: "Seed:         ", seed
 appendInfoLine: ""
-appendInfoLine: "Plan source:  ", planSourceStr$
-if plan_source = 2
-    appendInfoLine: "Mode preset:  ", planModeStr$
-    appendInfoLine: "Steps:        ", plan_steps
-    appendInfoLine: "Step size:    ", fixed$(plan_step_size, 3)
-    appendInfoLine: "Temperature:  ", fixed$(plan_temperature, 3)
-    appendInfoLine: "K neighbors:  ", plan_k_neighbors
-    appendInfoLine: "Ret strength: ", fixed$(plan_return_strength, 3)
-    appendInfoLine: "Anchor strat: ", planAnchorStr$
-    if plan_anchor_strategy = 4
-        appendInfoLine: "Anchor period:", plan_anchor_period
+
+# ============================================================
+# 1. Analysis in Praat
+# ============================================================
+appendInfoLine: "[1/3] Analysing pitch and harmonicity..."
+@prepareMono
+@exportFrames
+@writeSettings
+
+# ============================================================
+# 2. Python: events, latent space, path, sound
+# ============================================================
+appendInfoLine: "[2/3] Learning the space and composing..."
+runSystem_nocheck: pythonCmd$, " """, engine$, """ --args-file """, tSettings$, """"
+
+status$ = ""
+if fileReadable (tStatus$)
+    status$ = readFile$ (tStatus$)
+endif
+if left$ (status$, 2) <> "OK" or not fileReadable (tOutput$)
+    @cleanUp
+    selectObject: sound
+    if status$ = ""
+        exitScript: "Python did not run. Command used: ", pythonCmd$, newline$, "Install Python 3, then: pip install numpy scipy soundfile"
     endif
-    appendInfoLine: "Dur scale:    ", fixed$(plan_dur_scale, 3), "  jitter: ", fixed$(plan_dur_jitter, 3)
-    appendInfoLine: "Eng scale:    ", fixed$(plan_eng_scale, 3), "  jitter: ", fixed$(plan_eng_jitter, 3)
-endif
-appendInfoLine: ""
-
-# ---- CAPTURE ORIGINAL STATS ----
-selectObject: sound
-dur       = Get total duration
-sr        = Get sampling frequency
-nChannels = Get number of channels
-rms_orig  = Get root-mean-square: 0, 0
-
-if duration <= 0
-    duration = dur
+    exitScript: "The Python engine stopped.", newline$, status$
 endif
 
-appendInfoLine: "Duration: ", fixed$(dur, 2), " s | SR: ", sr, " Hz | Channels: ", nChannels
-appendInfoLine: ""
-
-# ===========================================================================
-# Stage 1 — Detect Python Dependencies
-# ===========================================================================
-appendInfoLine: "[1/5] Detecting Python dependencies..."
-
-probeCmd$ = pythonCmd$ + " -c ""import numpy, scipy, soundfile; open('""" + probeMarkerJ$ + """', 'w').write('ok')"""
-runSystem_nocheck: probeCmd$
-
-if not fileReadable(probeMarker$)
-    @cleanUpTempFiles
-    exitScript: "Python not found or dependencies missing." + newline$ + "Please install: pip install numpy scipy soundfile"
-endif
-
-deleteFile: probeMarker$
-appendInfoLine: "  Python found: ", pythonCmd$
-
-# ===========================================================================
-# Stage 2 — Event Segmentation
-# ===========================================================================
-appendInfoLine: "[2/5] Segmenting events..."
-
-minEventDur = 0.200
-maxEventDur = 3.000
-
-selectObject: sound
-if nChannels > 1
-    Extract one channel: 1
-    analysisMono = selected("Sound")
-else
-    Copy: "analysisMono"
-    analysisMono = selected("Sound")
-endif
-
-selectObject: analysisMono
-pitchObj = To Pitch: 0.01, 75, 600
-
-selectObject: analysisMono
-harmObj = To Harmonicity (cc): 0.01, 75, 0.1, 1.0
-
-selectObject: analysisMono
-intObj = To Intensity: 100, 0.01, "yes"
-
-selectObject: intObj
-intMatrix = Down to Matrix
-intSound  = To Sound (slice): 1
-selectObject: intSound
-ppObj = To PointProcess (extrema): 1, "yes", "no", "Sinc70"
-
-selectObject: ppObj
-nPeaks = Get number of points
-
-bound_1 = 0
-bound_2 = dur
-iBound = 3
-for iPeak from 1 to nPeaks
-    selectObject: ppObj
-    peakT = Get time from index: iPeak
-    bound_'iBound' = peakT
-    iBound = iBound + 1
-endfor
-nBounds = iBound - 1
-
-for i from 1 to nBounds
-    for j from i + 1 to nBounds
-        if bound_'j' < bound_'i'
-            tmpVal    = bound_'i'
-            bound_'i' = bound_'j'
-            bound_'j' = tmpVal
-        endif
-    endfor
-endfor
-
-nFinal = 0
-prevT  = -1
-for i from 1 to nBounds
-    thisT = bound_'i'
-    if thisT - prevT >= minEventDur
-        nFinal = nFinal + 1
-        final_'nFinal' = thisT
-        prevT = thisT
-    endif
-endfor
-
-if nFinal > 0
-    lastFinal = final_'nFinal'
-    if dur - lastFinal > 0.050
-        nFinal = nFinal + 1
-        final_'nFinal' = dur
-    else
-        final_'nFinal' = dur
-    endif
-else
-    nFinal = 2
-    final_1 = 0
-    final_2 = dur
-endif
-
-nEvents = 0
-for i from 1 to nFinal - 1
-    evStart = final_'i'
-    iNext   = i + 1
-    evEnd   = final_'iNext'
-    evDur   = evEnd - evStart
-
-    if evDur > maxEventDur
-        nChunks  = ceiling(evDur / maxEventDur)
-        chunkDur = evDur / nChunks
-        for iChunk from 0 to nChunks - 1
-            nEvents = nEvents + 1
-            evS_'nEvents' = evStart + iChunk * chunkDur
-            if iChunk = nChunks - 1
-                evE_'nEvents' = evEnd
-            else
-                evE_'nEvents' = evStart + (iChunk + 1) * chunkDur
-            endif
-        endfor
-    elsif evDur >= minEventDur
-        nEvents = nEvents + 1
-        evS_'nEvents' = evStart
-        evE_'nEvents' = evEnd
-    endif
-endfor
-
-if nEvents < 2
-    nEvents = 1
-    evS_1 = 0
-    evE_1 = dur
-endif
-
-appendInfoLine: "  Found ", nEvents, " events"
-
-# ===========================================================================
-# Stage 3 — Extract Features + Export
-# ===========================================================================
-appendInfoLine: "[3/5] Extracting features..."
-
-Create Table with column names: "eventFeatures", nEvents, "start_time end_time label pitch_stability intensity_mean attack_slope hnr_mean"
-eventTable = selected("Table")
-
-for iEv from 1 to nEvents
-    t1   = evS_'iEv'
-    t2   = evE_'iEv'
-    tMid = (t1 + t2) / 2
-
-    selectObject: eventTable
-    Set numeric value: iEv, "start_time", t1
-    Set numeric value: iEv, "end_time",   t2
-    Set string value:  iEv, "label",      "ev" + string$(iEv)
-
-    selectObject: pitchObj
-    pMean = Get mean:               t1, t2, "Hertz"
-    pStd  = Get standard deviation: t1, t2, "Hertz"
-    if pMean = undefined or pMean = 0
-        pitchStab = 0
-    else
-        if pStd = undefined
-            pStd = 0
-        endif
-        pitchCV   = pStd / (pMean + 0.001)
-        pitchStab = 1 - min(1, pitchCV)
-        if pitchStab < 0
-            pitchStab = 0
-        endif
-    endif
-    selectObject: eventTable
-    Set numeric value: iEv, "pitch_stability", pitchStab
-
-    selectObject: intObj
-    iMean  = Get mean:             t1, t2, "energy"
-    if iMean = undefined
-        iMean = 0
-    endif
-    iStart = Get value at time: t1, "Cubic"
-    if iStart = undefined
-        iStart = 0
-    endif
-    iPeak  = Get maximum:         t1, t2, "Parabolic"
-    if iPeak = undefined
-        iPeak = iStart
-    endif
-    tPeak  = Get time of maximum: t1, t2, "Parabolic"
-    if tPeak = undefined
-        tPeak = tMid
-    endif
-    attackTime = tPeak - t1
-    if attackTime > 0.001
-        attackSlope = (iPeak - iStart) / attackTime
-    else
-        attackSlope = 0
-    endif
-    selectObject: eventTable
-    Set numeric value: iEv, "intensity_mean", iMean
-    Set numeric value: iEv, "attack_slope",   attackSlope
-
-    selectObject: harmObj
-    hMean = Get mean: t1, t2
-    if hMean = undefined
-        hMean = 0
-    endif
-    selectObject: eventTable
-    Set numeric value: iEv, "hnr_mean", hMean
-endfor
-
-appendInfoLine: "  Exporting temp files..."
-selectObject: sound
-Save as WAV file: tempInput$
-selectObject: eventTable
-Save as comma-separated file: tempCSV$
-
-removeObject: analysisMono, pitchObj, harmObj, intObj
-removeObject: intMatrix, intSound, ppObj, eventTable
-
-# ===========================================================================
-# Stage 4 — Call Python
-# ===========================================================================
-
-if plan_source = 2
-    appendInfoLine: "[4/5] Running Python engine..."
-    appendInfoLine: "  (VAE + auto-generated plan: ", planModeStr$, ", ", plan_steps, " steps, latent=", latent_size, ")"
-else
-    appendInfoLine: "[4/5] Running Python engine..."
-    appendInfoLine: "  (VAE + external nav plan, latent=", latent_size, ")"
-endif
-
-if plan_source = 2
-    navPlanArg$ = tempPlanCSV$
-else
-    navPlanArg$ = navPlanCSV$
-endif
-
-pythonCall$ = pythonCmd$ + " """ + pythonScript$ + """"
-    ... + " """ + tempInput$ + """"
-    ... + " """ + tempCSV$ + """"
-    ... + " """ + navPlanArg$ + """"
-    ... + " """ + tempOutput$ + """"
-    ... + " """ + tempStats$ + """"
-    ... + " --latent_size " + string$(latent_size)
-    ... + " --seed "        + string$(seed)
-    ... + " --duration "    + fixed$(duration, 4)
-    ... + " --cleanup"
-    ... + " --plan_source " + planSourceStr$
-    ... + " --normalize_mode " + normModeStr$
-    ... + " --pitch_mode " + pitchModeStr$
-
-if plan_source = 2
-    pythonCall$ = pythonCall$
-        ... + " --plan_steps "               + string$(plan_steps)
-        ... + " --plan_mode_preset "         + planModeStr$
-        ... + " --plan_step_size "           + fixed$(plan_step_size, 4)
-        ... + " --plan_temperature "         + fixed$(plan_temperature, 4)
-        ... + " --plan_k "                   + string$(plan_k_neighbors)
-        ... + " --plan_return_strength "     + fixed$(plan_return_strength, 4)
-        ... + " --plan_return_anchor_strategy " + planAnchorStr$
-        ... + " --plan_anchor_period "       + string$(plan_anchor_period)
-        ... + " --plan_dur_scale "           + fixed$(plan_dur_scale, 4)
-        ... + " --plan_dur_jitter "          + fixed$(plan_dur_jitter, 4)
-        ... + " --plan_eng_scale "           + fixed$(plan_eng_scale, 4)
-        ... + " --plan_eng_jitter "          + fixed$(plan_eng_jitter, 4)
-        ... + " --plan_cleanup_policy python_cleanup"
-endif
-
-# Remove any stale output/stats from a PREVIOUS run before calling Python.
-# The temp filenames are fixed, so without this a crashed run would leave
-# the old files in place and the fileReadable() check below would pass on
-# stale data - silently importing a previous result as if it were new.
-if fileReadable(tempOutput$)
-    deleteFile: tempOutput$
-endif
-if fileReadable(tempStats$)
-    deleteFile: tempStats$
-endif
-
-runSystem_nocheck: pythonCall$
-
-if not fileReadable(tempOutput$)
-    @cleanUpTempFiles
-    exitScript: "Python barycentric engine failed." + newline$ + "Check terminal for error details."
-endif
-
-# ===========================================================================
-# Stage 5 — Import Result
-# ===========================================================================
-appendInfoLine: "[5/5] Importing result..."
-
-Read from file: tempOutput$
+# ============================================================
+# 3. Result
+# ============================================================
+appendInfoLine: "[3/3] Importing the result..."
+result = Read from file: tOutput$
 Rename: soundName$ + "_bary"
-resultSound = selected("Sound")
-
-selectObject: resultSound
-rms_out = Get root-mean-square: 0, 0
-durOut  = Get total duration
-
-# ===========================================================================
-# Read Stats
-# ===========================================================================
-nEvStat$        = "?"
-nPlanSteps$     = "?"
-nExecSteps$     = "?"
-planSourceStat$ = "?"
-outDurStat$     = "?"
-normModeStat$   = "?"
-pitchModeStat$  = "?"
-rmsInputStat$   = "?"
-rmsTargetStat$  = "?"
-rmsOutputStat$  = "?"
-planEnergyMean$ = "?"
-monoStrategy$   = "?"
-stereoRender$   = "?"
-finalLoss$      = "?"
-initialLoss$    = "?"
-meanEvDur$      = "?"
-modeDrift$      = "0"
-modeMutate$     = "0"
-modeReturn$     = "0"
-modeSettle$     = "0"
-warningStat$    = ""
-
-nEvPts = 0
-nTrajPts = 0
-
-if fileReadable(tempStats$)
-    statsText$ = readFile$(tempStats$)
-
-    @parseStatLine: statsText$, "n_events="
-    nEvStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "n_plan_steps="
-    nPlanSteps$ = parseStatLine.result$
-    @parseStatLine: statsText$, "n_executed_steps="
-    nExecSteps$ = parseStatLine.result$
-    @parseStatLine: statsText$, "plan_source="
-    planSourceStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "normalize_mode="
-    normModeStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "pitch_mode="
-    pitchModeStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "rms_input="
-    rmsInputStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "rms_target="
-    rmsTargetStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "rms_output="
-    rmsOutputStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "plan_energy_mean="
-    planEnergyMean$ = parseStatLine.result$
-    @parseStatLine: statsText$, "mono_strategy="
-    monoStrategy$ = parseStatLine.result$
-    @parseStatLine: statsText$, "stereo_render="
-    stereoRender$ = parseStatLine.result$
-    @parseStatLine: statsText$, "output_duration="
-    outDurStat$ = parseStatLine.result$
-    @parseStatLine: statsText$, "final_loss="
-    finalLoss$ = parseStatLine.result$
-    @parseStatLine: statsText$, "initial_loss="
-    initialLoss$ = parseStatLine.result$
-    @parseStatLine: statsText$, "mean_event_dur="
-    meanEvDur$ = parseStatLine.result$
-    @parseStatLine: statsText$, "mode_drift_steps="
-    modeDrift$ = parseStatLine.result$
-    @parseStatLine: statsText$, "mode_mutate_steps="
-    modeMutate$ = parseStatLine.result$
-    @parseStatLine: statsText$, "mode_return_steps="
-    modeReturn$ = parseStatLine.result$
-    @parseStatLine: statsText$, "mode_settle_steps="
-    modeSettle$ = parseStatLine.result$
-    @parseStatLine: statsText$, "warning="
-    warningStat$ = parseStatLine.result$
-
-    # ── Parse event positions (PCA-projected) ──
-    @parseStatLine: statsText$, "n_ev_pts="
-    nEvPts$ = parseStatLine.result$
-    if nEvPts$ <> "?"
-        nEvPts = number(nEvPts$)
-    endif
-    if nEvPts > 200
-        nEvPts = 200
-    endif
-    for iEP from 0 to nEvPts - 1
-        @parseStatLine: statsText$, "ev_" + string$(iEP) + "="
-        epRaw$ = parseStatLine.result$
-        ep_'iEP'_x = 0
-        ep_'iEP'_y = 0
-        if epRaw$ <> "?"
-            comma = index(epRaw$, ",")
-            if comma > 0
-                ep_'iEP'_x = number(left$(epRaw$, comma - 1))
-                ep_'iEP'_y = number(mid$(epRaw$, comma + 1, length(epRaw$) - comma))
-            endif
-        endif
-    endfor
-
-    # ── Parse trajectory points (PCA-projected + mode) ──
-    @parseStatLine: statsText$, "n_traj_pts="
-    nTrajPts$ = parseStatLine.result$
-    if nTrajPts$ <> "?"
-        nTrajPts = number(nTrajPts$)
-    endif
-    if nTrajPts > 200
-        nTrajPts = 200
-    endif
-    for iTP from 0 to nTrajPts - 1
-        @parseStatLine: statsText$, "tr_" + string$(iTP) + "="
-        tpRaw$ = parseStatLine.result$
-        tp_'iTP'_x = 0
-        tp_'iTP'_y = 0
-        tp_'iTP'_mode$ = "drift"
-        if tpRaw$ <> "?"
-            comma1 = index(tpRaw$, ",")
-            if comma1 > 0
-                tp_'iTP'_x = number(left$(tpRaw$, comma1 - 1))
-                rest$ = mid$(tpRaw$, comma1 + 1, length(tpRaw$) - comma1)
-                comma2 = index(rest$, ",")
-                if comma2 > 0
-                    tp_'iTP'_y = number(left$(rest$, comma2 - 1))
-                    tp_'iTP'_mode$ = mid$(rest$, comma2 + 1, length(rest$) - comma2)
-                else
-                    tp_'iTP'_y = number(rest$)
-                endif
-            endif
-        endif
-    endfor
-endif
-
-###############################################################################
-# VISUALIZATION
-###############################################################################
-
+stats$ = readFile$ (tStats$)
+@reportStats
 if draw_visualization
-    appendInfoLine: ""
-    appendInfoLine: "Drawing visualization..."
-
-    Erase all
-    Select outer viewport: 0, 8, 0, 8
-
-    # === Title (own band) ===
-    Select outer viewport: 0, 8, 0, 0.33
-    Axes: 0, 1, 0, 1
-    Font size: 12
-    Colour: "Black"
-    Text: 0.5, "centre", 0.5, "half", "##Latent Barycentric Mutation##"
-
-    # === Subtitle (separate band so it can't collide with the title) ===
-    if plan_source = 2
-        subtitleStr$ = soundName$ + " | " + presetName$ + " | auto:" + planModeStr$ + "/" + string$(plan_steps) + "steps | Latent=" + string$(latent_size)
-    else
-        subtitleStr$ = soundName$ + " | " + presetName$ + " | ext.plan | Latent=" + string$(latent_size) + " | Seed=" + string$(seed)
-    endif
-    Select outer viewport: 0, 8, 0.33, 0.5
-    Axes: 0, 1, 0, 1
-    Font size: 9
-    Colour: "{0.4, 0.4, 0.5}"
-    Text: 0.5, "centre", 0.5, "half", subtitleStr$
-
-    # === Input Waveform ===
-    Select outer viewport: 0, 8, 0.6, 1.5
-    Select inner viewport: 0.6, 7.7, 0.65, 1.45
-    selectObject: sound
-    Colour: "{0.5, 0.5, 0.5}"
-    Draw: 0, 0, -1, 1, "no", "Curve"
-    # Draw event boundaries while the data-world viewport is definitely active.
-    Select outer viewport: 0, 8, 0.6, 1.5
-    Select inner viewport: 0.6, 7.7, 0.65, 1.45
-    Axes: 0, dur, -1, 1
-    Colour: "{0.8, 0.3, 0.3}"
-    Line width: 1
-    for iEv from 1 to nEvents
-        evBound = evS_'iEv'
-        if evBound > 0 and evBound < dur
-            Draw line: evBound, -0.9, evBound, 0.9
-        endif
-    endfor
-    Colour: "Black"
-    Draw inner box
-    Font size: 7
-    Text left: "yes", "Original"
-    Text top: "no", string$(nEvents) + " events | " + fixed$(dur, 2) + " s"
-
-    # === Output Waveform ===
-    Select outer viewport: 0, 8, 1.5, 2.4
-    Select inner viewport: 0.6, 7.7, 1.55, 2.35
-    selectObject: resultSound
-    Colour: "{0.2, 0.5, 0.7}"
-    Draw: 0, 0, -1, 1, "no", "Curve"
-    Colour: "Black"
-    Draw inner box
-    Font size: 7
-    Text left: "yes", "Barycentric"
-    Text bottom: "yes", "Time (s)"
-
-    # === Input Spectrogram ===
-    Select outer viewport: 0, 8, 2.5, 3.7
-    Select inner viewport: 0.6, 7.7, 2.6, 3.6
-    selectObject: sound
-    if nChannels > 1
-        Extract one channel: 1
-        tmpOrig = selected("Sound")
-    else
-        Copy: "tmpOrig"
-        tmpOrig = selected("Sound")
-    endif
-    To Spectrogram: 0.03, 5000, 0.002, 20, "Gaussian"
-    specOrig = selected("Spectrogram")
-    Paint: 0, 0, 0, 5000, 100, "yes", 50, 6, 0, "no"
-    Colour: "Black"
-    Draw inner box
-    Font size: 6
-    Text left: "yes", "Hz"
-    Text top: "no", "Original spectrogram"
-    removeObject: specOrig, tmpOrig
-
-    # === Output Spectrogram ===
-    Select outer viewport: 0, 8, 3.7, 4.9
-    Select inner viewport: 0.6, 7.7, 3.8, 4.8
-    selectObject: resultSound
-    outChans = Get number of channels
-    if outChans > 1
-        Extract one channel: 1
-        tmpOut = selected("Sound")
-    else
-        Copy: "tmpOut"
-        tmpOut = selected("Sound")
-    endif
-    To Spectrogram: 0.03, 5000, 0.002, 20, "Gaussian"
-    specOut = selected("Spectrogram")
-    Paint: 0, 0, 0, 5000, 100, "yes", 50, 6, 0, "no"
-    Colour: "Black"
-    Draw inner box
-    Font size: 6
-    Text left: "yes", "Hz"
-    Text bottom: "yes", "Time (s)"
-    Text top: "no", "Barycentric output spectrogram (L channel)"
-    removeObject: specOut, tmpOut
-
-    # === Latent Trajectory Panel ===
-    Select outer viewport: 0, 8, 5.0, 6.5
-    Select inner viewport: 0.6, 7.7, 5.1, 6.4
-
-    if nEvPts > 0 or nTrajPts > 0
-        axMinX = 0
-        axMaxX = 1
-        axMinY = 0
-        axMaxY = 1
-        gotBounds = 0
-        for iB from 0 to nEvPts - 1
-            bx = ep_'iB'_x
-            by = ep_'iB'_y
-            if gotBounds = 0
-                axMinX = bx
-                axMaxX = bx
-                axMinY = by
-                axMaxY = by
-                gotBounds = 1
-            else
-                if bx < axMinX
-                    axMinX = bx
-                endif
-                if bx > axMaxX
-                    axMaxX = bx
-                endif
-                if by < axMinY
-                    axMinY = by
-                endif
-                if by > axMaxY
-                    axMaxY = by
-                endif
-            endif
-        endfor
-        for iB from 0 to nTrajPts - 1
-            bx = tp_'iB'_x
-            by = tp_'iB'_y
-            if gotBounds = 0
-                axMinX = bx
-                axMaxX = bx
-                axMinY = by
-                axMaxY = by
-                gotBounds = 1
-            else
-                if bx < axMinX
-                    axMinX = bx
-                endif
-                if bx > axMaxX
-                    axMaxX = bx
-                endif
-                if by < axMinY
-                    axMinY = by
-                endif
-                if by > axMaxY
-                    axMaxY = by
-                endif
-            endif
-        endfor
-
-        rangeX = axMaxX - axMinX
-        rangeY = axMaxY - axMinY
-        if rangeX < 0.01
-            rangeX = 1
-        endif
-        if rangeY < 0.01
-            rangeY = 1
-        endif
-        axMinX = axMinX - rangeX * 0.1
-        axMaxX = axMaxX + rangeX * 0.1
-        axMinY = axMinY - rangeY * 0.1
-        axMaxY = axMaxY + rangeY * 0.1
-
-        Axes: axMinX, axMaxX, axMinY, axMaxY
-        Paint rectangle: "{0.97, 0.97, 0.99}", axMinX, axMaxX, axMinY, axMaxY
-
-        dotR = min(rangeX, rangeY) * 0.018
-        if dotR <= 0
-            dotR = 0.01
-        endif
-        for iEP from 0 to nEvPts - 1
-            Paint circle: "{0.7, 0.7, 0.7}", ep_'iEP'_x, ep_'iEP'_y, dotR
-        endfor
-
-        Line width: 2
-        for iTP from 1 to nTrajPts - 1
-            iPrev = iTP - 1
-            thisMode$ = tp_'iTP'_mode$
-            if thisMode$ = "mutate"
-                Colour: "{0.8, 0.3, 0.2}"
-            elsif thisMode$ = "return"
-                Colour: "{0.3, 0.7, 0.4}"
-            elsif thisMode$ = "settle"
-                Colour: "{0.6, 0.5, 0.2}"
-            else
-                Colour: "{0.3, 0.5, 0.8}"
-            endif
-            Draw line: tp_'iPrev'_x, tp_'iPrev'_y, tp_'iTP'_x, tp_'iTP'_y
-        endfor
-        Line width: 1
-
-        if nTrajPts > 0
-            dotR2 = dotR * 1.5
-            Paint circle: "{0.2, 0.7, 0.3}", tp_0_x, tp_0_y, dotR2
-            iLast = nTrajPts - 1
-            Paint circle: "{0.8, 0.2, 0.2}", tp_'iLast'_x, tp_'iLast'_y, dotR2
-        endif
-
-        Colour: "Black"
-        Draw inner box
-        Font size: 6
-        Text left: "yes", "PC2"
-        Text bottom: "yes", "PC1"
-        Text top: "no", "Latent trajectory (events = grey | ##S## = start | ##E## = end)"
-    else
-        Axes: 0, 1, 0, 1
-        Paint rectangle: "{0.97, 0.97, 0.99}", 0, 1, 0, 1
-        Font size: 7
-        Colour: "{0.5, 0.5, 0.5}"
-        Text: 0.5, "centre", 0.5, "half", "(latent trajectory data not available)"
-        Colour: "Black"
-        Draw rectangle: 0, 1, 0, 1
-    endif
-
-    # === Summary Panel ===
-    Select outer viewport: 0, 8, 6.6, 8.0
-    Select inner viewport: 0.6, 7.7, 6.7, 7.9
-
-    Axes: 0, 1, 0, 1
-    Paint rectangle: "{0.95, 0.95, 0.95}", 0, 1, 0, 1
-
-    Font size: 7
-    Colour: "Black"
-    Text: 0.02, "left", 0.91, "half", "Summary:"
-    Font size: 6
-    Colour: "{0.3, 0.3, 0.3}"
-    Text: 0.02, "left", 0.75, "half", "Events: " + nEvStat$ + " | Plan: " + nPlanSteps$ + " steps | Used: " + nExecSteps$ + " / " + nPlanSteps$ + " | Mean event dur: " + meanEvDur$ + " s"
-    Text: 0.02, "left", 0.57, "half", "VAE loss: " + initialLoss$ + " -> " + finalLoss$ + " | Latent=" + string$(latent_size) + " | Seed=" + string$(seed)
-    Text: 0.02, "left", 0.39, "half", "Duration: " + fixed$(dur, 2) + "s -> " + outDurStat$ + "s | Normalize: " + normModeStat$ + " | RMS: " + rmsInputStat$ + " -> target " + rmsTargetStat$ + " -> " + rmsOutputStat$
-    Text: 0.02, "left", 0.21, "half", "Pitch: " + pitchModeStat$ + " | Energy mean: " + planEnergyMean$ + " | Mono: " + monoStrategy$
-    Colour: "{0.4, 0.4, 0.5}"
-    Text: 0.02, "left", 0.05, "half", "Phases: drift=" + modeDrift$ + " mutate=" + modeMutate$ + " return=" + modeReturn$ + " settle=" + modeSettle$ + " | " + stereoRender$
-
-    if warningStat$ <> "?" and warningStat$ <> ""
-        Colour: "{0.8, 0.2, 0.2}"
-        Text: 0.65, "left", 0.05, "half", "Warn: " + warningStat$
-    endif
-
-    Colour: "Black"
-    Draw rectangle: 0, 1, 0, 1
-
-    Font size: 10
-    Colour: "Black"
+    @drawFigure
 endif
-
-# ===========================================================================
-# Cleanup & Summary
-# ===========================================================================
-@cleanUpTempFiles
+@cleanUp
 
 appendInfoLine: ""
-appendInfoLine: "=== COMPLETE ==="
-appendInfoLine: "Output: ", soundName$, "_bary (stereo)"
-appendInfoLine: "Preset: ", presetName$
-appendInfoLine: "Plan:   ", planSourceStat$
-appendInfoLine: ""
-appendInfoLine: "Navigation plan phases:"
-appendInfoLine: "  drift:  ", modeDrift$,  " steps"
-appendInfoLine: "  mutate: ", modeMutate$, " steps"
-appendInfoLine: "  return: ", modeReturn$, " steps"
-appendInfoLine: "  settle: ", modeSettle$, " steps"
-appendInfoLine: ""
-appendInfoLine: "Plan steps: ", nPlanSteps$, " | Used: ", nExecSteps$, " / ", nPlanSteps$
-appendInfoLine: "Events:     ", nEvStat$,    " | Mean dur: ", meanEvDur$, " s"
-appendInfoLine: "VAE loss:   ", initialLoss$, " -> ", finalLoss$
-appendInfoLine: "Duration:   ", fixed$(dur, 2), " s -> ", outDurStat$, " s"
-appendInfoLine: "Normalize:  ", normModeStat$
-appendInfoLine: "Pitch mode: ", pitchModeStat$
-appendInfoLine: "RMS input:  ", rmsInputStat$
-appendInfoLine: "RMS target: ", rmsTargetStat$
-appendInfoLine: "RMS output: ", rmsOutputStat$
-appendInfoLine: "Plan energy mean: ", planEnergyMean$
-appendInfoLine: "Mono strategy:    ", monoStrategy$
-appendInfoLine: "Stereo render:    ", stereoRender$
-
-if warningStat$ <> "?" and warningStat$ <> ""
-    appendInfoLine: "WARNING:    ", warningStat$
-endif
-
-selectObject: resultSound
+appendInfoLine: "Created: ", soundName$, "_bary"
+selectObject: result
 if play_result
     Play
 endif
 
-# ===========================================================================
+# ============================================================
 # Procedures
-# ===========================================================================
-procedure parseStatLine: .text$, .key$
-    .result$ = "?"
-    .pos = index(.text$, .key$)
-    if .pos > 0
-        .start = .pos + length(.key$)
-        .rest$ = mid$(.text$, .start, length(.text$) - .start + 1)
-        .nlPos = index(.rest$, newline$)
-        if .nlPos > 0
-            .result$ = left$(.rest$, .nlPos - 1)
-        else
-            .result$ = .rest$
-        endif
+# ============================================================
+
+procedure presetValues
+    # Values of Custom; every preset states only what it changes.
+    nav = 1
+    space = 2
+    render = 1
+    durMode = 1
+    sharp$ = "2 2 2"
+    latent_size = 8
+    neighbours_K = 4
+    step_size = 1
+    wander = 0.3
+    reach = 1
+    memory = 0.5
+    memory_span = 12
+    strength = 0.65
+    anchor = 1
+    anchor_event = 1
+    anchor_period = 15
+    neighbour_choice = 1
+    weight_method = 1
+    hybrid$ = "1 1 1 1"
+    duration_scale = 1
+    duration_jitter = 0
+    energy_scale = 1
+    energy_jitter = 0
+    event_fit = 1
+    segmentation = 1
+    minimum_event = 0.2
+    maximum_event = 3
+    stereo_spread = 0.8
+    pitch_floor = 75
+    pitch_ceiling = 600
+    normalize = 3
+    plan_file$ = ""
+    if preset = 2
+        # small steps between close relatives
+        nav = 2
+        latent_size = 6
+        step_size = 0.6
+        wander = 0.15
+        energy_jitter = 0.05
+    elsif preset = 3
+        # drift, leaps, return and rest, with blurred identities in the middle
+        latent_size = 10
+        neighbours_K = 6
+        step_size = 1.5
+        wander = 0.5
+        sharp$ = "4 1 4"
+        duration_jitter = 0.15
+        energy_jitter = 0.2
+    elsif preset = 4
+        # short departures, strong pull back to the first event
+        nav = 7
+        neighbours_K = 3
+        strength = 0.85
+        anchor_period = 10
+        sharp$ = "3 3 3"
+        memory = 0.2
+    elsif preset = 5
+        # one long convergence on the most typical region
+        nav = 9
+        latent_size = 6
+        anchor = 2
+        strength = 0.4
+        sharp$ = "1 2 4"
+    elsif preset = 6
+        nav = 2
+        render = 4
+        step_size = 0.5
+        wander = 0.1
+        memory = 0.6
+    elsif preset = 7
+        # from single identities to an equal fusion
+        nav = 2
+        neighbours_K = 6
+        sharp$ = "8 2 0"
+    elsif preset = 8
+        # from an equal fusion to single identities
+        nav = 5
+        neighbours_K = 6
+        sharp$ = "0 2 8"
+        strength = 0.2
+    elsif preset = 9
+        # every step joins one member of each family
+        nav = 4
+        space = 5
+        neighbour_choice = 2
+        sharp$ = "1 1 1"
+        render = 5
+    elsif preset = 10
+        nav = 2
+        render = 3
+        neighbours_K = 3
+        sharp$ = "1 1 1"
+    elsif preset = 11
+        # negative memory: the returns prefer heard material, the departures new
+        nav = 7
+        anchor = 5
+        anchor_period = 8
+        memory = -0.6
+        sharp$ = "4 4 4"
+    elsif preset = 12
+        # constant leaps, always away from what was just heard
+        nav = 4
+        memory = 1
+        memory_span = 20
+        wander = 0.5
+        sharp$ = "3 3 3"
+    elsif preset = 13
+        # the families attract one after the other
+        nav = 5
+        anchor = 4
+        anchor_period = 8
+        strength = 0.5
+        sharp$ = "1 2 3"
+    elsif preset = 14
+        nav = 3
+        render = 2
+        durMode = 2
+        duration_jitter = 0.2
+        sharp$ = "3 3 3"
+    elsif preset = 15
+        nav = 10
+        space = 1
+        render = 7
+    elsif preset = 16
+        nav = 10
+        space = 3
+        render = 2
+        sharp$ = "3 3 3"
     endif
+endproc
+
+# Two pages; Standards restores the values that the form and preset gave.
+procedure editWindow
+    keepRender = render
+    keepNav = nav
+    keepSpace = space
+    keepDur = durMode
+    keepSharp$ = sharp$
+    page = 1
+    repeat
+        if page = 1
+            beginPause: "Edit parameters 1 of 2: space, path and weights"
+                comment: "Hybrid weights: spectral, morphological, gestural, harmonic."
+                comment: "Step size 1 = distance between neighbours. Memory: -1 seeks, +1 avoids heard events."
+                comment: "Sharpness: start, middle, end. 0 = fusion, 8 = single identity."
+                integer: "Latent_size", string$ (latent_size)
+                sentence: "Hybrid_weights", hybrid$
+                real: "Step_size", string$ (step_size)
+                real: "Wander", string$ (wander)
+                real: "Reach", string$ (reach)
+                real: "Memory", string$ (memory)
+                real: "Memory_span", string$ (memory_span)
+                real: "Strength", string$ (strength)
+                optionmenu: "Anchor", anchor
+                    option: "Opening event"
+                    option: "Centre of the material"
+                    option: "Chosen event"
+                    option: "Families in turn"
+                    option: "Earlier point of the path"
+                integer: "Anchor_event", string$ (anchor_event)
+                integer: "Anchor_period", string$ (anchor_period)
+                integer: "Neighbours_K", string$ (neighbours_K)
+                optionmenu: "Neighbour_choice", neighbour_choice
+                    option: "Nearest events"
+                    option: "One from each family"
+                optionmenu: "Weight_method", weight_method
+                    option: "Distance with sharpness"
+                    option: "Convex interpolation"
+                sentence: "Sharpness", sharp$
+            clicked = endPause: "Cancel", "Standards", "Next", 3, 1
+            if clicked = 3
+                hybrid$ = hybrid_weights$
+                sharp$ = sharpness$
+                page = 2
+            endif
+        else
+            beginPause: "Edit parameters 2 of 2: events, time and level"
+                comment: "Events in seconds, pitch in Hz. Empty plan file = latent_nav_plan.csv."
+                optionmenu: "Segmentation", segmentation
+                    option: "Onsets"
+                    option: "Sounding regions"
+                    option: "Equal parts (minimum event)"
+                real: "Minimum_event", string$ (minimum_event)
+                real: "Maximum_event", string$ (maximum_event)
+                optionmenu: "Event_fit", event_fit
+                    option: "Cut to the step"
+                    option: "Stretch to the step (pitch kept)"
+                    option: "Resample to the step (pitch moves)"
+                real: "Duration_scale", string$ (duration_scale)
+                real: "Duration_jitter", string$ (duration_jitter)
+                real: "Energy_scale", string$ (energy_scale)
+                real: "Energy_jitter", string$ (energy_jitter)
+                real: "Stereo_spread", string$ (stereo_spread)
+                optionmenu: "Normalize", normalize
+                    option: "None"
+                    option: "Peak"
+                    option: "RMS of the source"
+                real: "Pitch_floor", string$ (pitch_floor)
+                real: "Pitch_ceiling", string$ (pitch_ceiling)
+                sentence: "Plan_file", plan_file$
+            clicked = endPause: "Cancel", "Standards", "Back", "Run", 4, 1
+            if clicked = 3
+                page = 1
+            elsif clicked = 4
+                page = 3
+            endif
+        endif
+        if clicked = 0
+            # no window (batch use): continue with the preset values
+            page = 3
+        elsif clicked = 1
+            exitScript ()
+        elsif clicked = 2
+            @presetValues
+            render = keepRender
+            nav = keepNav
+            space = keepSpace
+            durMode = keepDur
+            sharp$ = keepSharp$
+        endif
+    until page = 3
+endproc
+
+procedure checkValues
+    if latent_size < 2 or latent_size > 32
+        exitScript: "Latent size must be between 2 and 32."
+    elsif neighbours_K < 1 or neighbours_K > 8
+        exitScript: "Neighbours K must be between 1 and 8."
+    elsif step_size < 0 or wander < 0 or reach < 0
+        exitScript: "Step size, wander and reach cannot be negative."
+    elsif memory < -1 or memory > 1
+        exitScript: "Memory must be between -1 and 1."
+    elsif memory_span < 1
+        exitScript: "Memory span must be at least 1 step."
+    elsif strength < 0 or strength > 1
+        exitScript: "Strength must be between 0 and 1."
+    elsif anchor_event < 1 or anchor_period < 2
+        exitScript: "Anchor event starts at 1, and the anchor period at 2 steps."
+    elsif minimum_event < 0.05 or maximum_event < 2 * minimum_event
+        exitScript: "Minimum event: 0.05 s or more. Maximum event: at least twice the minimum."
+    elsif duration_scale < 0.25 or duration_scale > 4 or energy_scale < 0.1 or energy_scale > 3
+        exitScript: "Duration scale must be 0.25 to 4, energy scale 0.1 to 3."
+    elsif duration_jitter < 0 or duration_jitter > 0.9 or energy_jitter < 0 or energy_jitter > 0.9
+        exitScript: "The jitters must be between 0 and 0.9."
+    elsif stereo_spread < 0 or stereo_spread > 1
+        exitScript: "Stereo spread must be between 0 and 1."
+    elsif pitch_floor < 20 or pitch_ceiling <= pitch_floor or pitch_ceiling > sr / 2
+        exitScript: "Pitch floor: 20 Hz or more. Pitch ceiling: above the floor, at most half the sampling frequency."
+    elsif dur < 6 / pitch_floor
+        exitScript: "For this pitch floor the Sound must last at least " + fixed$ (6 / pitch_floor, 2) + " s."
+    endif
+endproc
+
+procedure findPython
+    pythonCmd$ = "python3"
+    if macintosh
+        if fileReadable ("/opt/homebrew/bin/python3")
+            pythonCmd$ = "/opt/homebrew/bin/python3"
+        elsif fileReadable ("/Library/Frameworks/Python.framework/Versions/3.14/bin/python3")
+            pythonCmd$ = "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3"
+        elsif fileReadable ("/usr/local/bin/python3")
+            pythonCmd$ = "/usr/local/bin/python3"
+        endif
+    elsif windows
+        pythonCmd$ = "python"
+    endif
+endproc
+
+# Channel mean; the strongest channel if the mean would cancel or half vanish.
+procedure prepareMono
+    selectObject: sound
+    if nChannels > 1
+        .strong = 1
+        .strongRms = 0
+        for .c to nChannels
+            selectObject: sound
+            .one = Extract one channel: .c
+            .rms = Get root-mean-square: 0, 0
+            if .rms <> undefined and .rms > .strongRms
+                .strong = .c
+                .strongRms = .rms
+            endif
+            removeObject: .one
+        endfor
+        selectObject: sound
+        mono = Convert to mono
+        .rms = Get root-mean-square: 0, 0
+        monoText$ = "channel mean"
+        if .rms < 0.1 * .strongRms
+            removeObject: mono
+            selectObject: sound
+            mono = Extract one channel: .strong
+            monoText$ = "channel " + string$ (.strong) + " (the mean cancels)"
+        endif
+    else
+        mono = Copy: "mono"
+        monoText$ = "mono"
+    endif
+    selectObject: mono
+    if sourceStart <> 0
+        Shift times to: "start time", 0
+    endif
+    .peak = Get absolute extremum: 0, 0, "None"
+    if .peak = undefined or .peak = 0
+        removeObject: mono
+        selectObject: sound
+        exitScript: "The selected Sound is silent."
+    endif
+    # The file is written at full scale and scaled back in Python.
+    inputGain = .peak / 0.9
+    .scaled = Copy: "scaled"
+    Formula: "self * " + string$ (1 / inputGain)
+    Save as 24-bit WAV file: tInput$
+    Remove
+endproc
+
+procedure exportFrames
+    selectObject: mono
+    .pitch = To Pitch: 0.01, pitch_floor, pitch_ceiling
+    selectObject: mono
+    .harm = To Harmonicity (cc): 0.01, pitch_floor, 0.1, 1.0
+    .n = floor (dur / 0.01)
+    .table = Create Table with column names: "frames", .n, "time f0 hnr"
+    for .i to .n
+        .t = (.i - 0.5) * 0.01
+        selectObject: .pitch
+        .f = Get value at time: .t, "Hertz", "linear"
+        if .f = undefined
+            .f = 0
+        endif
+        selectObject: .harm
+        .h = Get value at time: .t, "nearest"
+        selectObject: .table
+        Set numeric value: .i, "time", .t
+        Set numeric value: .i, "f0", .f
+        Set numeric value: .i, "hnr", .h
+    endfor
+    # Some Praat versions refuse this save now and then; a second try succeeds.
+    .try = 0
+    repeat
+        .try = .try + 1
+        nocheck Save as comma-separated file: tFrames$
+    until fileReadable (tFrames$) or .try = 10
+    removeObject: .table, .pitch, .harm, mono
+    if not fileReadable (tFrames$)
+        @cleanUp
+        selectObject: sound
+        exitScript: "Cannot write to the temporary folder: " + temporaryDirectory$
+    endif
+endproc
+
+procedure writeSettings
+    .s$ = "input_wav=" + tInput$ + newline$ + "frames_csv=" + tFrames$ + newline$
+    .s$ = .s$ + "output_wav=" + tOutput$ + newline$ + "stats_txt=" + tStats$ + newline$
+    .s$ = .s$ + "status_txt=" + tStatus$ + newline$ + "events_out=" + tEvents$ + newline$
+    .s$ = .s$ + "steps_out=" + tSteps$ + newline$ + "weights_out=" + tWeights$ + newline$
+    .s$ = .s$ + "plan_csv=" + planFile$ + newline$
+    .s$ = .s$ + "input_gain=" + string$ (inputGain) + newline$ + "seed=" + string$ (seed) + newline$
+    .s$ = .s$ + "segmentation=" + segName$# [segmentation] + newline$
+    .s$ = .s$ + "min_event=" + string$ (minimum_event) + newline$ + "max_event=" + string$ (maximum_event) + newline$
+    .s$ = .s$ + "latent_space=" + spaceName$# [space] + newline$ + "hybrid_weights=" + hybrid$ + newline$
+    .s$ = .s$ + "latent_size=" + string$ (latent_size) + newline$
+    .s$ = .s$ + "navigation=" + navName$# [nav] + newline$ + "steps=" + string$ (number_of_steps) + newline$
+    .s$ = .s$ + "step_size=" + string$ (step_size) + newline$ + "wander=" + string$ (wander) + newline$
+    .s$ = .s$ + "reach=" + string$ (reach) + newline$ + "memory=" + string$ (memory) + newline$
+    .s$ = .s$ + "memory_span=" + string$ (memory_span) + newline$ + "strength=" + string$ (strength) + newline$
+    .s$ = .s$ + "anchor=" + anchorName$# [anchor] + newline$ + "anchor_event=" + string$ (anchor_event) + newline$
+    .s$ = .s$ + "anchor_period=" + string$ (anchor_period) + newline$ + "k=" + string$ (neighbours_K) + newline$
+    .s$ = .s$ + "neighbours=" + neighbourName$# [neighbour_choice] + newline$
+    .s$ = .s$ + "weight_method=" + methodName$# [weight_method] + newline$ + "sharpness=" + sharp$ + newline$
+    .s$ = .s$ + "duration_mode=" + durName$# [durMode] + newline$ + "duration=" + string$ (duration) + newline$
+    .s$ = .s$ + "dur_scale=" + string$ (duration_scale) + newline$ + "dur_jitter=" + string$ (duration_jitter) + newline$
+    .s$ = .s$ + "eng_scale=" + string$ (energy_scale) + newline$ + "eng_jitter=" + string$ (energy_jitter) + newline$
+    .s$ = .s$ + "rendering=" + renderName$# [render] + newline$ + "event_fit=" + fitName$# [event_fit] + newline$
+    .s$ = .s$ + "stereo_spread=" + string$ (stereo_spread) + newline$
+    .s$ = .s$ + "normalize=" + levelName$# [normalize] + newline$
+    writeFile: tSettings$, .s$
+endproc
+
+procedure deleteOne: .f$
+    if fileReadable (.f$)
+        deleteFile: .f$
+    endif
+endproc
+
+procedure cleanUp
+    @deleteOne: tInput$
+    @deleteOne: tFrames$
+    @deleteOne: tOutput$
+    @deleteOne: tStats$
+    @deleteOne: tStatus$
+    @deleteOne: tEvents$
+    @deleteOne: tSteps$
+    @deleteOne: tWeights$
+    @deleteOne: tSettings$
+endproc
+
+procedure stat: .key$
+    .r$ = "?"
+    .s$ = newline$ + stats$
+    .p = index (.s$, newline$ + .key$ + "=")
+    if .p > 0
+        .a = .p + length (.key$) + 2
+        .s$ = mid$ (.s$, .a, length (.s$) - .a + 1)
+        .p = index (.s$, newline$)
+        if .p > 0
+            .s$ = left$ (.s$, .p - 1)
+        endif
+        .r$ = replace$ (.s$, unicode$ (13), "", 0)
+    endif
+endproc
+
+procedure reportStats
+    @stat: "n_events"
+    nEvents$ = stat.r$
+    @stat: "n_families"
+    nFamilies$ = stat.r$
+    @stat: "dropped"
+    dropped$ = stat.r$
+    @stat: "n_steps"
+    nSteps$ = stat.r$
+    @stat: "mean_event_dur"
+    meanEvent$ = stat.r$
+    @stat: "output_duration"
+    outDur$ = stat.r$
+    @stat: "natural_duration"
+    natDur$ = stat.r$
+    @stat: "slot_ratio"
+    slotRatio$ = stat.r$
+    @stat: "timing"
+    timing$ = stat.r$
+    @stat: "events_used"
+    used$ = stat.r$
+    @stat: "events_selected"
+    selected$ = stat.r$
+    @stat: "event_fit"
+    fit$ = stat.r$
+    @stat: "mean_lead_share"
+    share$ = stat.r$
+    @stat: "widest_gap"
+    gap$ = stat.r$
+    @stat: "longest_repeat"
+    longest$ = stat.r$
+    @stat: "mean_lead_weight"
+    lead$ = stat.r$
+    @stat: "neighbours_kept"
+    kept$ = stat.r$
+    @stat: "neighbours_chance"
+    chance$ = stat.r$
+    @stat: "rms_input"
+    rmsIn$ = stat.r$
+    @stat: "rms_output"
+    rmsOut$ = stat.r$
+    @stat: "convex_miss"
+    miss$ = stat.r$
+    @stat: "note"
+    note$ = stat.r$
+    phases$ = ""
+    for .i from 2 to 10
+        @stat: "mode_" + navName$# [.i]
+        if stat.r$ <> "0" and stat.r$ <> "?"
+            phases$ = phases$ + navName$# [.i] + " " + stat.r$ + "  "
+        endif
+    endfor
+    appendInfoLine: ""
+    appendInfoLine: "Source used:  ", monoText$
+    appendInfoLine: "Events:       ", nEvents$, " in ", nFamilies$, " families, mean ", meanEvent$, " s (", dropped$, " silent or tiny ones left out)"
+    appendInfoLine: "Latent space: keeps ", kept$, "% of each event's nearest relatives (chance ", chance$, "%)"
+    appendInfoLine: "Steps:        ", nSteps$, "  (", phases$, ")"
+    appendInfoLine: "Widest gap:   ", gap$, " neighbour distances between groups of events"
+    appendInfoLine: "Material:     ", used$, " of ", nEvents$, " events heard (", selected$, " selected); one event leads at most ", longest$, " steps in a row"
+    appendInfoLine: "Weights:      leading event ", lead$, " on average, with ", share$, " of the energy; sharpness ", sharp$
+    if weight_method = 2
+        appendInfoLine: "              convex interpolation (sharpness not used), mean distance left ", miss$
+    endif
+    appendInfoLine: "Duration:     ", fixed$ (dur, 3), " s -> ", outDur$, " s; events at their own length ", natDur$, " s"
+    appendInfoLine: "Timing:       ", timing$, "; step / event length ", slotRatio$
+    appendInfoLine: "Event fit:    ", fit$
+    appendInfoLine: "RMS:          ", rmsIn$, " -> ", rmsOut$
+    if note$ <> "?" and note$ <> ""
+        appendInfoLine: "Note:         ", note$
+    endif
+endproc
+
+# ---- FIGURE: source -> space -> path -> result ----
+
+# Font first, then viewport, then axes: this order keeps Praat's frame in place.
+procedure panel: .x1, .x2, .y1, .y2, .font
+    Font size: .font
+    Select inner viewport: .x1, .x2, .y1, .y2
+    Axes: 0, 1, 0, 1
+endproc
+
+procedure caption: .x1, .x2, .y, .t$
+    @panel: .x1, .x2, .y - 0.2, .y, 7
+    Colour: "Black"
+    Text: 0, "left", 0.45, "half", .t$
+endproc
+
+procedure plain: .t$
+    .r$ = replace$ (.t$, "\", "/", 0)
+    .r$ = replace$ (.r$, "_", "\_ ", 0)
+    .r$ = replace$ (.r$, "#", "\# ", 0)
+    .r$ = replace$ (.r$, "%", "\%  ", 0)
+    .r$ = replace$ (.r$, "^", "\^ ", 0)
+endproc
+
+# Family colour, mixed with white: .a = 1 full colour, 0 white
+procedure familyColour: .f, .a
+    .f = (.f - 1) mod 6 + 1
+    .r = famR# [.f] * .a + 1 - .a
+    .g = famG# [.f] * .a + 1 - .a
+    .b = famB# [.f] * .a + 1 - .a
+    .c$ = "{" + fixed$ (.r, 3) + "," + fixed$ (.g, 3) + "," + fixed$ (.b, 3) + "}"
+endproc
+
+procedure timeStep: .d
+    .raw = .d / 8
+    .p = 10 ^ floor (log10 (.raw))
+    .m = .raw / .p
+    if .m <= 1
+        .s = .p
+    elsif .m <= 2
+        .s = 2 * .p
+    elsif .m <= 5
+        .s = 5 * .p
+    else
+        .s = 10 * .p
+    endif
+endproc
+
+procedure drawFigure
+    famR# = { 0.12, 0.85, 0.17, 0.55, 0.80, 0.35 }
+    famG# = { 0.47, 0.37, 0.63, 0.34, 0.62, 0.70 }
+    famB# = { 0.71, 0.05, 0.33, 0.70, 0.00, 0.85 }
+    .ev = Read Table from comma-separated file: tEvents$
+    .ne = Get number of rows
+    .st = Read Table from comma-separated file: tSteps$
+    .ns = Get number of rows
+    .we = Read Table from comma-separated file: tWeights$
+    .nw = Get number of rows
+    selectObject: .ev
+    evA# = zero# (.ne)
+    evB# = zero# (.ne)
+    evF# = zero# (.ne)
+    evX# = zero# (.ne)
+    evY# = zero# (.ne)
+    evU# = zero# (.ne)
+    for .i to .ne
+        evA# [.i] = Get value: .i, "start"
+        evB# [.i] = Get value: .i, "end"
+        evF# [.i] = Get value: .i, "family"
+        evX# [.i] = Get value: .i, "x"
+        evY# [.i] = Get value: .i, "y"
+        evU# [.i] = Get value: .i, "used"
+    endfor
+    selectObject: .st
+    stA# = zero# (.ns)
+    stD# = zero# (.ns)
+    stX# = zero# (.ns)
+    stY# = zero# (.ns)
+    stL# = zero# (.ns)
+    stW# = zero# (.ns)
+    stE# = zero# (.ns)
+    for .i to .ns
+        stA# [.i] = Get value: .i, "start"
+        stD# [.i] = Get value: .i, "slot"
+        stX# [.i] = Get value: .i, "x"
+        stY# [.i] = Get value: .i, "y"
+        stL# [.i] = Get value: .i, "lead"
+        stW# [.i] = Get value: .i, "weight"
+        stE# [.i] = Get value: .i, "share"
+    endfor
+    selectObject: result
+    .od = Get total duration
+    .l = 0.6
+    .r = 7.7
+
+    Erase all
+    Solid line
+    Line width: 1
+    @panel: 0, 8, 0.05, 0.40, 13
+    Colour: "Black"
+    Text: 0.5, "centre", 0.5, "half", "##Latent Barycentric Mutation##"
+    @plain: soundName$ + "  |  " + presetName$# [preset] + "  |  " + navLabel$# [nav] + "  |  " + spaceName$# [space] + " space  |  " + renderLabel$# [render]
+    @panel: 0, 8, 0.40, 0.62, 8
+    Colour: "{0.40, 0.40, 0.50}"
+    Text: 0.5, "centre", 0.5, "half", plain.r$
+
+    # 1. source and its events
+    @caption: .l, .r, 0.90, "##Source##   " + nEvents$ + " events, coloured by family"
+    @panel: .l, .r, 0.90, 1.70, 7
+    Axes: 0, dur, -1, 1
+    for .i to .ne
+        @familyColour: evF# [.i], 0.35
+        Paint rectangle: familyColour.c$, evA# [.i], evB# [.i], -1, 1
+    endfor
+    @wave: sound, .l, .r, 0.90, 1.70, "{0.25, 0.25, 0.25}"
+    @panel: .l, .r, 0.90, 1.70, 7
+    Axes: 0, dur, -1, 1
+    Colour: "White"
+    for .i to .ne
+        Draw line: evA# [.i], -1, evA# [.i], 1
+    endfor
+    @frame: .l, .r, 0.90, 1.70, dur
+
+    # 2. the path through the recording: which event sounds when
+    @caption: .l, .r, 2.30, "##Path##   source event heard (vertical) at each moment of the result (horizontal); darker = more weight"
+    @panel: .l, .r, 2.30, 4.05, 7
+    Axes: 0, .od, 0, dur
+    Paint rectangle: "{0.97, 0.97, 0.98}", 0, .od, 0, dur
+    selectObject: .we
+    .minH = dur * 0.008
+    for .i to .nw
+        selectObject: .we
+        .a = Get value: .i, "step"
+        .e = Get value: .i, "event"
+        .w = Get value: .i, "weight"
+        .q = Get value: .i, "share"
+        # only events that are really heard: at least 1 % of the step's energy
+        if .q >= 0.01
+            @familyColour: evF# [.e], min (1, 0.12 + 0.95 * .w)
+            Paint rectangle: familyColour.c$, stA# [.a], min (.od, stA# [.a] + stD# [.a]), evA# [.e], max (evB# [.e], evA# [.e] + .minH)
+        endif
+    endfor
+    @timeStep: dur * 1.5
+    Colour: "Black"
+    Marks left every: 1, timeStep.s, "yes", "yes", "no"
+    Text left: "yes", "Source (s)"
+    @panel: .l, .r, 2.30, 4.05, 7
+    Draw inner box
+
+    # 3. result
+    @caption: .l, .r, 4.35, "##Result##   coloured by the family of the leading event"
+    @panel: .l, .r, 4.35, 5.15, 7
+    Axes: 0, .od, -1, 1
+    for .i to .ns
+        @familyColour: evF# [stL# [.i]], 0.35
+        Paint rectangle: familyColour.c$, stA# [.i], min (.od, stA# [.i] + stD# [.i]), -1, 1
+    endfor
+    @wave: result, .l, .r, 4.35, 5.15, "{0.25, 0.25, 0.25}"
+    @frame: .l, .r, 4.35, 5.15, .od
+
+    # 4. latent map, equal scale in both directions
+    .x2 = 4.35
+    .y1 = 5.85
+    .y2 = 8.25
+    @caption: .l, .x2, .y1, "##Latent map##   dots = events (size = total weight), line = path from S to E"
+    .xa = evX# [1]
+    .xb = .xa
+    .ya = evY# [1]
+    .yb = .ya
+    for .i to .ne
+        .xa = min (.xa, evX# [.i])
+        .xb = max (.xb, evX# [.i])
+        .ya = min (.ya, evY# [.i])
+        .yb = max (.yb, evY# [.i])
+    endfor
+    for .i to .ns
+        .xa = min (.xa, stX# [.i])
+        .xb = max (.xb, stX# [.i])
+        .ya = min (.ya, stY# [.i])
+        .yb = max (.yb, stY# [.i])
+    endfor
+    .u = max ((.xb - .xa) / (.x2 - .l), (.yb - .ya) / (.y2 - .y1), 0.2) * 1.15
+    .xm = (.xa + .xb) / 2
+    .ym = (.ya + .yb) / 2
+    .hx = .u * (.x2 - .l) / 2
+    .hy = .u * (.y2 - .y1) / 2
+    @panel: .l, .x2, .y1, .y2, 7
+    Axes: .xm - .hx, .xm + .hx, .ym - .hy, .ym + .hy
+    Paint rectangle: "{0.97, 0.97, 0.98}", .xm - .hx, .xm + .hx, .ym - .hy, .ym + .hy
+    .top = 0.001
+    for .i to .ne
+        .top = max (.top, evU# [.i])
+    endfor
+    for .i to .ne
+        @familyColour: evF# [.i], 0.65
+        Paint circle: familyColour.c$, evX# [.i], evY# [.i], .u * (0.025 + 0.045 * sqrt (evU# [.i] / .top))
+    endfor
+    for .i from 2 to .ns
+        .g = 0.65 * (1 - .i / .ns)
+        Colour: "{" + fixed$ (.g, 3) + "," + fixed$ (.g, 3) + "," + fixed$ (.g, 3) + "}"
+        Draw line: stX# [.i - 1], stY# [.i - 1], stX# [.i], stY# [.i]
+    endfor
+    Paint circle: "White", stX# [1], stY# [1], .u * 0.07
+    Paint circle: "White", stX# [.ns], stY# [.ns], .u * 0.07
+    Colour: "Black"
+    Draw circle: stX# [1], stY# [1], .u * 0.07
+    Draw circle: stX# [.ns], stY# [.ns], .u * 0.07
+    if sqrt ((stX# [1] - stX# [.ns]) ^ 2 + (stY# [1] - stY# [.ns]) ^ 2) < .u * 0.10
+        Text: stX# [.ns], "centre", stY# [.ns], "half", "SE"
+    else
+        Text: stX# [1], "centre", stY# [1], "half", "S"
+        Text: stX# [.ns], "centre", stY# [.ns], "half", "E"
+    endif
+    @panel: .l, .x2, .y1, .y2, 7
+    Draw inner box
+
+    # 5. identity against fusion
+    .x1 = 4.95
+    @caption: .x1, .r, .y1, "##Latent identity##   bars = weight of the leader, line = its energy"
+    @panel: .x1, .r, .y1, .y2, 7
+    Axes: 0, .od, 0, 1
+    Paint rectangle: "{0.97, 0.97, 0.98}", 0, .od, 0, 1
+    for .i to .ns
+        @familyColour: evF# [stL# [.i]], 0.75
+        Paint rectangle: familyColour.c$, stA# [.i], min (.od, stA# [.i] + stD# [.i]), 0, stW# [.i]
+    endfor
+    Colour: "Black"
+    for .i to .ns
+        Draw line: stA# [.i], stE# [.i], min (.od, stA# [.i] + stD# [.i]), stE# [.i]
+        if .i > 1
+            Draw line: stA# [.i], stE# [.i - 1], stA# [.i], stE# [.i]
+        endif
+    endfor
+    Marks left every: 1, 0.25, "yes", "yes", "no"
+    @timeStep: .od * 2
+    Marks bottom every: 1, timeStep.s, "yes", "yes", "no"
+    Text bottom: "yes", "Time (s)"
+    @panel: .x1, .r, .y1, .y2, 7
+    Draw inner box
+
+    # 6. summary
+    @panel: .l, .r, 8.75, 9.65, 7
+    Paint rectangle: "{0.94, 0.94, 0.94}", 0, 1, 0, 1
+    Colour: "Black"
+    Text: 0.015, "left", 0.86, "half", "##Summary##"
+    Text: 0.015, "left", 0.65, "half", "Heard " + used$ + " of " + nEvents$ + " events (" + selected$ + " selected) in " + nSteps$ + " steps  |  one event leads at most " + longest$ + " steps in a row  |  " + phases$
+    Text: 0.015, "left", 0.45, "half", durLabel$# [durMode] + ": " + fixed$ (dur, 2) + " s to " + outDur$ + " s  |  step / event length " + slotRatio$ + "  |  sharpness " + sharp$ + "  |  K " + string$ (neighbours_K)
+    Text: 0.015, "left", 0.25, "half", "Learned space keeps " + kept$ + "\%  of the nearest relatives (chance " + chance$ + "\% )  |  RMS " + rmsIn$ + " to " + rmsOut$ + "  |  seed " + string$ (seed)
+    if note$ <> "" and note$ <> "?"
+        @plain: "Note: " + note$
+        Colour: "{0.70, 0.20, 0.10}"
+        Text: 0.015, "left", 0.08, "half", plain.r$
+    endif
+    @panel: .l, .r, 8.75, 9.65, 7
+    Colour: "Black"
+    Draw inner box
+
+    removeObject: .ev, .st, .we
+    Font size: 10
+    Select outer viewport: 0, 8, 0, 9.8
+endproc
+
+procedure wave: .id, .x1, .x2, .y1, .y2, .c$
+    selectObject: .id
+    .ch = Get number of channels
+    .t0 = Get start time
+    .t1 = Get end time
+    if .ch > 1
+        .tmp = Convert to mono
+    else
+        .tmp = Copy: "tmp"
+    endif
+    .m = Get absolute extremum: 0, 0, "None"
+    if .m = undefined or .m = 0
+        .m = 1
+    endif
+    Font size: 7
+    Select inner viewport: .x1, .x2, .y1, .y2
+    Colour: .c$
+    Draw: .t0, .t1, -1.05 * .m, 1.05 * .m, "no", "Curve"
+    removeObject: .tmp
+endproc
+
+procedure frame: .x1, .x2, .y1, .y2, .d
+    @panel: .x1, .x2, .y1, .y2, 7
+    Axes: 0, .d, -1, 1
+    Colour: "Black"
+    @timeStep: .d
+    Marks bottom every: 1, timeStep.s, "yes", "yes", "no"
+    @panel: .x1, .x2, .y1, .y2, 7
+    Draw inner box
 endproc

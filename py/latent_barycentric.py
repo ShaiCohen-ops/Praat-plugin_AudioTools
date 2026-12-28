@@ -1,349 +1,164 @@
 """
-latent_barycentric.py — Latent Barycentric Mutation Engine  v1.5
+latent_barycentric.py - Latent Barycentric Mutation Engine  v2.1
 
-Part of Praat AudioTools plugin
-Author: Shai Cohen, Department of Music, Bar-Ilan University
+Part of the Praat AudioTools plugin
+Author: Shai Cohen, Department of Music, Bar-Ilan University, Israel
+License: MIT
 
-Usage (called by Praat, not directly):
-    python latent_barycentric.py input.wav events.csv nav_plan.csv
-        output.wav stats.txt [options]
+Called by LatentBarycentric.praat:
+    python latent_barycentric.py --args-file settings.txt
+settings.txt holds one key=value pair per line (see DEFAULTS below).
 
-    # Load plan from CSV (original / backward-compatible):
-        --plan_source external_csv
+The recording is cut into events. A small VAE, trained from scratch in every
+run on these events only, learns how they relate to each other. A path through
+that latent space chooses neighbouring events, weights them, and combines the
+ORIGINAL event waveforms. The VAE decoder never makes sound.
 
-    # Generate plan internally:
-        --plan_source auto_generate
-        --plan_steps 60
-        --plan_mode_preset cycle
-        --plan_step_size 0.35
-        --plan_temperature 0.40
-        --plan_k 4
-        --plan_return_strength 0.65
-        --plan_return_anchor_strategy periodic
-        --plan_anchor_period 15
-        --plan_dur_scale 1.0
-        --plan_dur_jitter 0.05
-        --plan_eng_scale 1.0
-        --plan_eng_jitter 0.05
-        --plan_cleanup_policy python_cleanup
+Changelog v2.1:
+  - Temporal interleaving: an event that is shorter than its step is repeated
+    with a crossfade; the restart could click.
+  - Return: the avoidance of heard events fades until the anchor is reached,
+    so a return brings back the identity and not only the place.
+  - Wide gaps between tight families are crossed in a few steps; exploration
+    and repulsion could stay in one family. Material without such gaps is
+    navigated as before.
+  - Selected events and heard events are counted separately, and the share of
+    the energy is reported next to the latent weight.
+  - A step size of 0 stops mutation; a wander of 0 removes all chance from
+    the journey.
+  - relative_time must start at 0 and rise in every row.
+  - Reports where event lengths were changed. No unused intensity track.
 
-
-Changelog v1.5:
-    - Corrected VAE log-variance backpropagation: reconstruction gradient now
-      includes the reparameterization epsilon term, KL gradients use the same
-      mean reduction as the reported KL loss, and log-variance exponentiation
-      is safely clipped. This fixes the learned latent geometry rather than
-      changing the navigation law.
-    - Pitch-preserving modes now keep pitch during per-step duration scaling;
-      the old np.interp duration resample pitch-shifted each mixed segment even
-      under preserve_f0 / preserve_spectral_envelope.
-    - RMS/loudness normalization now respects the plan's mean energy scale
-      instead of cancelling a uniform segment_energy_scale completely.
-    - Phase-safe mono extraction prevents anti-phase stereo cancellation in
-      event clips and RMS reference while preserving the historical channel
-      mean for ordinary stereo.
-    - Removed the fixed 0.3 ms Haas delay from the final stereo render; output
-      is phase-safe dual mono instead of a comb-filtering delayed duplicate.
-    - Output WAV is written as 32-bit FLOAT.
-    - Auto-plan anchor strategy "last" now uses the last pre-return position as
-      a stable anchor; the old i-1 anchor made the return pull identically zero.
-
-Architecture:
-    Stage 1 — Load audio, event table; load or generate navigation plan
-    Stage 2 — Extract fixed-size log-mel patches per event
-    Stage 3 — Train lightweight VAE on-the-fly (numpy only)
-    Stage 4 — Encode events → latent means μᵢ
-    Stage 5 — Execute navigation plan:
-              For each step:
-                * determine latent target position (drift/mutate/return/settle)
-                * find K nearest neighbors in latent space
-                * compute barycentric weights from inverse distances
-                * mix K event waveforms with those weights
-                * crossfade / smooth
-    Stage 6 — Normalize and write output.wav
-    Stage 7 — Write stats.txt
-    Stage 8 — Optional cleanup of Praat-created temp files
-
-Navigation plan modes:
-    drift   — small coherent steps from current latent position
-    mutate  — larger steps with temperature noise injection
-    return  — pull position toward an earlier anchor step
-    settle  — shrinking steps, low noise, converge
-
-No external model downloads. No internet. No PyTorch/TensorFlow/sklearn.
+Changelog v2.0 (v1.5 is not reproduced by any setting):
+  - Events start at onsets (spectral flux + energy, moved back to the start of
+    the rise) instead of at intensity peaks. Silent events are left out.
+  - Five latent spaces: spectral, morphological, gestural, harmonic, hybrid.
+    The whole event is represented, not only its central 32 frames, and the
+    pitch and harmonicity measured by Praat are now used.
+  - Distances are expressed in local units: 1 = the typical distance between
+    neighbouring events. Every step heads for material, so the path no longer
+    leaves the events behind and repeats one group.
+  - Navigation: local drift, exploration, mutation, attraction, repulsion,
+    return, orbit, settle, morphological journey, cycle, external CSV plan.
+  - Memory of the events already heard (avoid them, ignore, or go back).
+  - Weights: distance weights with a sharpness control that may change over
+    the piece, or a convex least-squares interpolation of the path position.
+  - Duration: fixed, emergent, or time-scaled. No hidden global stretch.
+  - Seven rendering strategies.
+  - Settings, temporary files and error reports go through files with names
+    that are unique to the run.
+No downloads, no pretrained model. Needs numpy, scipy, soundfile.
 """
 
-import sys
-import os
 import csv
 import math
+import os
+import sys
+import traceback
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-N_MELS     = 40
-MEL_FRAMES = 32
-XFADE_SEC  = 0.012     # crossfade between mixed segments (seconds)
+N_MELS = 40
+PATCH_FRAMES = 32
+FADE_IN_SEC = 0.004
+FADE_OUT_SEC = 0.015
+MAX_STEPS = 1000
+MAX_SECONDS = 1800.0
 
-# Prefix used by Praat for all temp files it creates.
-# Python only deletes files that start with this prefix.
-PRAAT_TEMP_PREFIX = "temp_latbary_"
+DEFAULTS = dict(
+    input_wav="", frames_csv="", output_wav="", stats_txt="", status_txt="",
+    events_out="", steps_out="", weights_out="", plan_csv="",
+    input_gain=1.0, seed=42,
+    segmentation="onsets", min_event=0.2, max_event=3.0,
+    latent_space="morphological", hybrid_weights="1 1 1 1", latent_size=8,
+    navigation="cycle", steps=0, step_size=1.0, wander=0.3, reach=1.0,
+    memory=0.5, memory_span=12.0, strength=0.65,
+    anchor="opening", anchor_event=1, anchor_period=15,
+    k=4, neighbours="nearest", weight_method="distance", sharpness="2 2 2",
+    duration_mode="fixed", duration=0.0,
+    dur_scale=1.0, dur_jitter=0.0, eng_scale=1.0, eng_jitter=0.0,
+    rendering="fusion", event_fit="cut", stereo_spread=0.8,
+    normalize="rms",
+)
+CHOICES = dict(
+    segmentation=("onsets", "regions", "grid"),
+    latent_space=("spectral", "morphological", "gestural", "harmonic", "hybrid"),
+    navigation=("cycle", "drift", "explore", "mutate", "attract", "repel",
+                "return", "orbit", "settle", "journey", "external"),
+    anchor=("opening", "centre", "event", "families", "periodic"),
+    neighbours=("nearest", "families"),
+    weight_method=("distance", "convex"),
+    duration_mode=("fixed", "emergent", "scaled"),
+    rendering=("fusion", "dominant", "interleave", "crossfade", "stagger",
+               "spatial", "spectral"),
+    event_fit=("cut", "stretch", "resample"),
+    normalize=("none", "peak", "rms"),
+)
+MODES = ("drift", "explore", "mutate", "attract", "repel", "return",
+         "orbit", "settle", "journey")
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Utilities
-# ═══════════════════════════════════════════════════════════════════════════
+class UserError(Exception):
+    """A problem to report to the user in one sentence, without a traceback."""
 
-def check_dependencies():
-    missing = []
-    for pkg in ["numpy", "soundfile", "scipy"]:
+
+# ===========================================================================
+# Settings
+# ===========================================================================
+
+def read_text(path):
+    """Praat writes ASCII, UTF-8 or UTF-16 depending on the characters."""
+    raw = open(path, "rb").read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
+def read_settings(path):
+    s = dict(DEFAULTS)
+    for line in read_text(path).splitlines():
+        key, eq, val = line.partition("=")
+        key = key.strip()
+        if not eq or key not in s:
+            continue
+        val = val.strip()
+        kind = type(DEFAULTS[key])
         try:
-            __import__(pkg)
-        except ImportError:
-            missing.append(pkg)
-    if missing:
-        print("ERROR: Missing packages: " + ", ".join(missing), file=sys.stderr)
-        print("Install with:  pip install " + " ".join(missing), file=sys.stderr)
-        sys.exit(1)
+            s[key] = val if kind is str else kind(float(val))
+        except ValueError:
+            raise UserError("Setting %s is not a number: %s" % (key, val))
+    for key, allowed in CHOICES.items():
+        if s[key] not in allowed:
+            raise UserError("Unknown value for %s: %s" % (key, s[key]))
+
+    def clip(key, lo, hi):
+        s[key] = max(lo, min(hi, s[key]))
+    clip("latent_size", 2, 32); clip("steps", 0, MAX_STEPS)
+    clip("step_size", 0.0, 10.0); clip("wander", 0.0, 3.0)
+    clip("reach", 0.0, 5.0); clip("memory", -1.0, 1.0)
+    clip("memory_span", 1.0, 1000.0); clip("strength", 0.0, 1.0)
+    clip("anchor_period", 2, MAX_STEPS); clip("k", 1, 8)
+    clip("min_event", 0.05, 5.0); clip("max_event", 0.1, 30.0)
+    s["max_event"] = max(s["max_event"], 2 * s["min_event"])
+    clip("dur_scale", 0.25, 4.0); clip("dur_jitter", 0.0, 0.9)
+    clip("eng_scale", 0.1, 3.0); clip("eng_jitter", 0.0, 0.9)
+    clip("stereo_spread", 0.0, 1.0)
+    return s
 
 
-def _is_praat_temp(path):
-    """Return True only for files that were created by Praat for this run."""
-    return os.path.basename(path).startswith(PRAAT_TEMP_PREFIX)
+def numbers(text, n, name):
+    try:
+        v = [float(t) for t in text.replace(",", " ").split()]
+    except ValueError:
+        raise UserError("%s must contain numbers only: %s" % (name, text))
+    if not v:
+        raise UserError("%s is empty." % name)
+    while len(v) < n:
+        v.append(v[-1])
+    return v[:n]
 
 
-def load_event_table(csv_path):
-    events = []
-    with open(csv_path, "r") as f:
-        header = f.readline().strip().split(",")
-        header = [h.strip() for h in header]
-        for line in f:
-            vals = line.strip().split(",")
-            if len(vals) != len(header):
-                continue
-            row = {}
-            for h, v in zip(header, vals):
-                try:
-                    row[h] = float(v)
-                except ValueError:
-                    row[h] = v.strip()
-            events.append(row)
-    return events
-
-
-def load_nav_plan(csv_path):
-    """Load navigation plan CSV produced by the AI planner (original schema)."""
-    plan = []
-    with open(csv_path, "r") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            plan.append({
-                'step_index':             int(row['step_index']),
-                'relative_time':          float(row['relative_time']),
-                'mode':                   row['mode'].strip(),
-                'step_size':              float(row['step_size']),
-                'temperature':            float(row['temperature']),
-                'k_neighbors':            int(row['k_neighbors']),
-                'return_anchor':          int(row['return_anchor']),
-                'return_strength':        float(row['return_strength']),
-                'segment_duration_scale': float(row['segment_duration_scale']),
-                'segment_energy_scale':   float(row['segment_energy_scale']),
-                'cleanup_policy':         row['cleanup_policy'].strip(),
-            })
-    return plan
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Plan Generator
-# ═══════════════════════════════════════════════════════════════════════════
-
-def generate_nav_plan(
-    n_steps,
-    mode_preset,
-    step_size,
-    temperature,
-    k_neighbors,
-    return_strength,
-    return_anchor_strategy,
-    anchor_period,
-    dur_scale,
-    dur_jitter,
-    eng_scale,
-    eng_jitter,
-    cleanup_policy,
-    seed=42,
-):
-    """
-    Generate a navigation plan in memory, returning a list of step-dicts
-    with exactly the same schema as load_nav_plan().
-
-    mode_preset values:
-        "drift"  — all steps are mode=drift
-        "mutate" — all steps are mode=mutate
-        "return" — all steps are mode=return
-        "cycle"  — first 1/3 drift, second 1/3 mutate, final 1/3 return
-
-    return_anchor_strategy values:
-        "center"   — return_anchor=-1 (Python interprets as latent center)
-        "step0"    — return_anchor=0
-        "last"     — anchor the contiguous return phase to the last step
-                     before that phase (stable target, not the previous return step)
-        "periodic" — return_anchor = last multiple of anchor_period before i
-
-    Jitter (if > 0) adds per-step uniform random perturbation around the
-    base scale values, clamped to safe ranges.
-    """
-    import random
-    rng = random.Random(seed)
-
-    # Clamp inputs to safe ranges
-    n_steps        = max(4, min(500, n_steps))
-    step_size      = max(0.0, min(1.0, step_size))
-    temperature    = max(0.0, min(1.0, temperature))
-    k_neighbors    = max(2, min(8, k_neighbors))
-    return_strength = max(0.0, min(1.0, return_strength))
-    anchor_period  = max(1, anchor_period)
-    dur_scale      = max(0.25, min(4.0, dur_scale))
-    eng_scale      = max(0.10, min(3.0, eng_scale))
-    dur_jitter     = max(0.0, dur_jitter)
-    eng_jitter     = max(0.0, eng_jitter)
-
-    valid_presets = {"drift", "mutate", "return", "cycle"}
-    if mode_preset not in valid_presets:
-        mode_preset = "drift"
-
-    valid_anchor_strats = {"center", "step0", "last", "periodic"}
-    if return_anchor_strategy not in valid_anchor_strats:
-        return_anchor_strategy = "center"
-
-    plan = []
-    # Stable anchor for the "last" strategy.  The old implementation used
-    # i-1 on every return step; because current_pos already equals step i-1,
-    # the return pull was exactly zero.  We instead freeze the last step before
-    # a contiguous return phase and keep returning toward that point.
-    last_non_return_idx = -1
-    last_return_anchor_idx = -1
-    previous_mode = None
-
-    # Pre-scan to find settle phase boundaries (for progressive decay)
-    settle_start_idx = None
-    settle_end_idx   = None
-    for i in range(n_steps):
-        frac = i / max(1, n_steps - 1)
-        is_settle = False
-        if mode_preset == "cycle" and frac >= 0.917:
-            is_settle = True
-        if is_settle:
-            if settle_start_idx is None:
-                settle_start_idx = i
-            settle_end_idx = i
-
-    for i in range(n_steps):
-        # ── Determine mode ──────────────────────────────────────────────────
-        if mode_preset == "drift":
-            mode = "drift"
-        elif mode_preset == "mutate":
-            mode = "mutate"
-        elif mode_preset == "return":
-            mode = "return"
-        else:  # "cycle": drift 1/3 | mutate 1/3 | return 1/4 | settle 1/12
-            frac = i / max(1, n_steps - 1)   # 0.0 … 1.0
-            if frac < 0.333:
-                mode = "drift"
-            elif frac < 0.667:
-                mode = "mutate"
-            elif frac < 0.917:
-                mode = "return"
-            else:
-                mode = "settle"
-
-        # ── Per-step step_size and temperature ─────────────────────────────
-        # Settle mode progressively decays both toward near-zero so the
-        # trajectory actually converges rather than drifting at constant rate.
-        if mode == "settle" and settle_start_idx is not None:
-            settle_span = max(1, settle_end_idx - settle_start_idx)
-            decay = 1.0 - (i - settle_start_idx) / settle_span  # 1.0 → 0.0
-            decay = max(0.02, decay)  # floor so last step isn't exactly zero
-            step_step_size   = step_size * decay
-            step_temperature = temperature * decay * decay  # faster cooldown
-        else:
-            step_step_size   = step_size
-            step_temperature = temperature
-
-        # ── Determine return_anchor ─────────────────────────────────────────
-        if mode == "return":
-            if return_anchor_strategy == "center":
-                anchor = -1          # execute_nav_plan treats -1 as center
-            elif return_anchor_strategy == "step0":
-                anchor = 0
-            elif return_anchor_strategy == "last":
-                if previous_mode != "return":
-                    # Entering a return phase: freeze the most recent point
-                    # outside that phase.  For an all-return plan, step 0 is
-                    # established first and becomes the stable anchor.
-                    if last_non_return_idx >= 0:
-                        last_return_anchor_idx = last_non_return_idx
-                    elif i > 0:
-                        last_return_anchor_idx = 0
-                    else:
-                        last_return_anchor_idx = -1
-                anchor = last_return_anchor_idx
-            else:  # "periodic"
-                # Last completed multiple of anchor_period before step i
-                if i == 0:
-                    anchor = -1
-                else:
-                    last_multiple = (i // anchor_period) * anchor_period
-                    anchor = last_multiple if last_multiple < i else max(0, last_multiple - anchor_period)
-            r_strength = return_strength
-        else:
-            anchor     = -1
-            r_strength = 0.0
-
-        # ── Apply jitter to duration/energy scales ──────────────────────────
-        if dur_jitter > 0.0:
-            jd = 1.0 + rng.uniform(-dur_jitter, dur_jitter)
-            step_dur_scale = max(0.25, min(4.0, dur_scale * jd))
-        else:
-            step_dur_scale = dur_scale
-
-        if eng_jitter > 0.0:
-            je = 1.0 + rng.uniform(-eng_jitter, eng_jitter)
-            step_eng_scale = max(0.10, min(3.0, eng_scale * je))
-        else:
-            step_eng_scale = eng_scale
-
-        # ── Assign cleanup_policy (only last step carries it) ───────────────
-        step_cleanup = cleanup_policy if i == n_steps - 1 else "none"
-
-        plan.append({
-            'step_index':             i,
-            'relative_time':          round(i / max(1, n_steps - 1), 6),
-            'mode':                   mode,
-            'step_size':              round(step_step_size, 6),
-            'temperature':            round(step_temperature, 6),
-            'k_neighbors':            k_neighbors,
-            'return_anchor':          anchor,
-            'return_strength':        round(r_strength, 4),
-            'segment_duration_scale': round(step_dur_scale, 4),
-            'segment_energy_scale':   round(step_eng_scale, 4),
-            'cleanup_policy':         step_cleanup,
-        })
-        if mode != "return":
-            last_non_return_idx = i
-        previous_mode = mode
-
-    # Fix first and last relative_time to be exactly 0.0 / 1.0
-    if plan:
-        plan[0]['relative_time']  = 0.0
-        plan[-1]['relative_time'] = 1.0
-
-    return plan
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Stage 2 — Log-Mel Patch Extraction
-# ═══════════════════════════════════════════════════════════════════════════
+# ===========================================================================
+# Events
+# ===========================================================================
 
 def build_mel_filterbank(sr, n_fft, n_mels):
     import numpy as np
@@ -376,58 +191,230 @@ def build_mel_filterbank(sr, n_fft, n_mels):
     return filterbank
 
 
-def extract_mel_patches(audio_mono, sr, events):
+def mel_frames(x, sr, hop):
+    """Mel power, one column per hop, centred frames of about 23 ms."""
     import numpy as np
+    n_fft = 2 ** int(round(math.log2(0.0232 * sr)))
+    fb = build_mel_filterbank(sr, n_fft, N_MELS)
+    win = np.hanning(n_fft)
+    pad = np.concatenate([np.zeros(n_fft // 2), x, np.zeros(n_fft)])
+    n = max(1, len(x) // hop + 1)
+    out = np.zeros((N_MELS, n))
+    for a in range(0, n, 2000):
+        ix = np.arange(a, min(n, a + 2000))
+        fr = pad[ix[:, None] * hop + np.arange(n_fft)[None, :]] * win
+        out[:, ix] = fb.dot((np.abs(np.fft.rfft(fr, axis=1)) ** 2).T)
+    return out
 
-    n_fft  = 1024
-    hop    = 256
-    window = np.hanning(n_fft)
-    mel_fb = build_mel_filterbank(sr, n_fft, N_MELS)
-    patches   = []
-    n_samples = len(audio_mono)
 
-    for ev in events:
-        s = int(float(ev["start_time"]) * sr)
-        e = int(float(ev["end_time"])   * sr)
-        s = max(0, min(s, n_samples))
-        e = max(s + 1, min(e, n_samples))
-        segment = audio_mono[s:e]
+def find_events(x, sr, s, notes):
+    """Return a list of (first sample, last sample) and what was done."""
+    import numpy as np
+    from scipy.ndimage import median_filter, uniform_filter1d
+    hop = max(1, int(round(0.005 * sr)))
+    n = len(x)
+    M = mel_frames(x, sr, hop)
+    top = M.max()
+    if top <= 0:
+        raise UserError("The selected Sound is silent.")
+    X = 10 * np.log10(M + top * 1e-7)
+    cs = np.concatenate([[0.0], np.cumsum(x.astype(np.float64) ** 2)])
+    w = int(0.005 * sr)
+    c = np.arange(X.shape[1]) * hop
+    lo, hi = np.clip(c - w, 0, n), np.clip(c + w, 0, n)
+    e = (cs[hi] - cs[lo]) / np.maximum(1, hi - lo)
+    edb = 10 * np.log10(np.maximum(e, 0) / max(e.max(), 1e-30) + 1e-10)
+    sounding = uniform_filter1d((edb > -60).astype(float), 11) > 0.09
 
-        n_frames = max(1, (len(segment) - n_fft) // hop + 1)
-        mel_spec = np.zeros((N_MELS, n_frames))
-        for fi in range(n_frames):
-            start = fi * hop
-            end   = start + n_fft
-            if end > len(segment):
-                frame = np.zeros(n_fft)
-                frame[:len(segment) - start] = segment[start:]
+    nmin = int(s["min_event"] * sr)
+    nmax = int(s["max_event"] * sr)
+    regions = []
+    d = np.diff(np.concatenate([[0], sounding.astype(int), [0]]))
+    for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0]):
+        regions.append((max(0, int(c[a])), min(n, int(b * hop))))
+
+    method = s["segmentation"]
+    cuts = []
+    if method == "onsets":
+        lag = 3
+        flux = np.zeros(X.shape[1])
+        flux[lag:] = np.maximum(0, X[:, lag:] - X[:, :-lag]).mean(0)
+        flux = uniform_filter1d(flux, 3)
+        thr = median_filter(flux, 101) + 1.5
+        cand = []
+        for t in range(1, len(flux) - 1):
+            a, b = max(0, t - 6), t + 7
+            if flux[t] > thr[t] and flux[t] == flux[a:b].max() and edb[t:t + 8].max() > -60:
+                q = t
+                a = max(0, t - 12)
+                q = a + int(np.argmin(edb[a:t + 1][::-1]))
+                q = t - (q - a)          # latest minimum before the rise
+                cand.append((flux[t], int(c[q])))
+        for _, p in sorted(cand, reverse=True):
+            if all(abs(p - q) >= nmin for q in cuts):
+                cuts.append(p)
+    bounds = []
+    if method == "grid":
+        bounds = [(a, min(n, a + nmin)) for a in range(0, n, nmin)]
+        bounds = [b for b in bounds if b[1] - b[0] > nmin // 2]
+    else:
+        # close gaps shorter than 80 ms, then divide every region at the onsets
+        merged = []
+        for a, b in regions:
+            if merged and a - merged[-1][1] < 0.08 * sr:
+                merged[-1] = (merged[-1][0], b)
             else:
-                frame = segment[start:end]
-            frame = (frame * window[:len(frame)]
-                     if len(frame) == n_fft else np.zeros(n_fft))
-            spec       = np.abs(np.fft.rfft(frame)) ** 2
-            mel_energy = mel_fb.dot(spec)
-            mel_spec[:, fi] = np.log(mel_energy + 1e-10)
+                merged.append((a, b))
+        for a, b in merged:
+            inner = sorted(q for q in cuts if a + nmin // 2 < q < b - nmin // 2)
+            pts = [a] + inner + [b]
+            bounds += list(zip(pts[:-1], pts[1:]))
+    out = []
+    for a, b in bounds:
+        parts = max(1, int(math.ceil((b - a) / nmax)))
+        for i in range(parts):
+            out.append((a + (b - a) * i // parts, a + (b - a) * (i + 1) // parts))
+    short = [q for q in out if q[1] - q[0] < 0.03 * sr]
+    out = [q for q in out if q[1] - q[0] >= 0.03 * sr]
+    loud = lambda q: edb[q[0] // hop:max(q[0] // hop + 1, q[1] // hop)].max() > -60
+    kept = [q for q in out if loud(q)]
+    dropped = len(out) - len(kept) + len(short)
+    if len(kept) < 4 and method != "grid" and n >= 4 * nmin:
+        notes.append("only %d events found, so equal parts were used" % len(kept))
+        t = dict(s); t["segmentation"] = "grid"
+        t["min_event"] = max(s["min_event"], min(0.5, n / sr / 8))
+        return find_events(x, sr, t, notes)
+    if not kept:
+        kept = [(0, n)]
+    return kept, dropped
 
-        if n_frames >= MEL_FRAMES:
-            offset = (n_frames - MEL_FRAMES) // 2
-            patch  = mel_spec[:, offset:offset + MEL_FRAMES]
-        else:
-            patch  = np.zeros((N_MELS, MEL_FRAMES))
-            offset = (MEL_FRAMES - n_frames) // 2
-            patch[:, offset:offset + n_frames] = mel_spec
-            for pi in range(offset):
-                patch[:, pi] = mel_spec[:, 0]
-            for pi in range(offset + n_frames, MEL_FRAMES):
-                patch[:, pi] = mel_spec[:, -1]
 
-        patches.append(patch.flatten())
-    return np.array(patches, dtype=np.float64)
+# ===========================================================================
+# What "similar" means: one matrix per latent space
+# ===========================================================================
+
+def load_frames(path):
+    """time, f0 (0 = unvoiced) and harmonicity in dB from Praat."""
+    import numpy as np
+    rows = []
+    if path and os.path.exists(path):
+        for r in csv.DictReader(read_text(path).splitlines()):
+            v = []
+            for key in ("time", "f0", "hnr"):
+                try:
+                    v.append(float(r[key]))
+                except (ValueError, TypeError, KeyError):
+                    v.append(float("nan"))
+            rows.append(v)
+    return np.array(rows) if rows else np.zeros((0, 3))
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Stage 3 — Numpy VAE (lightweight)
-# ═══════════════════════════════════════════════════════════════════════════
+def resample_cols(A, m):
+    """Average (or interpolate) the columns of A to m columns."""
+    import numpy as np
+    n = A.shape[1]
+    edges = np.linspace(0, n, m + 1)
+    cs = np.concatenate([np.zeros((A.shape[0], 1)), np.cumsum(A, axis=1)], axis=1)
+    at = np.stack([np.interp(edges, np.arange(n + 1), r) for r in cs])
+    return np.diff(at, axis=1) / (n / m)
+
+
+def describe_events(x, sr, events, frames):
+    """Four blocks of raw descriptors: spectral, morphological, gestural, harmonic."""
+    import numpy as np
+    spec, morph, gest, harm = [], [], [], []
+    hop = max(1, int(round(0.004 * sr)))
+    for a, b in events:
+        y = x[a:b].astype(np.float64)
+        M = mel_frames(y, sr, hop)
+        L = 10 * np.log10(M + max(M.max(), 1e-20) * 1e-6)
+        L = L - 10 * np.log10(max(M.mean(), 1e-20))       # level independent
+        p = M.sum(0) + 1e-20
+        spec.append(10 * np.log10(M.mean(1) / max(M.mean(), 1e-20) + 1e-6))
+        dur = math.log2((b - a) / sr)
+        morph.append(resample_cols(L, PATCH_FRAMES).flatten())
+        # energy gesture
+        env = np.sqrt(resample_cols((y ** 2)[None, :], PATCH_FRAMES)[0] + 1e-20)
+        edb = np.maximum(20 * np.log10(env / env.max()), -40)
+        fine = np.sqrt(np.convolve(y ** 2, np.ones(max(1, hop)) / max(1, hop), "same") + 1e-20)
+        pk = int(np.argmax(fine))
+        first = int(np.argmax(fine > 0.1 * fine[pk]))
+        attack = max(0.002, (pk - first) / sr)
+        half = len(fine) - pk
+        rel = fine[pk:] < 0.5 * fine[pk]
+        decay = (int(np.argmax(rel)) if rel.any() else half) / sr
+        tc = float((p * np.arange(len(p))).sum() / p.sum() / max(1, len(p)))
+        level = 10 * np.log10(np.mean(y ** 2) + 1e-12)
+        gest.append(list(edb / 40 * 1.0) + [math.log2(attack), math.log2(max(0.002, decay)),
+                    tc, dur, 20 * np.log10(np.abs(y).max() / (y.std() + 1e-12) + 1e-9), level])
+        # pitch, harmonicity, noise
+        fr = frames[(frames[:, 0] >= a / sr) & (frames[:, 0] < b / sr)] if len(frames) else frames
+        f0 = fr[:, 1][np.isfinite(fr[:, 1]) & (fr[:, 1] > 0)] if len(fr) else np.zeros(0)
+        voiced = len(f0) / max(1, len(fr))
+        st = 12 * np.log2(f0 / 100.0) if len(f0) else np.zeros(0)
+        # -200 dB is how Praat marks frames without any periodicity
+        h = fr[:, 2][np.isfinite(fr[:, 2])] if len(fr) else np.zeros(0)
+        h = np.maximum(h, -10.0)
+        S = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2 + 1e-20
+        band = S[max(1, int(50 * len(y) / sr)):max(3, int(min(8000, sr / 2) * len(y) / sr))]
+        m = len(band) // 200 + 1
+        band = band[:len(band) // m * m].reshape(-1, m).mean(1)
+        flat = 10 * np.log10(np.exp(np.log(band).mean()) / band.mean())
+        harm.append([np.median(st) if len(st) else np.nan,
+                     voiced,
+                     min(6.0, st.std()) if len(st) > 1 else np.nan,
+                     h.mean() if len(h) else np.nan,
+                     flat])
+    H = np.array(harm)
+    for j in range(H.shape[1]):              # not measurable -> middle value
+        bad = ~np.isfinite(H[:, j])
+        H[bad, j] = np.median(H[~bad, j]) if (~bad).any() else 0.0
+    return dict(spectral=np.array(spec), morphological=np.array(morph),
+                gestural=np.array(gest), harmonic=H), harm
+
+
+def scaled_block(name, A):
+    """Centre and scale a block so that its typical variance is 1 per column."""
+    import numpy as np
+    A = A - A.mean(0)
+    sd = A.std(0)
+    if name == "gestural":                   # envelope as one group + scalars
+        env = A[:, :PATCH_FRAMES] / max(sd[:PATCH_FRAMES].mean(), 0.02)
+        env = env * math.sqrt(4.0 / PATCH_FRAMES)
+        floor = np.array([0.5, 0.5, 0.05, 0.3, 1.5, 3.0])
+        sca = A[:, PATCH_FRAMES:] / np.maximum(sd[PATCH_FRAMES:], floor)
+        return np.hstack([env, sca * np.array([1, 1, 1, 0.7, 0.5, 0.5])])
+    if name == "harmonic":
+        floor = np.array([1.0, 0.1, 0.5, 2.0, 2.0])
+        return A / np.maximum(sd, floor)
+    return A / max(math.sqrt((sd ** 2).mean()), 1.0)   # dB: one scale for all bands
+
+
+def similarity_input(blocks, space, hybrid):
+    """The matrix that the VAE learns from."""
+    import numpy as np
+    if space != "hybrid":
+        return scaled_block(space, blocks[space])
+    parts = []
+    for name, w in zip(("spectral", "morphological", "gestural", "harmonic"), hybrid):
+        if w <= 0:
+            continue
+        A = scaled_block(name, blocks[name])
+        if A.shape[1] > 16:                  # rotate to few columns, keep distances
+            U, S, _ = np.linalg.svd(A, full_matrices=False)
+            r = min(16, len(S))
+            A = U[:, :r] * S[:r]
+        rms = math.sqrt(max((A ** 2).sum(1).mean(), 1e-12))
+        parts.append(A / rms * w)            # every block: same total spread x weight
+    if not parts:
+        raise UserError("At least one hybrid weight must be above 0.")
+    X = np.hstack(parts)
+    return X / max(math.sqrt((X ** 2).mean()), 1e-9)
+
+
+# ===========================================================================
+# Numpy VAE (unchanged from v1.5)
+# ===========================================================================
 
 class NumpyVAE:
     """
@@ -568,56 +555,465 @@ class NumpyVAE:
         return loss
 
 
-def train_vae(patches, latent_size, n_steps, seed):
+def learn_space(X, latent, seed):
+    """Train the VAE on this recording's events and return their latent means."""
     import numpy as np
-    n_events, input_dim = patches.shape
-    hidden_dim = max(latent_size * 2, min(256, int(np.sqrt(input_dim * latent_size))))
-    model = NumpyVAE(input_dim, hidden_dim, latent_size, seed)
-
-    mu_norm  = np.mean(patches, axis=0)
-    sig_norm = np.std(patches, axis=0) + 1e-8
-    X = (patches - mu_norm) / sig_norm
-
+    n, dim = X.shape
+    hidden = max(32, latent * 2, min(256, int(math.sqrt(dim * latent))))
+    model = NumpyVAE(dim, hidden, latent, seed)
+    steps = max(200, min(400, 80 + 3 * n))
     losses = []
-    lr = 0.003
-    for step in range(n_steps):
-        cl   = lr * (1.0 - 0.4 * step / n_steps)
-        loss = model.train_step(X, lr=cl, beta_kl=0.05, noise_std=0.3, l2=1e-4)
-        losses.append(loss)
-
-    model._norm_mu  = mu_norm
-    model._norm_sig = sig_norm
-    return model, losses
+    for i in range(steps):
+        losses.append(float(model.train_step(X, lr=0.003 * (1 - 0.4 * i / steps),
+                                             beta_kl=0.05, noise_std=0.3, l2=1e-4)))
+    mu, _ = model.encode(X)
+    return mu, losses
 
 
-def encode_events(model, patches):
+def pair_dist(A, B):
     import numpy as np
-    X = (patches - model._norm_mu) / model._norm_sig
-    mu, lv = model.encode(X)
-    return mu   # shape (n_events, latent_dim)
+    d = (A ** 2).sum(1)[:, None] + (B ** 2).sum(1)[None, :] - 2 * A.dot(B.T)
+    return np.sqrt(np.maximum(d, 0))
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Stage 5 — Latent Navigation + Barycentric Mixing
-# ═══════════════════════════════════════════════════════════════════════════
-
-def barycentric_weights(query_pos, neighbor_positions):
-    """
-    Inverse-distance barycentric weights for K neighbors.
-    query_pos:          (latent_dim,)
-    neighbor_positions: (K, latent_dim)
-    Returns:            (K,) weights summing to 1.
-    """
+def local_units(Z):
+    """Centre Z and express distances in units of the typical neighbour distance."""
     import numpy as np
-    dists = np.sqrt(np.sum((neighbor_positions - query_pos) ** 2, axis=1))
-    dists = np.maximum(dists, 1e-8)
-    inv   = 1.0 / dists
-    return inv / np.sum(inv)
+    Z = Z - Z.mean(0)
+    n = len(Z)
+    if n < 2:
+        return Z, 1.0
+    D = pair_dist(Z, Z)
+    np.fill_diagonal(D, np.inf)
+    D = np.sort(D, axis=1)[:, :min(3, n - 1)]
+    good = D[D > 1e-6 * max(1.0, np.abs(Z).max())]
+    unit = float(np.median(good)) if len(good) else 1.0
+    return Z / unit, unit
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Pitch preservation helpers
-# ═══════════════════════════════════════════════════════════════════════════
+def widest_gap(Z):
+    """Longest link in the shortest network that connects all events: how far
+    apart the most separate groups are, in local units."""
+    from scipy.sparse.csgraph import minimum_spanning_tree
+    if len(Z) < 2:
+        return 0.0
+    return float(minimum_spanning_tree(pair_dist(Z, Z)).toarray().max())
+
+
+def find_families(Z, seed):
+    """k-means with the number of families (2-6) chosen by the silhouette."""
+    import numpy as np
+    n = len(Z)
+    if n < 4 or np.allclose(Z, Z[0]):
+        return np.zeros(n, int), np.array([0])
+    rng = np.random.RandomState(seed)
+    D = pair_dist(Z, Z)
+    best = None
+    for k in range(2, min(6, n // 2) + 1):
+        for _ in range(6):
+            C = [Z[rng.randint(n)]]
+            for _ in range(k - 1):
+                d2 = np.min(pair_dist(Z, np.array(C)) ** 2, axis=1)
+                C.append(Z[rng.choice(n, p=d2 / d2.sum())] if d2.sum() > 0 else Z[rng.randint(n)])
+            C = np.array(C)
+            for _ in range(40):
+                lab = np.argmin(pair_dist(Z, C), axis=1)
+                new = np.array([Z[lab == j].mean(0) if (lab == j).any() else C[j] for j in range(k)])
+                if np.allclose(new, C):
+                    break
+                C = new
+            if len(set(lab)) < k:
+                continue
+            means = np.array([D[:, lab == j].sum(1) for j in range(k)]).T
+            cnt = np.bincount(lab, minlength=k)
+            own = means[np.arange(n), lab] / np.maximum(1, cnt[lab] - 1)
+            oth = means / cnt
+            oth[np.arange(n), lab] = np.inf
+            b = oth.min(1)
+            sil = np.where(cnt[lab] > 1, (b - own) / np.maximum(np.maximum(b, own), 1e-12), 0).mean()
+            if best is None or sil > best[0] + 1e-9:
+                best = (sil, lab)
+    if best is None:
+        return np.zeros(n, int), np.array([0])
+    # number the families by their first appearance in the recording
+    order, lab = {}, best[1]
+    for q in lab:
+        order.setdefault(q, len(order))
+    lab = np.array([order[q] for q in lab])
+    med = []
+    for j in range(lab.max() + 1):
+        ix = np.where(lab == j)[0]
+        med.append(ix[np.argmin(D[np.ix_(ix, ix)].sum(1))])
+    return lab, np.array(med)
+
+
+# ===========================================================================
+# Plan: one row per step
+# ===========================================================================
+
+def build_plan(s, n_steps):
+    """Which mode governs each step, with the length of its phase."""
+    import random
+    rng = random.Random(s["seed"])
+    sh = numbers(s["sharpness"], 3, "Sharpness")
+    nav, n, per = s["navigation"], n_steps, s["anchor_period"]
+    if nav == "cycle":
+        cut = [round(n * f) for f in (1 / 3, 2 / 3, 11 / 12)]
+        modes = ["drift" if i < cut[0] else "mutate" if i < cut[1] else
+                 "return" if i < cut[2] else "settle" for i in range(n)]
+    elif nav == "return":                    # departures and returns
+        away = max(1, int(round(per * 0.6)))
+        modes = ["drift" if i % per < away else "return" for i in range(n)]
+        for i in range(max(0, n - max(1, per - away)), n):
+            modes[i] = "return"              # always finish at home
+    else:
+        modes = [nav] * n
+    plan = []
+    for i, m in enumerate(modes):
+        u = i / max(1, n - 1)
+        sharp = sh[0] + (sh[1] - sh[0]) * 2 * u if u < 0.5 else sh[1] + (sh[2] - sh[1]) * (2 * u - 1)
+        plan.append(dict(
+            mode=m, relative_time=None, step_size=s["step_size"], wander=s["wander"],
+            k=s["k"], strength=s["strength"], anchor_step=None,
+            # departures look for new material even if the returns look for the old
+            memory=abs(s["memory"]) if nav == "return" and m == "drift" else s["memory"],
+            target_event=None, sharpness=max(0.0, sharp),
+            dur_scale=max(0.1, s["dur_scale"] * (1 + rng.uniform(-1, 1) * s["dur_jitter"])),
+            eng_scale=max(0.02, s["eng_scale"] * (1 + rng.uniform(-1, 1) * s["eng_jitter"]))))
+    return mark_phases(plan, s)
+
+
+def mark_phases(plan, s):
+    """Add the position inside the phase; attraction changes goal every period."""
+    i, per = 0, s["anchor_period"]
+    while i < len(plan):
+        j = i
+        while (j < len(plan) and plan[j]["mode"] == plan[i]["mode"]
+               and not (plan[i]["mode"] == "attract" and s["anchor"] == "families" and j - i >= per)):
+            j += 1
+        for q in range(i, j):
+            plan[q]["at"], plan[q]["of"] = q - i, j - i
+        i = j
+    return plan
+
+
+def load_plan(path, s):
+    """External CSV. Columns of v1.5 plus optional weight_sharpness, memory,
+    target_event. Only 'mode' is required; empty cells take the form's value."""
+    if not path or not os.path.exists(path):
+        raise UserError("Navigation plan not found: %s" % path)
+    sh = numbers(s["sharpness"], 3, "Sharpness")
+    plan = []
+    rows = list(csv.DictReader(read_text(path).splitlines()))
+    if not rows or "mode" not in rows[0]:
+        raise UserError("The navigation plan needs a header line with a 'mode' column.")
+    if len(rows) > MAX_STEPS:
+        raise UserError("The navigation plan has more than %d steps." % MAX_STEPS)
+    names = {"exploration": "explore", "mutation": "mutate", "attraction": "attract",
+             "repulsion": "repel"}
+    for i, r in enumerate(rows):
+        def get(key, default):
+            v = (r.get(key) or "").strip()
+            if v == "":
+                return default
+            try:
+                f = float(v)
+            except ValueError:
+                f = float("nan")
+            if not math.isfinite(f):
+                raise UserError("Plan row %d: %s is not a number (%s)." % (i + 1, key, v))
+            return f
+        mode = (r["mode"] or "").strip().lower()
+        mode = names.get(mode, mode)
+        if mode not in MODES:
+            raise UserError("Plan row %d: unknown mode '%s'." % (i + 1, mode))
+        u = i / max(1, len(rows) - 1)
+        base = sh[0] + (sh[1] - sh[0]) * 2 * u if u < 0.5 else sh[1] + (sh[2] - sh[1]) * (2 * u - 1)
+        anc = get("return_anchor", None)
+        tgt = get("target_event", None)
+        plan.append(dict(
+            mode=mode, relative_time=get("relative_time", None),
+            step_size=max(0.0, get("step_size", s["step_size"])),
+            wander=max(0.0, get("temperature", s["wander"])),
+            k=int(max(1, min(8, get("k_neighbors", s["k"])))),
+            strength=max(0.0, min(1.0, get("return_strength", s["strength"]))),
+            memory=max(-1.0, min(1.0, get("memory", s["memory"]))),
+            anchor_step=None if anc is None else int(anc),
+            target_event=None if tgt is None or tgt < 1 else int(tgt) - 1,
+            sharpness=max(0.0, get("weight_sharpness", base)),
+            dur_scale=max(0.1, min(10.0, get("segment_duration_scale", s["dur_scale"]))),
+            eng_scale=max(0.0, min(10.0, get("segment_energy_scale", s["eng_scale"])))))
+    return mark_phases(plan, s)
+
+
+# ===========================================================================
+# Weights
+# ===========================================================================
+
+def distance_weights(d, sharpness):
+    """w_i ~ exp(-sharpness * (d_i - d_min) / mean extra distance).
+    0 = equal parts; about 2 = one leading event with audible companions;
+    6 or more = practically one event. Independent of the size of the space."""
+    import numpy as np
+    d = np.asarray(d, float)
+    if len(d) == 1:
+        return np.ones(1)
+    g = d - d.min()
+    w = np.exp(-sharpness * g / max(g.sum() / (len(d) - 1), 0.02))
+    return w / w.sum()
+
+
+def convex_weights(q, P):
+    """Weights >= 0 with sum 1 that bring sum(w P) as near to q as possible."""
+    import numpy as np
+    k = len(P)
+    if k == 1:
+        return np.ones(1), float(np.linalg.norm(P[0] - q))
+    G = P.dot(P.T)
+    lam = 1e-6 * max(np.trace(G) / k, 1e-9)
+    G = G + lam * np.eye(k)
+    b = P.dot(q)
+    best = None                              # exact: test every face (k <= 8)
+    for mask in range(1, 2 ** k):
+        ix = [i for i in range(k) if mask >> i & 1]
+        m = len(ix)
+        A = np.ones((m + 1, m + 1)); A[m, m] = 0
+        A[:m, :m] = G[np.ix_(ix, ix)]
+        try:
+            sol = np.linalg.solve(A, np.append(b[ix], 1.0))[:m]
+        except np.linalg.LinAlgError:
+            continue
+        if sol.min() < -1e-12:
+            continue
+        f = 0.5 * sol.dot(G[np.ix_(ix, ix)]).dot(sol) - b[ix].dot(sol)
+        if best is None or f < best[0]:
+            best = (f, ix, sol)
+    w = np.zeros(k)
+    w[best[1]] = np.maximum(best[2], 0)
+    w /= w.sum()
+    return w, float(np.linalg.norm(w.dot(P) - q))
+
+
+# ===========================================================================
+# Navigation
+# ===========================================================================
+
+def navigate(plan, Z, fam, med, s, seed):
+    """Walk through the plan. Positions are in local units, origin = centre."""
+    import numpy as np
+    rng = np.random.RandomState(seed)
+    n, L = Z.shape
+    D = pair_dist(Z, Z)
+    nf = len(med)
+    recent = np.zeros(n)                     # 1 = just heard, fades with memory_span
+    count = np.zeros(n)
+    tired = np.zeros(n)                      # grows while one event keeps leading
+    fade = math.exp(-1.0 / s["memory_span"])
+    radius = float(np.percentile(np.linalg.norm(Z, axis=1), 95)) if n > 1 else 1.0
+    # Up to GAP units count as ordinary distance. Wider gaps are crossed in about
+    # GAP / step size steps, however far apart the families are.
+    GAP = 6.0
+    scale = max(1.0, widest_gap(Z) / GAP)
+    centre = np.zeros(L)
+    pos, head = Z[0].copy(), np.zeros(L)
+    target, held = None, 0
+    trail, out = [], []
+    turn = 0
+    way = 0.0                                # distance to the target when it was chosen
+    tracked = None
+
+    def noise(size):
+        v = rng.randn(L)
+        return v / math.sqrt(L) * size
+
+    def anchor_point(row, i):
+        if row["target_event"] is not None:
+            return Z[min(n - 1, row["target_event"])]
+        if row["anchor_step"] is not None:
+            a = row["anchor_step"]
+            return trail[a] if 0 <= a < len(trail) else centre
+        a = s["anchor"]
+        if a == "centre":
+            return centre
+        if a == "event":
+            return Z[max(0, min(n - 1, s["anchor_event"] - 1))]
+        if a == "families":
+            return Z[med[turn % nf]]
+        if a == "periodic" and trail:
+            last = (i - 1) // s["anchor_period"] * s["anchor_period"]
+            if row["mode"] == "return":      # the point that opened the previous period
+                last = max(0, (i - row["at"] - 1) // s["anchor_period"] * s["anchor_period"])
+            return trail[last]
+        return Z[0]
+
+    def toward(goal, size):
+        size = size * max(1.0, way / GAP)
+        v = goal - pos
+        r = np.linalg.norm(v)
+        return v if r <= size else v / r * size
+
+    def patience(limit, size):
+        """Steps before a new target is chosen; longer for a wide crossing."""
+        return limit if way <= GAP or size <= 0 else max(limit, int(math.ceil(GAP / size)) + 1)
+
+    def pick(score):
+        return int(np.argmin(score + 1e-6 * rng.rand(n)))
+
+    for i, row in enumerate(plan):
+        mode, step, wander = row["mode"], row["step_size"], row["wander"]
+        mem, at, of = row["memory"], row["at"], row["of"]
+        u = at / max(1, of - 1)
+        avoid = 2.0 * mem * recent
+        if at == 0:
+            target = tracked = None
+            if mode == "attract":
+                here = np.linalg.norm(Z[med] - pos, axis=1)
+                if s["anchor"] == "families" and i > 0 or here[turn % nf] < 1:
+                    turn += 1
+        if i == 0 and mode in ("drift", "explore", "repel", "return") and row["target_event"] is None:
+            pass                             # begin exactly at the opening event
+        elif row["target_event"] is not None and mode not in ("attract", "return", "orbit", "settle"):
+            tgt = min(n - 1, row["target_event"])
+            if tracked != tgt:
+                tracked, way = tgt, float(np.linalg.norm(Z[tgt] - pos))
+            pos = pos + toward(Z[tgt], step) + noise(wander * step * 0.5)
+        elif mode == "drift":
+            d = np.linalg.norm(Z - pos, axis=1)
+            if target is None or d[target] < 0.35 or held >= patience(6, step):
+                near = np.argsort(d)[:max(6, row["k"] + 2)]
+                sc = np.full(n, np.inf)
+                v = Z[near] - pos
+                cos = v.dot(head) / (np.linalg.norm(v, axis=1) + 1e-9)
+                sc[near] = d[near] + avoid[near] - 0.5 * cos + 3.0 * (d[near] < 0.35) \
+                    + 0.5 * wander * rng.rand(len(near))
+                target, held = int(np.argmin(sc)), 0
+                way = float(d[target])
+            held += 1
+            pos = pos + toward(Z[target] * s["reach"], step) + noise(wander * step * 0.5)
+        elif mode in ("explore", "repel"):
+            d = np.linalg.norm(Z - pos, axis=1)
+            if target is None or d[target] < 0.5 or held >= patience(8, 2 * step):
+                if mode == "explore":        # least visited family, least heard event
+                    heard = np.array([count[fam == j].mean() for j in range(nf)])
+                    heard[fam[int(np.argmin(d))]] += 1e-3
+                    j = int(np.argmin(heard + 1e-4 * rng.rand(nf)))
+                    target = pick(np.where(fam == j, count * 5 + 0.2 * d + rng.rand(n), 1e9))
+                else:                        # farthest from what is still remembered
+                    far = D.dot(recent) / max(recent.sum(), 1e-9)
+                    target = pick(-far + (3 * recent + count * 0.5) * scale)
+                held = 0
+                way = float(d[target])
+            held += 1
+            pos = pos + toward(Z[target] * s["reach"], 2 * step) + noise(wander * step * 0.5)
+        elif mode == "mutate":
+            d = np.linalg.norm(Z - pos, axis=1)
+            if step > 0:                     # size of the leap; 0 = no leap
+                want = np.quantile(d, min(1.0, 0.6 * step if step < 1 else 0.3 + 0.3 * step))
+                tgt = pick(np.abs(d - want) + 2 * avoid + 3.0 * (d < 0.35) + wander * rng.rand(n))
+                pos = Z[tgt] * s["reach"] + noise(wander * 0.5)
+        elif mode == "attract":
+            goal = anchor_point(row, i)
+            if i == 0 and n > 1:             # begin far away, so there is a way to go
+                pos = Z[int(np.argmax(np.linalg.norm(Z - goal, axis=1)))].copy()
+            else:
+                left = of - at
+                frac = 1.0 / (1.0 + (left - 1) * (1 - 0.8 * row["strength"]))
+                pos = pos + (goal - pos) * frac + noise(wander * step * 0.5 * (1 - u))
+            mem = mem * (1 - u ** 12) if mem > 0 else mem   # arrive at one identity
+        elif mode == "return":
+            goal = anchor_point(row, i)
+            left = of - at                   # arrive with the end of the phase
+            frac = 1.0 / (1.0 + (left - 1) * (1 - 0.8 * row["strength"]))
+            pos = pos + (goal - pos) * frac + noise(wander * step * 0.5)
+            # Arriving means hearing the anchor again: avoidance fades on the way.
+            mem = mem * (1 - ((at + 1) / of) ** 4) if mem > 0 else mem
+        elif mode == "orbit":
+            if at == 0:
+                hub = anchor_point(row, i).copy()
+                dh = np.linalg.norm(Z - hub, axis=1)
+                near = np.argsort(dh)[:max(3, min(n, 9))]
+                U = np.linalg.svd(Z[near] - Z[near].mean(0) + 1e-9 * rng.randn(len(near), L),
+                                  full_matrices=False)[2]
+                ax1 = U[0]
+                ax2 = U[1] if len(U) > 1 else np.zeros(L)
+                size = max(0.5, float(np.mean(np.sort(dh)[1:6]))) if n > 1 else 1.0
+                ang = 0.0
+            else:
+                ang += 0.6 * step
+            pos = hub + s["reach"] * size * (math.cos(ang) * ax1 + math.sin(ang) * ax2) \
+                + noise(wander * 0.3)
+        elif mode == "settle":
+            if at == 0:
+                if of == len(plan):          # a whole piece of settling: start afar
+                    goal = anchor_point(row, i).copy()
+                    pos = Z[int(np.argmax(np.linalg.norm(Z - goal, axis=1)))].copy()
+                elif row["target_event"] is not None or row["anchor_step"] not in (None, -1):
+                    goal = anchor_point(row, i).copy()
+                else:
+                    goal = Z[int(np.argmin(np.linalg.norm(Z - pos, axis=1)))].copy()
+            else:
+                pos = pos + (goal - pos) / (of - at) * (1 + row["strength"]) / 1.0 \
+                    if of - at > 1 else goal.copy()
+                pos = pos + noise(wander * step * 0.5 * (1 - u) ** 2)
+            mem = mem * (1 - u)
+        elif mode == "journey":
+            if at == 0:                      # nearest-first tour of the families
+                j = int(fam[0]) if i == 0 else int(fam[int(np.argmin(np.linalg.norm(Z - pos, axis=1)))])
+                tour, rest = [j], set(range(nf)) - {j}
+                while rest:
+                    j = min(rest, key=lambda q: D[med[tour[-1]], med[q]])
+                    tour.append(j); rest.discard(j)
+            a = u * len(tour) * 0.999999     # half of each share stays, half travels
+            j = int(a); f = a - j
+            here = Z[med[tour[j]]]
+            goal = here
+            if f > 0.6 and j + 1 < len(tour):
+                goal = here + (Z[med[tour[j + 1]]] - here) * (f - 0.6) / 0.4
+            pos = goal * s["reach"] + noise(2 * wander * step * 0.8)
+
+        # deliberate excursions only: never farther than the reach allows
+        r = np.linalg.norm(pos)
+        lim = max(1.0, s["reach"]) * radius * 1.25
+        if r > lim > 0:
+            pos = pos * lim / r
+            target = None
+        prev = trail[-1] if trail else pos
+        mv = pos - prev
+        if np.linalg.norm(mv) > 1e-9:
+            head = 0.6 * head + 0.4 * mv / np.linalg.norm(mv)
+        trail.append(pos.copy())
+
+        # neighbours: remembered events count as farther (memory > 0) or nearer (< 0)
+        d = np.linalg.norm(Z - pos, axis=1)
+        if mem >= 0:
+            de = d + mem * (2.0 * recent + tired) * (1.0 + 0.5 * d)
+        else:
+            de = d * (1 + 0.7 * mem * np.minimum(1, np.maximum(recent, 0.5 * (count > 0))))
+        k = min(row["k"], n)
+        if s["neighbours"] == "families" and nf > 1:
+            best = [int(np.where(fam == j)[0][np.argmin(de[fam == j])]) for j in range(nf)]
+            nn = np.array(sorted(best, key=lambda q: de[q])[:k])
+        else:
+            nn = np.argsort(de, kind="stable")[:k]
+        miss = float("nan")
+        if s["weight_method"] == "convex":
+            w, miss = convex_weights(pos, Z[nn])
+            o = np.argsort(-w, kind="stable")
+            nn, w = nn[o], w[o]
+        else:
+            w = distance_weights(de[nn], row["sharpness"])
+        recent *= fade
+        recent[nn] = np.maximum(recent[nn], w / w.max())
+        count[nn] += w
+        tired *= 0.5
+        tired[nn[0]] = 2 * tired[nn[0]] + 1
+        out.append(dict(pos=pos.copy(), nn=nn, w=w, near=float(d.min()), miss=miss, mode=mode))
+    return out
+
+
+# ===========================================================================
+# Rendering
+# ===========================================================================
 
 def _pad_or_trim(clip, target_len):
     """
@@ -652,13 +1048,13 @@ def _pad_or_trim(clip, target_len):
         return out
 
 
-def _phase_vocoder_stretch(clip, target_len):
+def _phase_vocoder_stretch(clip, target_len, n_fft=2048):
     """
     Time-stretch `clip` to `target_len` samples using a phase vocoder.
     Preserves spectral envelope (formants) and pitch.
 
     Design choices that prevent clicks:
-    - n_fft=2048, hop=n_fft//4=512  →  75% overlap.
+    - hop = n_fft//4  →  75% overlap.
       A Hann window OLA-summed at 75% overlap produces a flat envelope
       (sum ≈ n_fft/2 per sample), so the OLA normalisation never goes
       near zero except at the very edges of the buffer.
@@ -676,8 +1072,7 @@ def _phase_vocoder_stretch(clip, target_len):
     """
     import numpy as np
 
-    n_fft   = 2048
-    hop_out = n_fft // 4          # 512 — 75% overlap for Hann window
+    hop_out = n_fft // 4          # 75% overlap for the Hann window
 
     clip = np.asarray(clip, dtype=np.float32)
     n    = len(clip)
@@ -772,680 +1167,433 @@ def _phase_vocoder_stretch(clip, target_len):
     return result
 
 
-def prepare_clip_for_mixing(clip, target_len, pitch_mode):
-    """
-    Bring a raw event clip to `target_len` samples using the chosen
-    pitch preservation strategy.
+CHANGED = []                                 # length factors, for the report
 
-    pitch_mode:
-        "off"                    — linear resample (original behaviour,
-                                   may shift pitch if clip lengths differ)
-        "preserve_f0"            — pad / trim without resampling
-                                   (duration changes, pitch is unchanged)
-        "preserve_spectral_envelope" — phase-vocoder time-stretch
-                                   (duration matches target_len exactly,
-                                    spectral envelope and pitch preserved)
-    """
+
+def change_length(c, m, how):
+    """Bring a clip to m samples. 'resample' moves the pitch, 'stretch' does not."""
     import numpy as np
-    clip = np.asarray(clip, dtype=np.float32)
-    n    = len(clip)
-
-    if n == target_len:
-        return clip.copy()
-
-    if pitch_mode == "preserve_f0":
-        return _pad_or_trim(clip, target_len)
-
-    elif pitch_mode == "preserve_spectral_envelope":
-        return _phase_vocoder_stretch(clip, target_len)
-
-    else:  # "off" — original linear-interpolation resample
-        t_src = np.linspace(0, n - 1, target_len)
-        return np.interp(t_src, np.arange(n), clip).astype(np.float32)
+    n = len(c)
+    m = max(8, int(m))
+    if n == m:
+        return c.copy()
+    CHANGED.append(m / n)
+    if how == "resample":
+        return np.interp(np.linspace(0, n - 1, m), np.arange(n), c)
+    size = 2048 if n >= 8192 else 1024 if n >= 3072 else 512
+    if n < size:
+        return _pad_or_trim(c, m).astype(np.float64)
+    return _phase_vocoder_stretch(c, m, size).astype(np.float64)
 
 
-def execute_nav_plan(plan, Z, clips, audio, sr, target_samples, seed,
-                     pitch_mode="off"):
-    """
-    Walk through ALL steps in the navigation plan (every step is always
-    rendered regardless of accumulated duration).  After all steps have
-    been rendered the concatenated mono stream is time-normalized via
-    linear resampling to exactly target_samples, then converted to stereo.
-    This guarantees:
-        len(step_stats) == len(plan)   (reported as "Used: N / N")
-        output duration == requested duration
-
-    return_anchor=-1 is a first-class sentinel meaning "use the latent
-    centroid as the anchor" (center of all encoded events).
-
-    pitch_mode: "off" | "preserve_f0" | "preserve_spectral_envelope"
-        Controls how clips are brought to target_len before barycentric
-        mixing.  See prepare_clip_for_mixing() for details.
-
-    Returns: (stereo_array, step_stats, anchor_positions, stop_reason)
-        stop_reason: "all_steps_rendered"
-    """
+def edges(c, fi, fo):
+    """Short raised-cosine edges, so that no cut can click."""
     import numpy as np
+    c = c.copy()
+    a, b = min(fi, len(c) // 4), min(fo, len(c) // 2)
+    if a > 0:
+        c[:a] *= 0.5 - 0.5 * np.cos(np.pi * (np.arange(a) + 0.5) / a)
+    if b > 0:
+        c[-b:] *= 0.5 + 0.5 * np.cos(np.pi * (np.arange(b) + 0.5) / b)
+    return c
 
-    rng = np.random.RandomState(seed)
-    n_events, latent_dim = Z.shape
 
-    xfade    = max(4, int(XFADE_SEC * sr))
-    angle_xf = np.linspace(0, np.pi / 2, xfade, dtype=np.float32)
-    fade_in  = np.sin(angle_xf)
-    fade_out = np.cos(angle_xf)
+def looped(c, m, x):
+    """At least m samples of c. A repeat fades in over the last x samples of
+    the previous pass (equal gain), so the seam has no jump."""
+    import numpy as np
+    n = len(c)
+    if n >= m:
+        return c
+    x = min(x, n // 4)
+    hop = n - x
+    out = np.zeros(hop * int(math.ceil((m - x) / hop)) + x + n)
+    up = 0.5 - 0.5 * np.cos(np.pi * (np.arange(x) + 0.5) / max(1, x))
+    a = 0
+    while a < m:
+        q = c.copy()
+        if a > 0:
+            q[:x] *= up
+        if a + hop < m:
+            q[n - x:] *= up[::-1]
+        out[a:a + n] += q
+        a += hop
+    return out[:m]
 
-    # Latent centroid — used when return_anchor == -1
-    center      = np.mean(Z, axis=0)
-    current_pos = center.copy()
-    velocity    = np.zeros(latent_dim)
 
-    # Record anchor positions per step (step_index → latent position)
-    anchor_positions = {}
+def add(buf, c, at):
+    m = min(len(c), len(buf) - at)
+    if m > 0:
+        buf[at:at + m] += c[:m]
 
-    # Pre-allocate a generous buffer; we grow it as needed.
-    # We no longer hard-stop at target_samples during the loop.
-    mean_clip_len = int(np.mean([len(c) for c in clips]))
-    buf_size  = mean_clip_len * (len(plan) + 4)
-    output    = np.zeros(buf_size, dtype=np.float32)
-    write_ptr = 0
-    step_stats = []
 
-    for si, step in enumerate(plan):
-        mode          = step['mode']
-        step_size     = step['step_size']
-        temperature   = step['temperature']
-        K             = min(step['k_neighbors'], n_events)
-        return_anchor = step['return_anchor']
-        return_str    = step['return_strength']
-        dur_scale     = step['segment_duration_scale']
-        eng_scale     = step['segment_energy_scale']
+def spectral_mix(cs, w, sr):
+    """Weighted mean of the magnitudes (square-root law), phase of the leader."""
+    import numpy as np
+    n = len(cs[0])
+    size = min(2 ** int(round(math.log2(0.0232 * sr))), 2 ** int(math.log2(max(16, n))))
+    hop = size // 4
+    win = np.hanning(size + 1)[:-1]
+    num = (n + 2 * size) // hop + 1
+    ix = np.arange(num)[:, None] * hop + np.arange(size)[None, :]
+    F = [np.fft.rfft(np.concatenate([np.zeros(size), c, np.zeros(3 * size)])[ix] * win, axis=1) for c in cs]
+    mag = sum(a * np.sqrt(np.abs(f)) for a, f in zip(w, F)) ** 2
+    lead = F[int(np.argmax(w))]
+    G = mag * np.exp(1j * np.angle(lead))
+    fr = np.fft.irfft(G, size, axis=1) * win
+    out = np.zeros(num * hop + size)
+    nor = np.zeros_like(out)
+    for q in range(num):
+        out[q * hop:q * hop + size] += fr[q]
+        nor[q * hop:q * hop + size] += win ** 2
+    y = (out / np.maximum(nor, 0.1 * nor.max()))[size:size + n]
+    want = math.sqrt(sum(a * np.mean(c ** 2) for a, c in zip(w, cs)))
+    have = math.sqrt(np.mean(y ** 2)) if len(y) else 0
+    return y * (want / have if have > 1e-12 else 0.0)
 
-        # ── 1. Compute latent displacement ─────────────────────────────────
-        if mode in ('drift', 'settle'):
-            noise = rng.randn(latent_dim) * temperature
-            vnorm = np.linalg.norm(velocity)
-            if vnorm < 1e-6:
-                # Seed a unit direction so a directed drift still moves when
-                # temperature is 0. Without this, velocity never leaves zero
-                # and the walk is frozen regardless of step_size (step_size
-                # became a dead knob whenever temperature was low). This
-                # decouples step_size (= drift distance) from temperature
-                # (= added wander).
-                target_dir = rng.randn(latent_dim)
-                target_dir = target_dir / (np.linalg.norm(target_dir) + 1e-8)
-            else:
-                target_dir = velocity / vnorm
-            new_pos = current_pos + target_dir * step_size + noise * step_size
 
-        elif mode == 'mutate':
-            noise = rng.randn(latent_dim)
-            noise = noise / (np.linalg.norm(noise) + 1e-8)
-            jitter  = rng.randn(latent_dim) * temperature
-            new_pos = current_pos + noise * step_size + jitter
-
-        elif mode == 'return':
-            # return_anchor == -1  →  pull toward latent centroid
-            if return_anchor == -1:
-                anchor_pos = center
-            elif return_anchor in anchor_positions:
-                anchor_pos = anchor_positions[return_anchor]
-            else:
-                # Requested anchor not yet recorded; fall back to center
-                anchor_pos = center
-
-            pull    = anchor_pos - current_pos
-            noise   = rng.randn(latent_dim) * temperature * step_size
-            new_pos = current_pos + return_str * pull * step_size + noise
-
-        else:
-            # Unknown mode → treat as drift
-            noise   = rng.randn(latent_dim) * temperature * step_size
-            new_pos = current_pos + noise
-
-        # Record position for potential future return references
-        anchor_positions[si] = new_pos.copy()
-
-        # Update smoothed velocity
-        velocity    = 0.7 * velocity + 0.3 * (new_pos - current_pos)
-        current_pos = new_pos
-
-        # ── 2. K nearest neighbors ─────────────────────────────────────────
-        dists_to_events = np.sqrt(np.sum((Z - current_pos) ** 2, axis=1))
-        nn_indices   = np.argsort(dists_to_events)[:K]
-        nn_positions = Z[nn_indices]
-
-        # ── 3. Barycentric weights ─────────────────────────────────────────
-        weights = barycentric_weights(current_pos, nn_positions)
-
-        # ── 4. Mix K clips ─────────────────────────────────────────────────
-        target_len = int(np.round(
-            sum(w * len(clips[idx]) for w, idx in zip(weights, nn_indices))
-        ))
-        target_len = max(4, target_len)
-
-        mixed = np.zeros(target_len, dtype=np.float32)
-        for w, ev_idx in zip(weights, nn_indices):
-            clip_raw       = clips[ev_idx].astype(np.float32)
-            clip_resampled = prepare_clip_for_mixing(clip_raw, target_len, pitch_mode)
-            mixed += w * clip_resampled
-
-        # ── 5. Duration scaling ────────────────────────────────────────────
-        if abs(dur_scale - 1.0) > 0.01:
-            new_len = max(4, int(round(len(mixed) * dur_scale)))
-            if pitch_mode in ("preserve_f0", "preserve_spectral_envelope"):
-                # Duration must not silently reintroduce rate-change detuning
-                # after a pitch-preserving clip preparation stage.
-                mixed = _phase_vocoder_stretch(mixed, new_len)
-            else:
-                t_src = np.linspace(0, len(mixed) - 1, new_len)
-                mixed = np.interp(t_src, np.arange(len(mixed)), mixed).astype(np.float32)
-
-        # Energy scaling
-        mixed *= eng_scale
-
-        # ── 6. Crossfade and append (equal-power overlap-add) ──────────────
-        cl = len(mixed)
-        do_xfade = write_ptr >= xfade and cl >= xfade * 3
-        if do_xfade:
-            # Overlap the incoming head with the existing tail so the two
-            # complementary fades sum over the SAME samples (no silence dip).
-            output[write_ptr - xfade : write_ptr] *= fade_out
-            mixed[:xfade] *= fade_in
-            start = write_ptr - xfade
-        else:
-            start = write_ptr
-        end = start + cl
-        if end > len(output):
-            output = np.pad(output, (0, end - len(output) + mean_clip_len))
-        output[start:end] += mixed
-        write_ptr = end
-
-        # ── Always record this step (append before any loop end) ──────────
-        step_stats.append({
-            'step':       si,
-            'mode':       mode,
-            'nn_indices': nn_indices.tolist(),
-            'weights':    [round(float(w), 4) for w in weights],
-            'mixed_len':  cl,
-        })
-
-    # ── Time-normalize to exactly target_samples ──────────────────────────
-    # Duration is enforced here — after all plan steps are rendered —
-    # so every step is always scored regardless of segment lengths.
-    #
-    # pitch_mode determines HOW the full raw stream is brought to length:
-    #
-    #   "off"                        — np.interp resample (fast, shifts pitch
-    #                                   if raw_len != target_samples)
-    #   "preserve_f0"                — phase-vocoder stretch on the full stream
-    #                                   (preserves pitch end-to-end; also used
-    #                                   for per-clip pad/trim above, but the
-    #                                   global normalisation is what matters)
-    #   "preserve_spectral_envelope" — also phase-vocoder (per-clip stretch
-    #                                   already happened; if durations happen
-    #                                   to match raw_len == target_samples this
-    #                                   is a no-op; otherwise same treatment)
-    raw_len = max(1, write_ptr)
-    raw     = output[:raw_len]
-
-    if raw_len == target_samples:
-        mono = raw.copy().astype(np.float32)
-    elif pitch_mode in ("preserve_f0", "preserve_spectral_envelope"):
-        # Phase-vocoder stretch of the complete output stream.
-        # This is the dominant pitch-preservation step for preserve_f0:
-        # per-clip pad/trim kept individual clip pitches intact, but the
-        # final stream may still be the wrong length.  A single global
-        # phase-vocoder pass is far less artefact-prone than per-clip
-        # stretching of many short clips.
-        mono = _phase_vocoder_stretch(raw, target_samples)
+def render_step(cs, w, n, nxt, idx, pan, s, sr):
+    """One step: K clips and their weights -> two channels, first sample at 0.
+    n = distance to the next step. Results may ring a little beyond n.
+    Also returns the energy that every event brings into the step."""
+    import numpy as np
+    fi, fo = int(FADE_IN_SEC * sr), int(FADE_OUT_SEC * sr)
+    kind = s["rendering"]
+    k = len(cs)
+    whole = kind in ("crossfade", "spectral")
+    if s["event_fit"] != "cut" or whole:
+        how = "resample" if s["event_fit"] == "resample" else "stretch"
+        cs = [change_length(c, n + fo, how) for c in cs]
+    room = n + fo
+    if kind == "stagger":
+        parts = [int(0.8 * n * j / k) for j in range(k)]
+        room = 2 * n + fo
     else:
-        # "off" — original linear resample (may shift pitch)
-        t_src = np.linspace(0, raw_len - 1, target_samples)
-        mono  = np.interp(t_src, np.arange(raw_len), raw).astype(np.float32)
+        parts = [0] * k
+    out = np.zeros((2, room))
+    w = np.asarray(w, float)
+    power = np.zeros(k)
 
-    # ── Stereo render ─────────────────────────────────────────────────────
-    # Keep the result phase-safe. The previous fixed ~0.3 ms Haas delay made
-    # the two channels different only by delay and therefore introduced a
-    # strong comb filter whenever the output was summed to mono.
-    stereo = np.column_stack([mono, mono]).astype(np.float32)
+    def even(g):                             # keep the level independent of K and weights
+        g = np.asarray(g, float)
+        return g / math.sqrt((g ** 2).sum())
 
-    # Peak safety ceiling (normalization happens in apply_loudness_compensation)
-    peak = np.max(np.abs(stereo))
-    if peak > 0.99:
-        stereo *= (0.99 / peak)
-
-    return stereo, step_stats, anchor_positions, "all_steps_rendered"
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Loudness compensation
-# ═══════════════════════════════════════════════════════════════════════════
-
-def apply_loudness_compensation(stereo, ref_rms, mode="rms"):
-    """
-    Scale stereo output so its level matches the reference.
-
-    mode:
-        "none"     — no change (pass through)
-        "peak"     — scale so peak == -1 dBFS (0.891)
-        "rms"      — scale output RMS to match ref_rms, then hard-limit
-                     to peak ≤ -1 dBFS.  This is the IRCAM-style default.
-        "loudness" — alias for "rms" (full loudness metering needs a
-                     library; RMS is a good offline proxy)
-
-    Returns the scaled stereo array (same shape, float32).
-    Safety ceiling: peak is always limited to ≤ -1 dBFS (0.891) so the
-    output is safe for any downstream limiter or codec.
-    """
-    import numpy as np
-
-    PEAK_CEILING = 0.891   # -1 dBFS
-
-    if mode == "none":
-        return stereo
-
-    out = stereo.astype(np.float32)
-    peak = np.max(np.abs(out))
-    if peak < 1e-9:
-        return out   # silent — nothing to scale
-
-    if mode == "peak":
-        out *= PEAK_CEILING / peak
-        return out
-
-    # mode == "rms" or "loudness"
-    out_rms = float(np.sqrt(np.mean(out ** 2)))
-    if out_rms < 1e-9:
-        return out
-
-    if ref_rms > 1e-9:
-        gain = ref_rms / out_rms
-        out *= gain
-
-    # Hard limiter: clip peak to ceiling
-    peak_after = np.max(np.abs(out))
-    if peak_after > PEAK_CEILING:
-        out *= PEAK_CEILING / peak_after
-
-    return out
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Phase-safe material mono
-# ═══════════════════════════════════════════════════════════════════════════
-
-def material_mono_phase_safe(audio):
-    """Return historical channel mean unless it collapses from phase cancellation."""
-    import numpy as np
-    a = np.asarray(audio, dtype=np.float32)
-    if a.ndim == 1:
-        return a.copy(), "mono"
-    mean = a.mean(axis=1).astype(np.float32)
-    ch_rms = np.sqrt(np.mean(a.astype(np.float64) ** 2, axis=0))
-    strongest = int(np.argmax(ch_rms))
-    strong_rms = float(ch_rms[strongest])
-    mean_rms = float(np.sqrt(np.mean(mean.astype(np.float64) ** 2)))
-    if strong_rms > 1e-9 and mean_rms < 0.10 * strong_rms:
-        return a[:, strongest].copy(), "channel-%d-phase-safe" % (strongest + 1)
-    return mean, "channel-mean"
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Event clip extraction
-# ═══════════════════════════════════════════════════════════════════════════
-
-def extract_clips(audio, events, sr):
-    """Extract mono clips per event."""
-    import numpy as np
-    clips     = []
-    n_samples = len(audio) if audio.ndim == 1 else audio.shape[0]
-    for ev in events:
-        s = max(0, int(float(ev["start_time"]) * sr))
-        e = min(n_samples, int(float(ev["end_time"]) * sr))
-        if audio.ndim == 1:
-            clips.append(audio[s:e].copy())
+    if kind == "spectral":
+        y = edges(spectral_mix(cs, w, sr), fi, fo)
+        out[:, :len(y)] += y[:room]
+        # every magnitude is a weighted sum of square roots of magnitudes
+        power[:] = [(a ** 4) * np.sum(c ** 2) for a, c in zip(w, cs)]
+        return out, power
+    if kind == "interleave":
+        size = int(min(0.12 * sr, max(0.04 * sr, n / 8)))
+        num = max(1, int(round(n / size)))
+        cut = [n * q // num for q in range(num + 1)]
+        x = int(0.005 * sr)
+        credit = w.copy()
+        cs = [looped(c, n + fo, int(0.010 * sr)) for c in cs]
+        for q in range(num):
+            j = int(np.argmax(credit)); credit[j] -= 1; credit += w
+            a, b = cut[q], cut[q + 1] + (fo if q == num - 1 else x)
+            seg = edges(cs[j][a:b], fi if q == 0 else x, fo if q == num - 1 else x)
+            out[:, a:b] += seg
+            power[j] += np.sum(seg ** 2)
+        return out, power
+    if kind == "crossfade":
+        order = list(range(k))
+        if nxt in idx:                       # end on the event that leads the next step
+            order.remove(idx.index(nxt)); order.append(idx.index(nxt))
+        b = np.concatenate([[0], np.cumsum(w[order])]) * n
+        t = np.arange(room)
+        x = max(1.0, 0.5 * n / k)
+        up = [np.ones(room)] + [0.5 - 0.5 * np.cos(np.pi * np.clip((t - b[q]) / x + 0.5, 0, 1))
+                                for q in range(1, k)] + [np.zeros(room)]
+        for q, j in enumerate(order):
+            g = np.sqrt(np.clip(up[q] - up[q + 1], 0, 1)) if q + 1 < k else np.sqrt(up[q])
+            y = edges(cs[j][:room], fi, fo)
+            out[:, :len(y)] += y * g[:len(y)]
+            power[j] += np.sum((y * g[:len(y)]) ** 2)
+        return out, power
+    if kind == "dominant":
+        g = even(np.where(np.arange(k) == int(np.argmax(w)), 1.0, 0.35 * w / w.max()))
+    elif kind == "stagger":
+        g = even(np.sqrt(w)) * math.sqrt(min(k, 2))
+    else:
+        g = even(w)
+    for j in range(k):
+        y = edges(cs[j][:room - parts[j]], fi, fo)
+        if kind == "spatial":
+            a = (1 + pan[j] * s["stereo_spread"]) * math.pi / 4
+            gl, gr = math.cos(a) * math.sqrt(2), math.sin(a) * math.sqrt(2)
         else:
-            clips.append(np.mean(audio[s:e], axis=1))
-    return clips
+            gl = gr = 1.0
+        out[0, parts[j]:parts[j] + len(y)] += g[j] * gl * y
+        out[1, parts[j]:parts[j] + len(y)] += g[j] * gr * y
+        power[j] = np.sum((g[j] * y) ** 2)
+    return out, power
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Stats writer
-# ═══════════════════════════════════════════════════════════════════════════
-
-def write_stats(path, events, plan, losses, step_stats,
-                sr, out_duration, plan_source, normalize_mode,
-                ref_rms, target_rms, out_rms, pitch_mode, warnings,
-                plan_energy_mean=1.0, mono_strategy="mono",
-                Z=None, anchor_positions=None):
-    import numpy as np
-
-    n_steps_plan = len(plan)
-
-    # Count modes from the PLAN (what was requested)
-    plan_mode_counts = {}
-    for row in plan:
-        plan_mode_counts[row['mode']] = plan_mode_counts.get(row['mode'], 0) + 1
-
-    # Count modes from step_stats (what was actually rendered)
-    exec_mode_counts = {}
-    for s in step_stats:
-        exec_mode_counts[s['mode']] = exec_mode_counts.get(s['mode'], 0) + 1
-
-    # ── PCA projection of events + trajectory to 2D ──────────────────────
-    # Used by Praat to draw the latent trajectory panel.
-    ev_x = []
-    ev_y = []
-    traj_x = []
-    traj_y = []
-    traj_modes = []
-
-    if Z is not None and len(Z) > 0 and anchor_positions is not None:
-        # Collect all points (events + trajectory) for joint PCA
-        traj_indices = sorted(anchor_positions.keys())
-        traj_points = np.array([anchor_positions[k] for k in traj_indices])
-
-        all_points = np.vstack([Z, traj_points]) if len(traj_points) > 0 else Z
-
-        # Simple 2-component PCA via SVD
-        mean_pt = np.mean(all_points, axis=0)
-        centered = all_points - mean_pt
-        # Limit to 2 components
-        if centered.shape[1] >= 2:
-            U, S, Vt = np.linalg.svd(centered, full_matrices=False)
-            proj = centered.dot(Vt[:2].T)  # (N, 2)
-        else:
-            proj = centered[:, :2] if centered.shape[1] >= 2 else np.column_stack(
-                [centered[:, 0], np.zeros(len(centered))])
-
-        n_ev = len(Z)
-        ev_proj = proj[:n_ev]
-        traj_proj = proj[n_ev:]
-
-        ev_x = ev_proj[:, 0].tolist()
-        ev_y = ev_proj[:, 1].tolist()
-        traj_x = traj_proj[:, 0].tolist()
-        traj_y = traj_proj[:, 1].tolist()
-
-        # Get mode labels for each trajectory step
-        mode_lookup = {s['step']: s['mode'] for s in step_stats}
-        traj_modes = [mode_lookup.get(k, "drift") for k in traj_indices]
-
-    with open(path, "w") as f:
-        f.write("n_events=%d\n"           % len(events))
-        f.write("n_plan_steps=%d\n"       % n_steps_plan)
-        f.write("n_executed_steps=%d\n"   % len(step_stats))
-        f.write("plan_source=%s\n"        % plan_source)
-        f.write("output_duration=%.3f\n"  % out_duration)
-        f.write("normalize_mode=%s\n"     % normalize_mode)
-        f.write("pitch_mode=%s\n"         % pitch_mode)
-        f.write("rms_input=%.6f\n"        % ref_rms)
-        f.write("rms_target=%.6f\n"       % target_rms)
-        f.write("rms_output=%.6f\n"       % out_rms)
-        f.write("plan_energy_mean=%.6f\n" % plan_energy_mean)
-        f.write("mono_strategy=%s\n"       % mono_strategy)
-        f.write("stereo_render=dual-mono-phase-safe\n")
-        f.write("final_loss=%.6f\n"       % (losses[-1] if losses else 0))
-        f.write("initial_loss=%.6f\n"     % (losses[0]  if losses else 0))
-        # Executed mode counts — used by Praat visualization
-        for mode, cnt in sorted(exec_mode_counts.items()):
-            f.write("mode_%s_steps=%d\n"  % (mode, cnt))
-        mean_ev_dur = float(np.mean([
-            float(e["end_time"]) - float(e["start_time"]) for e in events
-        ]))
-        f.write("mean_event_dur=%.3f\n"   % mean_ev_dur)
-
-        # ── Latent trajectory data ────────────────────────────────────────
-        # Event positions (PCA-projected)
-        f.write("n_ev_pts=%d\n" % len(ev_x))
-        for ei in range(len(ev_x)):
-            f.write("ev_%d=%.4f,%.4f\n" % (ei, ev_x[ei], ev_y[ei]))
-
-        # Navigation trajectory (PCA-projected, with mode labels)
-        n_traj = min(len(traj_x), 200)  # cap for stats file size
-        f.write("n_traj_pts=%d\n" % n_traj)
-        for ti in range(n_traj):
-            m = traj_modes[ti] if ti < len(traj_modes) else "drift"
-            f.write("tr_%d=%.4f,%.4f,%s\n" % (ti, traj_x[ti], traj_y[ti], m))
-
-        if warnings:
-            f.write("warning=%s\n" % "; ".join(warnings))
-
-
-# ═══════════════════════════════════════════════════════════════════════════
+# ===========================================================================
 # Main
-# ═══════════════════════════════════════════════════════════════════════════
+# ===========================================================================
 
-def main():
-    import argparse
+def run(s):
     import numpy as np
     import soundfile as sf
-
-    parser = argparse.ArgumentParser(
-        description="Latent barycentric mutation engine"
-    )
-
-    # ── Positional args (unchanged) ────────────────────────────────────────
-    parser.add_argument("input_wav")
-    parser.add_argument("events_csv")
-    parser.add_argument("nav_plan_csv",
-        help="Path to nav plan CSV (used when --plan_source=external_csv). "
-             "Pass any placeholder string when using auto_generate.")
-    parser.add_argument("output_wav")
-    parser.add_argument("stats_txt")
-
-    # ── Original options (unchanged) ──────────────────────────────────────
-    parser.add_argument("--latent_size", type=int,   default=8)
-    parser.add_argument("--seed",        type=int,   default=42)
-    parser.add_argument("--duration",    type=float, default=0.0,
-        help="Target output duration in seconds (0 = match input)")
-    parser.add_argument("--cleanup", action="store_true",
-        help="Delete Praat-created temp files after writing output")
-    parser.add_argument("--normalize_mode",
-        choices=["none", "peak", "rms", "loudness"],
-        default="rms",
-        help="Loudness compensation: none | peak | rms (default) | loudness")
-    parser.add_argument("--pitch_mode",
-        choices=["off", "preserve_f0", "preserve_spectral_envelope"],
-        default="off",
-        help=(
-            "Pitch preservation strategy applied before barycentric mixing:\n"
-            "  off                        — linear resample (original, may pitch-shift)\n"
-            "  preserve_f0                — pad/trim without resampling (no pitch shift,\n"
-            "                               duration adjusts to weighted-average clip length)\n"
-            "  preserve_spectral_envelope — phase-vocoder time-stretch (preserves pitch\n"
-            "                               and formants; duration matches target exactly)"
-        ))
-
-    # ── Plan-source selector ───────────────────────────────────────────────
-    parser.add_argument("--plan_source",
-        choices=["external_csv", "auto_generate"],
-        default="external_csv",
-        help="Load plan from CSV or generate it internally")
-
-    # ── Generator controls (used when plan_source=auto_generate) ──────────
-    parser.add_argument("--plan_steps",        type=int,   default=60)
-    parser.add_argument("--plan_mode_preset",
-        choices=["drift", "mutate", "return", "cycle"],
-        default="cycle")
-    parser.add_argument("--plan_step_size",    type=float, default=0.35)
-    parser.add_argument("--plan_temperature",  type=float, default=0.40)
-    parser.add_argument("--plan_k",            type=int,   default=4)
-    parser.add_argument("--plan_return_strength",  type=float, default=0.65)
-    parser.add_argument("--plan_return_anchor_strategy",
-        choices=["center", "step0", "last", "periodic"],
-        default="center")
-    parser.add_argument("--plan_anchor_period",    type=int,   default=15)
-    parser.add_argument("--plan_dur_scale",        type=float, default=1.0)
-    parser.add_argument("--plan_dur_jitter",       type=float, default=0.0)
-    parser.add_argument("--plan_eng_scale",        type=float, default=1.0)
-    parser.add_argument("--plan_eng_jitter",       type=float, default=0.0)
-    parser.add_argument("--plan_cleanup_policy",   type=str,
-        default="python_cleanup")
-
-    args = parser.parse_args()
-
-    check_dependencies()
-
-    np.random.seed(args.seed)
-    warnings_list = []
-
-    # ── Stage 1: Load audio + events; load or generate plan ───────────────
-    plan_source_label = args.plan_source
-
-    if args.plan_source == "auto_generate":
-        print("  [Py 1/7] Loading audio + events; generating nav plan...")
+    notes = []
+    audio, sr = sf.read(s["input_wav"], always_2d=True)
+    x = audio[:, 0] * s["input_gain"]
+    if not np.isfinite(x).all():
+        raise UserError("The Sound contains undefined samples.")
+    events, dropped = find_events(x, sr, s, notes)
+    blocks, _ = describe_events(x, sr, events, load_frames(s["frames_csv"]))
+    X = similarity_input(blocks, s["latent_space"],
+                         numbers(s["hybrid_weights"], 4, "Hybrid weights"))
+    ne = len(events)
+    if ne > 1:
+        mu, losses = learn_space(X, s["latent_size"], s["seed"])
+        # how many of the 4 nearest events agree before and after learning
+        q = min(4, ne - 1)
+        near = lambda A: np.argsort(pair_dist(A, A) + 1e9 * np.eye(ne), axis=1)[:, :q]
+        kept = float(np.mean([len(set(a) & set(b)) / q for a, b in zip(near(X), near(mu))]))
+        chance = q / (ne - 1)
     else:
-        print("  [Py 1/7] Loading audio, events, nav plan...")
+        mu, losses, kept, chance = np.zeros((1, s["latent_size"])), [0.0, 0.0], 1.0, 1.0
+        notes.append("one event only: every step repeats it")
+    Z, unit = local_units(mu)
+    fam, med = find_families(Z, s["seed"])
+    clips = [x[a:b] for a, b in events]
+    lens = np.array([len(c) for c in clips], float)
 
-    audio, sr = sf.read(args.input_wav, always_2d=False)
-    audio = np.asarray(audio, dtype=np.float32)
-    events = load_event_table(args.events_csv)
-
-    n_samples = len(audio) if audio.ndim == 1 else audio.shape[0]
-    orig_dur  = n_samples / sr
-
-    target_dur     = args.duration if args.duration > 0 else orig_dur
-    target_samples = int(target_dur * sr)
-
-    # Load or generate the navigation plan
-    temp_plan_csv = None   # track any Python-created temp plan file
-
-    if args.plan_source == "external_csv":
-        plan = load_nav_plan(args.nav_plan_csv)
+    mode = s["duration_mode"]
+    T = s["duration"] if s["duration"] > 0 else len(x) / sr
+    if T > MAX_SECONDS:
+        raise UserError("The longest possible result is %d seconds." % MAX_SECONDS)
+    N = max(1, int(round(T * sr)))
+    external = s["navigation"] == "external"
+    auto = s["steps"] <= 0 and not external
+    if external:
+        plan = load_plan(s["plan_csv"], s)
     else:
-        # Clamp k to actual event count up front so generator is aware
-        max_k = min(args.plan_k, max(2, len(events)))
-        plan = generate_nav_plan(
-            n_steps                 = args.plan_steps,
-            mode_preset             = args.plan_mode_preset,
-            step_size               = args.plan_step_size,
-            temperature             = args.plan_temperature,
-            k_neighbors             = max_k,
-            return_strength         = args.plan_return_strength,
-            return_anchor_strategy  = args.plan_return_anchor_strategy,
-            anchor_period           = args.plan_anchor_period,
-            dur_scale               = args.plan_dur_scale,
-            dur_jitter              = args.plan_dur_jitter,
-            eng_scale               = args.plan_eng_scale,
-            eng_jitter              = args.plan_eng_jitter,
-            cleanup_policy          = args.plan_cleanup_policy,
-            seed                    = args.seed,
-        )
+        steps = s["steps"]
+        if auto and mode == "fixed":         # as many events as fit at their own length
+            steps = int(round(N / (lens.mean() * s["dur_scale"])))
+        elif auto:
+            steps = max(24, min(120, ne))
+        plan = build_plan(s, max(1, min(MAX_STEPS, steps)))
+    natural = lambda path: np.array([float((p["w"] * lens[p["nn"]]).sum()) * r["dur_scale"]
+                                     for p, r in zip(path, plan)])
+    path = navigate(plan, Z, fam, med, s, s["seed"])
+    if auto and mode == "fixed":
+        for _ in range(4):
+            r = N / natural(path).sum()
+            want = max(1, min(MAX_STEPS, int(round(len(plan) * r))))
+            if want == len(plan):
+                break
+            plan = build_plan(s, want)
+            path = navigate(plan, Z, fam, med, s, s["seed"])
+    own = natural(path)
+    np_ = len(plan)
+    raw = own.sum()
 
-    print("    Audio: %.2fs  SR=%d  Events=%d  Plan steps=%d" %
-          (orig_dur, sr, len(events), len(plan)))
-
-    if len(events) < 3:
-        warnings_list.append("Too few events (%d)" % len(events))
-
-    # Compute a phase-safe material mono for clip extraction + loudness
-    # reference. Ordinary stereo preserves the historical channel mean; only
-    # pathological cancellation falls back to the strongest channel.
-    material_mono, mono_strategy = material_mono_phase_safe(audio)
-    input_rms = float(np.sqrt(np.mean(material_mono.astype(np.float64) ** 2)))
-
-    # ── Stage 2: Mel patches ───────────────────────────────────────────────
-    print("  [Py 2/7] Extracting log-mel patches...")
-    audio_mono = audio if audio.ndim == 1 else audio[:, 0]
-    patches = extract_mel_patches(audio_mono.astype(np.float64), sr, events)
-    print("    Patch shape: %s" % str(patches.shape))
-
-    # ── Stage 3: Train VAE ─────────────────────────────────────────────────
-    latent_size    = max(2, min(32, args.latent_size))
-    learning_steps = max(60, min(300, 80 + len(events) * 3))
-    print("  [Py 3/7] Training VAE (%d steps, latent=%d)..." %
-          (learning_steps, latent_size))
-    model, losses = train_vae(patches, latent_size, learning_steps, args.seed)
-    lr_ratio = losses[-1] / (losses[0] + 1e-12) if losses else 1.0
-    print("    Loss: %.6f → %.6f (%.1f%% reduction)" % (
-        losses[0], losses[-1], (1 - lr_ratio) * 100))
-
-    if lr_ratio > 0.95:
-        warnings_list.append("VAE did not converge well")
-
-    # ── Stage 4: Encode ────────────────────────────────────────────────────
-    print("  [Py 4/7] Encoding events → latent means μ...")
-    Z = encode_events(model, patches)
-    print("    Z shape: %s  |  Latent range: [%.3f, %.3f]" %
-          (str(Z.shape), Z.min(), Z.max()))
-
-    # Clamp k_neighbors in the plan to actual event count (safety)
-    n_ev = len(events)
-    for row in plan:
-        row['k_neighbors'] = min(row['k_neighbors'], n_ev)
-
-    # ── Stage 5: Extract clips ─────────────────────────────────────────────
-    print("  [Py 5/7] Extracting event clips...")
-    clips = extract_clips(material_mono, events, sr)
-    print("    %d clips, mean len %.0f samples" %
-          (len(clips), np.mean([len(c) for c in clips])))
-
-    # ── Stage 6: Execute navigation plan ──────────────────────────────────
-    print("  [Py 6/7] Executing latent navigation plan (%d steps)..." % len(plan))
-    print("    Pitch mode: %s" % args.pitch_mode)
-    output, step_stats, anchor_positions, stop_reason = execute_nav_plan(
-        plan, Z, clips, audio, sr, target_samples, args.seed,
-        pitch_mode=args.pitch_mode,
-    )
-    print("    Used %d / %d steps | Output: %.2fs stereo | Peak: %.4f" % (
-        len(step_stats), len(plan), output.shape[0] / sr, np.max(np.abs(output))))
-
-    # ── Loudness compensation ──────────────────────────────────────────────
-    pre_rms = float(np.sqrt(np.mean(output.astype(np.float64) ** 2)))
-    plan_energy_mean = float(np.mean([
-        float(row.get("segment_energy_scale", 1.0)) for row in plan
-    ])) if plan else 1.0
-    # RMS/loudness matching would otherwise cancel a uniform energy-scale
-    # control exactly. Reapply the plan's global energy intent as the target
-    # RMS while retaining per-step deviations/jitter already in the render.
-    if args.normalize_mode in ("rms", "loudness"):
-        target_rms = input_rms * plan_energy_mean
+    # ---- when does every step begin? ----
+    fit = np.array([r["dur_scale"] for r in plan])   # length change of the events
+    timing = "natural lengths"
+    if mode == "fixed":
+        rel = [r["relative_time"] for r in plan]
+        if external and any(v is not None for v in rel):
+            if any(v is None for v in rel) or min(rel) < 0 or max(rel) > 1 or \
+                    rel[0] != 0 or any(b <= a for a, b in zip(rel[:-1], rel[1:])):
+                raise UserError("relative_time must be given in every row, start at 0, rise in "
+                                "every row and not exceed 1.")
+            on = np.round(np.array(rel) * (N - N / np_)).astype(int)
+            timing = "relative_time of the plan"
+        else:
+            on = np.round(np.concatenate([[0], np.cumsum(own)[:-1]]) / raw * N).astype(int)
+            timing = "shares of the fixed duration"
     else:
-        target_rms = input_rms
-    output   = apply_loudness_compensation(output, target_rms, args.normalize_mode)
-    post_rms = float(np.sqrt(np.mean(output.astype(np.float64) ** 2)))
-    print("    Normalize: %s | RMS %.4f → %.4f (target: %.4f; input: %.4f)" % (
-        args.normalize_mode, pre_rms, post_rms, target_rms, input_rms))
+        if mode == "scaled":
+            fit = fit * N / raw
+            timing = "natural lengths x %.3f" % (N / raw)
+        else:
+            N = max(1, int(round(raw)))
+            if N / sr > MAX_SECONDS:
+                raise UserError("The plan would last %.0f s (limit %d s). Use fewer steps."
+                                % (N / sr, MAX_SECONDS))
+        on = np.round(np.concatenate([[0], np.cumsum(own)[:-1]]) / raw * N).astype(int)
+    slot = np.maximum(int(0.02 * sr), np.diff(np.append(on, N)))
 
-    # ── Stage 7: Write output + stats ──────────────────────────────────────
-    print("  [Py 7/7] Writing output + stats...")
-    sf.write(args.output_wav, output, sr, subtype="FLOAT")
-    out_dur = output.shape[0] / sr
-    write_stats(args.stats_txt, events, plan, losses,
-                step_stats, sr, out_dur, plan_source_label,
-                args.normalize_mode, input_rms, target_rms, post_rms,
-                args.pitch_mode, warnings_list,
-                plan_energy_mean=plan_energy_mean, mono_strategy=mono_strategy,
-                Z=Z, anchor_positions=anchor_positions)
+    # ---- picture plane: the two main directions of the EVENTS ----
+    if ne > 1:
+        V = np.linalg.svd(Z, full_matrices=False)[2]
+        V = np.vstack([V, np.zeros((2, Z.shape[1]))])[:2]
+    else:
+        V = np.zeros((2, Z.shape[1]))
+    E2 = Z.dot(V.T)
+    rank = np.argsort(np.argsort(E2[:, 0], kind="stable"))
+    pans = 2 * rank / max(1, ne - 1) - 1 if ne > 1 else np.zeros(1)
 
-    # ── Stage 8: Cleanup ───────────────────────────────────────────────────
-    # Only delete files that were created by Praat (have the known temp prefix).
-    # Never delete user-owned files (e.g. an external nav plan CSV the user
-    # placed themselves).
-    if args.cleanup:
-        # Praat-created temp files passed as positional arguments
-        for path in [args.input_wav, args.events_csv]:
-            if _is_praat_temp(path) and os.path.exists(path):
-                os.remove(path)
-                print("    Deleted: %s" % path)
+    buf = np.zeros((2, N))
+    cache = {}
+    CHANGED.clear()
+    shares = []
+    for i, (r, p) in enumerate(zip(plan, path)):
+        use = [j for j in range(len(p["nn"])) if p["w"][j] > 1e-4]
+        idx = [int(p["nn"][j]) for j in use]
+        w = p["w"][use] / p["w"][use].sum()
+        cs = []
+        for e in idx:
+            c = clips[e]
+            whole = s["rendering"] in ("crossfade", "spectral") or s["event_fit"] != "cut"
+            if not whole and abs(fit[i] - 1) > 0.005:
+                key = (e, round(float(fit[i]), 4))
+                if key not in cache:
+                    if len(cache) > 400:
+                        cache.clear()
+                    cache[key] = change_length(c, len(c) * fit[i], "stretch")
+                c = cache[key]
+            cs.append(c)
+        nxt = int(path[i + 1]["nn"][0]) if i + 1 < np_ else -1
+        y, power = render_step(cs, w, int(slot[i]), nxt, idx, pans[idx], s, sr)
+        y = y * r["eng_scale"]
+        shares.append(dict(zip(idx, power / power.sum() if power.sum() > 0 else power)))
+        for ch in (0, 1):
+            add(buf[ch], y[ch], int(on[i]))
+    fo = min(N // 2, int(FADE_OUT_SEC * sr))
+    if fo:
+        buf[:, -fo:] *= 0.5 + 0.5 * np.cos(np.pi * (np.arange(fo) + 0.5) / fo)
 
-        # nav_plan_csv: only delete if it was Praat-created temp, not
-        # an external user file, and not the bundled ai-plan CSV.
-        if (args.plan_source == "external_csv"
-                and _is_praat_temp(args.nav_plan_csv)
-                and os.path.exists(args.nav_plan_csv)):
-            os.remove(args.nav_plan_csv)
-            print("    Deleted: %s" % args.nav_plan_csv)
+    # ---- level ----
+    in_rms = float(np.sqrt(np.mean(x ** 2)))
+    energy = float(np.mean([r["eng_scale"] for r in plan]))
+    out_rms = float(np.sqrt(np.mean(buf ** 2)))
+    peak = float(np.abs(buf).max())
+    if peak < 1e-12:
+        raise UserError("The result is silent. Check the energy scale of the plan.")
+    target, gain, limited = in_rms * energy, 1.0, 0
+    if s["normalize"] == "rms":
+        gain = target / out_rms
+        if peak * gain > 0.891:
+            gain, limited = 0.891 / peak, 1
+    elif s["normalize"] == "peak":
+        gain = 0.891 / peak
+    elif peak > 0.99:
+        gain, limited = 0.99 / peak, 1
+    buf *= gain
+    if limited:
+        notes.append("level lowered to stay below full scale")
+    sf.write(s["output_wav"], buf.T.astype(np.float32), sr, subtype="FLOAT")
 
-        # Any Python-generated temp plan CSV
-        if temp_plan_csv and os.path.exists(temp_plan_csv):
-            os.remove(temp_plan_csv)
-            print("    Deleted: %s" % temp_plan_csv)
+    # ---- report ----
+    sets = [frozenset(int(q) for q in p["nn"]) for p in path]
+    lead = [int(p["nn"][0]) for p in path]
+    longest = cur = 1
+    for a, b in zip(lead[:-1], lead[1:]):
+        cur = cur + 1 if a == b else 1
+        longest = max(longest, cur)
+    ratio = float(np.mean(slot / np.maximum(1, own)))
+    if ne < 4:
+        notes.append("few events, so repetition cannot be avoided")
+    if mode != "emergent" and (s["dur_scale"] != 1.0) and not auto:
+        notes.append("a uniform duration scale cannot change a result of given length")
+    if mode == "fixed" and s["event_fit"] == "cut" and s["rendering"] not in ("crossfade", "spectral"):
+        if ratio > 1.3:
+            notes.append("steps are %.1f x longer than the events: gaps remain" % ratio)
+        elif ratio < 0.7:
+            notes.append("steps are shorter than the events: about %d%% of each event is heard" % round(100 * ratio))
+    if ne > 8 and kept < 2 * chance and kept < 0.5:
+        notes.append("the learned space follows the similarities only weakly")
+    heard = {e for q in shares for e, v in q.items() if v >= 0.01}
+    how = {"cut": "cut to the step", "stretch": "stretched to the step, pitch kept",
+           "resample": "resampled to the step, pitch moves"}[s["event_fit"]]
+    if s["event_fit"] == "cut" and s["rendering"] in ("crossfade", "spectral"):
+        how = "stretched to the step, pitch kept (this rendering needs equal lengths)"
+    elif s["event_fit"] == "cut" and s["rendering"] == "interleave" and mode != "scaled":
+        how = "cut to the step; shorter events repeat with a crossfade"
+    elif s["event_fit"] == "cut" and mode == "scaled":
+        how = "every event stretched with the form, pitch kept"
+    if CHANGED:
+        how += "; length factors %.2f to %.2f" % (min(CHANGED), max(CHANGED))
+    st = dict(
+        n_events=ne, dropped=dropped, n_families=len(med), n_steps=np_,
+        output_duration="%.3f" % (N / sr), natural_duration="%.3f" % (raw / sr),
+        slot_ratio="%.3f" % ratio, timing=timing,
+        mean_event_dur="%.3f" % (lens.mean() / sr),
+        initial_loss="%.4f" % losses[0], final_loss="%.4f" % np.mean(losses[-10:]),
+        neighbours_kept="%d" % round(100 * kept), neighbours_chance="%d" % round(100 * chance),
+        events_selected=len({e for q in sets for e in q}), events_used=len(heard),
+        event_fit=how, widest_gap="%.1f" % widest_gap(Z),
+        mean_lead_share="%.3f" % np.mean([q.get(e, 0.0) for q, e in zip(shares, lead)]), leaders=len(set(lead)),
+        longest_repeat=longest,
+        mean_lead_weight="%.3f" % np.mean([p["w"].max() for p in path]),
+        first_lead_weight="%.3f" % path[0]["w"].max(), last_lead_weight="%.3f" % path[-1]["w"].max(),
+        mean_near="%.3f" % np.mean([p["near"] for p in path]),
+        convex_miss="%.3f" % (np.mean([p["miss"] for p in path]) if s["weight_method"] == "convex" else 0),
+        rms_input="%.6f" % in_rms, rms_target="%.6f" % target,
+        rms_output="%.6f" % float(np.sqrt(np.mean(buf ** 2))),
+        note="; ".join(dict.fromkeys(notes)))
+    for m in MODES:
+        st["mode_" + m] = sum(r["mode"] == m for r in plan)
+    with open(s["stats_txt"], "w", encoding="ascii", errors="replace") as f:
+        for key, v in st.items():
+            f.write("%s=%s\n" % (key, v))
+    used = np.zeros(ne)
+    for p in path:
+        used[p["nn"]] += p["w"]
+    with open(s["events_out"], "w", newline="") as f:
+        c = csv.writer(f); c.writerow("event start end family x y used".split())
+        for i, (a, b) in enumerate(events):
+            c.writerow([i + 1, "%.6f" % (a / sr), "%.6f" % (b / sr), fam[i] + 1,
+                        "%.5f" % E2[i, 0], "%.5f" % E2[i, 1], "%.4f" % used[i]])
+    with open(s["steps_out"], "w", newline="") as f:
+        c = csv.writer(f); c.writerow("step start slot mode x y lead weight share sharpness".split())
+        for i, (r, p) in enumerate(zip(plan, path)):
+            xy = p["pos"].dot(V.T)
+            c.writerow([i + 1, "%.6f" % (on[i] / sr), "%.6f" % (slot[i] / sr), r["mode"],
+                        "%.5f" % xy[0], "%.5f" % xy[1], lead[i] + 1, "%.4f" % p["w"].max(),
+                        "%.4f" % shares[i].get(lead[i], 0.0),
+                        "%.3f" % r["sharpness"]])
+    with open(s["weights_out"], "w", newline="") as f:
+        c = csv.writer(f); c.writerow("step event weight share".split())
+        for i, p in enumerate(path):
+            for e, w in zip(p["nn"], p["w"]):
+                if w > 1e-4:
+                    c.writerow([i + 1, int(e) + 1, "%.4f" % w, "%.4f" % shares[i].get(int(e), 0.0)])
 
-    print("OK: wrote %s" % args.output_wav)
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] != "--args-file":
+        print(__doc__)
+        print("Usage: python latent_barycentric.py --args-file settings.txt")
+        return 2
+    s = {}
+    status = "ERROR: unknown failure"
+    code = 1
+    try:
+        # the status path is needed even if another setting is wrong
+        for line in read_text(sys.argv[2]).splitlines():
+            if line.startswith("status_txt="):
+                s["status_txt"] = line.partition("=")[2].strip()
+        missing = []
+        for pkg in ("numpy", "scipy", "soundfile"):
+            try:
+                __import__(pkg)
+            except Exception:
+                missing.append(pkg)
+        if missing:
+            raise UserError("Python packages are missing. Please run: pip install " + " ".join(missing))
+        s = read_settings(sys.argv[2])
+        run(s)
+        status, code = "OK", 0
+    except UserError as err:
+        status = "ERROR: %s" % err
+    except Exception:
+        status = "ERROR: internal problem\n" + traceback.format_exc()
+    if s.get("status_txt"):
+        with open(s["status_txt"], "w", encoding="utf-8") as f:
+            f.write(status + "\n")
+    print(status)
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
