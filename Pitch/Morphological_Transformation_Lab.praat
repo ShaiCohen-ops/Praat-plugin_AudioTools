@@ -3,7 +3,8 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 0.1.1 (2026)
+# Version: 0.1.2 (2026)
+# Category: Pitch
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
 #
@@ -117,6 +118,24 @@
 # RECURSION
 #   The result stays selected: run the script again to read a new score from it.
 #
+# PITCH REFERENCE (optional)
+#   Original (default): unchanged. Median or Fixed: measured voiced F0 is moved
+#   toward the reference in semitones, at 0-100% strength, before symbolic shifts.
+#   The analysis and symbolic score still come from the original sound. Corrections
+#   are included in the final semitone controls; no additional resynthesis pass.
+#   20 ms realization subdivisions approximate the local correction. Unvoiced or
+#   silent frames are not flattened. A source (untransformed) voice stays intact.
+#   Relative quantization constrains intervals around the reference; absolute
+#   quantization uses the estimated flattened base when enabled. Pitch detection
+#   and realization quality limit the accuracy, especially in polyphonic material.
+#   The existing combined limit of +/-48 st remains in effect.
+#
+# Changelog v0.1.2 (2026)
+#   - Optional original/median/fixed pitch reference, with partial flattening.
+#   - Category: Pitch. Three main-form fields appended (runScript calls must supply
+#     pitch reference option, flattening strength and fixed reference).
+#   - Settings persist through the existing registry. Existing presets keep original.
+#
 # Changelog v0.1.1 (2026)
 #   - Corrected: two voices with the same pitches but other durations could be taken
 #     for the same voice when only their last cell differed (always with one cell);
@@ -152,7 +171,7 @@ if numberOfSelected ("Sound") <> 1 or numberOfSelected () <> 1
     exitScript: "Please select exactly one Sound object."
 endif
 
-form Morphological Transformation Lab v0.1.1
+form Morphological Transformation Lab v0.1.2
     optionmenu Preset: 6
         option Custom
         option 01 Dynamic Melody
@@ -248,6 +267,13 @@ form Morphological Transformation Lab v0.1.1
     boolean Edit_parameters 0
     boolean Draw_visualization 1
     boolean Play_result 1
+    optionmenu Pitch_reference: 1
+        option From preset or saved settings (default: original)
+        option Original pitch
+        option Median pitch
+        option Fixed pitch (Hz)
+    real Flattening_strength_(percent,_-1_=_preset) -1
+    real Fixed_reference_(Hz,_0_=_preset) 0
 endform
 
 # the windows of Edit_parameters use some of the same names
@@ -261,6 +287,9 @@ fDGrid = duration_grid
 fTotal = total_duration
 fReal = realization
 fOut = output
+fRef = pitch_reference
+fFlat = flattening_strength
+fRefHz = fixed_reference
 
 startTime = stopwatch
 elapsed = 0
@@ -343,6 +372,9 @@ procedure registry
     @par: "degOff", -48, 48, 1, "Degree offset"
     @par: "glide", 0, 2000, 0, "Glide"
     @par: "absOn", 0, 1, 1, "Absolute quantization"
+    @par: "refMode", 1, 3, 1, "Pitch reference"
+    @par: "refStrength", 0, 100, 0, "Flattening strength (percent)"
+    @par: "refHz", 25, 3000, 0, "Fixed pitch reference (Hz)"
     @par: "tonic", 0, 127, 0, "Tonic"
     @par: "pGrid", 10, 60000, 0, "Pitch grid"
     @par: "pSeg", 1, 2, 1, "Pitch segmentation"
@@ -444,6 +476,9 @@ procedure presetValues
     degOff = 0
     glide = 0
     absOn = 0
+    refMode = 1
+    refStrength = 100
+    refHz = 440
     tonic = 60
     pGrid = 120
     pSeg = 1
@@ -709,6 +744,15 @@ procedure formOverPreset
     if fOut > 1
         outMode = fOut - 1
     endif
+    if fRef > 1
+        refMode = fRef - 1
+    endif
+    if fFlat <> -1
+        refStrength = fFlat
+    endif
+    if fRefHz <> 0
+        refHz = fRefHz
+    endif
 endproc
 
 # ------------------------------------------------------------------------------
@@ -796,6 +840,12 @@ procedure editWindow
                 real: "Quantization strength", string$ (pQuant)
                 integer: "Degree offset", string$ (degOff)
                 real: "Glide between values (ms)", string$ (glide)
+                optionmenu: "Pitch reference", refMode
+                    option: "Original pitch"
+                    option: "Median pitch"
+                    option: "Fixed pitch (Hz)"
+                real: "Flattening strength (percent)", string$ (refStrength)
+                positive: "Fixed reference (Hz)", string$ (refHz)
                 boolean: "Absolute quantization", absOn
                 real: "Tonic (MIDI)", string$ (tonic)
                 real: "F0 floor (Hz, 0 = automatic)", string$ (f0Lo)
@@ -959,6 +1009,9 @@ procedure takeOver: .page
         pQuant = quantization_strength
         degOff = degree_offset
         glide = glide_between_values
+        refMode = pitch_reference
+        refStrength = flattening_strength
+        refHz = fixed_reference
         absOn = absolute_quantization
         tonic = tonic
         f0Lo = f0_floor
@@ -1406,6 +1459,9 @@ procedure analyse
     @keep: 1, raw, 6
 
     f0Median = undefined
+    refActive = 0
+    refTarget = undefined
+    refCount = 0
     voicedShare = 0
     harmMedian = undefined
 endproc
@@ -1601,6 +1657,16 @@ procedure fundamental
     .m = To Matrix
     .r = Create simple Matrix: "f0", 1, nF, "object [" + string$ (.m) + ", 1, round (((col - 1) * dt - " + string$ (.x1) + ") / dt) + 1]"
     .f# = Get all values in row: 1
+    # Unbridged, unsmoothed F0 in source coordinates, for pitch-reference correction.
+    # No correction on frames with no measured fundamental or below the silence threshold.
+    if refMode > 1 and refStrength > 0
+        refF0# = zero# (nF)
+        for .i to nF
+            if loud# [.i] and .f# [.i] <> undefined and .f# [.i] > 0
+                refF0# [.i] = .f# [.i]
+            endif
+        endfor
+    endif
     .voiced = 0
     .last = 0
     for .i to nF
@@ -2264,7 +2330,54 @@ procedure voiceChoices: .v
     endif
 endproc
 
+# Reference preparation is independent of descriptor normalization and operations.
+procedure prepareReference
+    if refMode > 1 and refStrength > 0
+        @descriptor: 2
+        .valid# = zero# (nF)
+        refCount = 0
+        for .i to nF
+            if refF0# [.i] > 0
+                refCount += 1
+                .valid# [refCount] = 12 * ln (refF0# [.i] / 100) / ln (2)
+            endif
+        endfor
+        if refCount > 0
+            if refMode = 2
+                .u# = zero# (refCount)
+                for .i to refCount
+                    .u# [.i] = .valid# [.i]
+                endfor
+                @percentile: .u#, 50
+                refTarget = 100 * 2 ^ (percentile.r / 12)
+            else
+                refTarget = refHz
+            endif
+            refActive = 1
+            if refCount / max (1, nLoud) < 0.5
+                @addWarning: "Pitch reference: F0 was found in fewer than half of sounding frames; only measured voiced regions are flattened"
+            endif
+        else
+            @addWarning: "Pitch reference: no valid F0 found; original pitch is kept"
+        endif
+    endif
+endproc
+
+# Add a local semitone correction to the symbolic transposition, without a second
+# resynthesis. The 20 ms realization subdivisions are not new symbolic events.
+# The F0 is sampled in original source coordinates, before audio reordering.
+procedure referenceAt: .t
+    .r = 0
+    .i = min (nF, max (1, round (.t / dt) + 1))
+    if refActive
+        if refF0# [.i] > 0
+            .r = refStrength / 100 * 12 * ln (refTarget / refF0# [.i]) / ln (2)
+        endif
+    endif
+endproc
+
 procedure score
+    @prepareReference
     nGrid = 0
     nBank = 0
     .least = pGrid
@@ -2503,7 +2616,17 @@ procedure scoreVoice: .v
     endif
 
     # ---- one list of borders, in samples; nothing closer than 2 ms ----
-    .all# = zero# (pN + dN + gEn + sEn + fEn)
+    .refN = 0
+    if refActive and vT# [.v] = 1
+        .refN = ceiling (source_dur / 0.02)
+        # Include every transition between detected and undetected F0.
+        for .i from 2 to nF
+            if (refF0# [.i] > 0) <> (refF0# [.i - 1] > 0)
+                .refN += 1
+            endif
+        endfor
+    endif
+    .all# = zero# (pN + dN + gEn + sEn + fEn + .refN)
     for .i to pN
         .all# [.i] = pAt# [.i]
     endfor
@@ -2519,6 +2642,19 @@ procedure scoreVoice: .v
     for .i to fEn
         .all# [pN + dN + gEn + sEn + .i] = fAt# [.i]
     endfor
+    if .refN > 0
+        .k = pN + dN + gEn + sEn + fEn
+        for .i to ceiling (source_dur / 0.02)
+            .k += 1
+            .all# [.k] = (.i - 1) * 0.02
+        endfor
+        for .i from 2 to nF
+            if (refF0# [.i] > 0) <> (refF0# [.i - 1] > 0)
+                .k += 1
+                .all# [.k] = (.i - 1.5) * dt
+            endif
+        endfor
+    endif
     .all# = sort# (.all#)
     .b# = zero# (size (.all#) + 1)
     .n = 1
@@ -2569,8 +2705,15 @@ procedure scoreVoice: .v
         rPwas# [.r] = pWas# [.ip]
         rSym# [.r] = pSym# [.ip]
         rRest# [.r] = pRest# [.ip]
-        rSt# [.r] = min (48, max (-48, pSt# [.ip] + vOf# [.v]))
-        if rSt# [.r] <> pSt# [.ip] + vOf# [.v]
+        .st = pSt# [.ip] + vOf# [.v]
+        .correction = 0
+        if refActive and vT# [.v] = 1
+            @referenceAt: .mid
+            .correction = referenceAt.r
+        endif
+        rRef# [.r] = .correction
+        rSt# [.r] = min (48, max (-48, .st + .correction))
+        if rSt# [.r] <> .st + .correction
             @addWarning: "Transpositions beyond 48 semitones were limited to 48"
         endif
         rD# [.r] = .id
@@ -2744,7 +2887,23 @@ procedure absolute: .v
                 endif
             endfor
             if .c >= (.z - .a + 1) / 2 and pRest# [.i] = 0
-                .now = .s / .c + pSt# [.i] + vOf# [.v] - .ton
+                .base = .s / .c
+                if refActive
+                    # Estimate the base after flattening, before choosing the absolute scale note.
+                    .sum = 0
+                    .n = 0
+                    for .j from .a to .z
+                        if refF0# [.j] > 0
+                            .f = 12 * ln (refF0# [.j] / 100) / ln (2)
+                            .sum += .f + refStrength / 100 * (12 * ln (refTarget / 100) / ln (2) - .f)
+                            .n += 1
+                        endif
+                    endfor
+                    if .n > 0
+                        .base = .sum / .n
+                    endif
+                endif
+                .now = .base + pSt# [.i] + vOf# [.v] - .ton
                 .d = floor (.now / 12) * scaleOf.n
                 .best = 99
                 for .j from .d - 1 to .d + scaleOf.n
@@ -2779,6 +2938,7 @@ procedure moreRows: .n
         rSym# = zero# (.n)
         rRest# = zero# (.n)
         rSt# = zero# (.n)
+        rRef# = zero# (.n)
         rD# = zero# (.n)
         rDorg# = zero# (.n)
         rDwas# = zero# (.n)
@@ -2811,6 +2971,8 @@ procedure moreRows: .n
         rRest# = longer.r#
         @longer: rSt#, .n
         rSt# = longer.r#
+        @longer: rRef#, .n
+        rRef# = longer.r#
         @longer: rD#, .n
         rD# = longer.r#
         @longer: rDorg#, .n
@@ -3291,6 +3453,12 @@ procedure readGrain: .in, .s, .r, .n1, .n2
         .x = Extract part: .s - .r * (.n1 + .m) / fs, .s + .r * (.n2 + .m) / fs, "rectangular", 1, "no"
         Scale times by: 1 / .r
         .y = Resample: fs, 40
+        # Near-unity ratios can return a copy at a slightly different rate.
+        # All grains must share the exact output rate for Cross-correlate.
+        .rate = Get sampling frequency
+        if abs (.rate - fs) > 1e-7
+            Override sampling frequency: fs
+        endif
         .id = Extract part: .m / fs, (.m + .n1 + .n2) / fs, "rectangular", 1, "no"
         removeObject: .x, .y
     endif
@@ -3686,13 +3854,20 @@ procedure sourceOf: .choice, .main
 endproc
 
 procedure report
-    writeInfoLine: "MORPHOLOGICAL TRANSFORMATION LAB v0.1.1"
+    writeInfoLine: "MORPHOLOGICAL TRANSFORMATION LAB v0.1.2"
     appendInfoLine: "Preset: ", presetName$
     if savedNote$ <> ""
         appendInfoLine: savedNote$
     endif
     appendInfoLine: "Source: ", source_name$, " (", fixed$ (source_dur, 2), " s, ", fs, " Hz, ", how$, ")"
     appendInfoLine: ""
+    if refMode > 1 and refStrength > 0
+        if refActive
+            appendInfoLine: "Pitch reference: ", if refMode = 2 then "median" else "fixed" fi, " = ", fixed$ (refTarget, 2), " Hz; strength ", fixed$ (refStrength, 1), "%; measured in ", refCount, " sounding frames; source voices unchanged"
+        else
+            appendInfoLine: "Pitch reference requested but inactive (no valid F0)"
+        endif
+    endif
     appendInfoLine: "DESCRIPTORS (", nF, " frames of 10 ms, ", round (100 * nLoud / nF), "% of them sounding)"
     for .d to 7
         if have# [.d]
@@ -3796,7 +3971,7 @@ endproc
 
 # One row for every realization cell, in the order in which it is heard.
 procedure makeTable
-    score_id = Create Table with column names: "score", nRow, "voice cell source_onset source_duration pitch_event pitch_raw pitch_normalized pitch_level scale_degree semitones duration_event duration_raw duration_normalized duration_level duration_symbol duration_multiplier effective_factor gain_dB position output_onset output_duration"
+    score_id = Create Table with column names: "score", nRow, "voice cell source_onset source_duration pitch_event pitch_raw pitch_normalized pitch_level scale_degree semitones pitch_reference_correction_st duration_event duration_raw duration_normalized duration_level duration_symbol duration_multiplier effective_factor gain_dB position output_onset output_duration"
     .row = 0
     for .v to nV
         for .i to vCells [.v]
@@ -3816,6 +3991,7 @@ procedure makeTable
                 endif
             endif
             @put: .row, "semitones", rSt# [.r]
+            @put: .row, "pitch_reference_correction_st", rRef# [.r]
             if vEvD [.v] > 0
                 @put: .row, "duration_event", rD# [.r]
                 @put: .row, "duration_raw", bRaw# [rDorg# [.r]]
