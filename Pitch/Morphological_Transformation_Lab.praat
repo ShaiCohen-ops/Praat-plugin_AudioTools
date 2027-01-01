@@ -3,7 +3,7 @@
 # Author: Shai Cohen
 # Affiliation: Department of Music, Bar-Ilan University, Israel
 # Email: shai.cohen@biu.ac.il
-# Version: 0.1.2 (2026)
+# Version: 0.1.3 (2027)
 # Category: Pitch
 # License: MIT License
 # Repository: https://github.com/ShaiCohen-ops/Praat-plugin_AudioTools
@@ -130,6 +130,13 @@
 #   and realization quality limit the accuracy, especially in polyphonic material.
 #   The existing combined limit of +/-48 st remains in effect.
 #
+# Changelog v0.1.3 (2027)
+#   - Compact main form; seed, event table, playback and fixed reference in edit pages.
+#   - Global transposition is added to transformed voices after symbolic/absolute
+#     quantization, in addition to each voice offset. Original source voices stay intact.
+#   - Main-form zero means preset/saved value; Edit 2 can set an explicit zero.
+#   - Main-form argument order changed: update positional runScript callers.
+#
 # Changelog v0.1.2 (2026)
 #   - Optional original/median/fixed pitch reference, with partial flattening.
 #   - Category: Pitch. Three main-form fields appended (runScript calls must supply
@@ -171,7 +178,7 @@ if numberOfSelected ("Sound") <> 1 or numberOfSelected () <> 1
     exitScript: "Please select exactly one Sound object."
 endif
 
-form Morphological Transformation Lab v0.1.2
+form Morphological Transformation Lab v0.1.3
     optionmenu Preset: 6
         option Custom
         option 01 Dynamic Melody
@@ -214,16 +221,6 @@ form Morphological Transformation Lab v0.1.2
         option Harmonicity
         option Spectral flux
         option Event density
-    optionmenu Duration_from: 1
-        option From preset
-        option Nothing (bypass)
-        option Intensity
-        option Fundamental frequency
-        option Spectral centroid
-        option Spectral spread
-        option Harmonicity
-        option Spectral flux
-        option Event density
     optionmenu Scale: 1
         option From preset
         option Continuous
@@ -241,9 +238,26 @@ form Morphological Transformation Lab v0.1.2
         option Octatonic
         option Quarter-tone
         option Custom intervals
-    real Transposition_range_(st,_0_=_preset) 0
-    real Duration_factor_(0_=_preset) 0
+    real Pitch_range_(+/-_st,_0_=_preset) 0
+    real Global_transposition_(st,_0_=_preset) 0
     real Pitch_grid_(ms,_0_=_preset) 0
+    optionmenu Pitch_reference: 1
+        option From preset or saved settings (default: original)
+        option Original pitch
+        option Median pitch
+        option Fixed pitch (Hz)
+    real Flattening_strength_(percent,_-1_=_preset) -1
+    optionmenu Duration_from: 1
+        option From preset
+        option Nothing (bypass)
+        option Intensity
+        option Fundamental frequency
+        option Spectral centroid
+        option Spectral spread
+        option Harmonicity
+        option Spectral flux
+        option Event density
+    real Duration_factor_(0_=_preset) 0
     real Duration_grid_(ms,_0_=_preset) 0
     optionmenu Total_duration: 1
         option From preset
@@ -262,25 +276,16 @@ form Morphological Transformation Lab v0.1.2
         option Stereo
         option Four channels
         option Eight channels
-    natural Random_seed 1987
-    boolean Create_symbolic_event_table 0
     boolean Edit_parameters 0
     boolean Draw_visualization 1
-    boolean Play_result 1
-    optionmenu Pitch_reference: 1
-        option From preset or saved settings (default: original)
-        option Original pitch
-        option Median pitch
-        option Fixed pitch (Hz)
-    real Flattening_strength_(percent,_-1_=_preset) -1
-    real Fixed_reference_(Hz,_0_=_preset) 0
 endform
 
 # the windows of Edit_parameters use some of the same names
 fPitch = pitch_from
 fDur = duration_from
 fScale = scale
-fRange = transposition_range
+fRange = pitch_range
+fGlobal = global_transposition
 fFactor = duration_factor
 fPGrid = pitch_grid
 fDGrid = duration_grid
@@ -289,7 +294,6 @@ fReal = realization
 fOut = output
 fRef = pitch_reference
 fFlat = flattening_strength
-fRefHz = fixed_reference
 
 startTime = stopwatch
 elapsed = 0
@@ -321,13 +325,13 @@ endif
 if draw_visualization
     @drawResult
 endif
-if create_symbolic_event_table
+if makeEvents
     @makeTable
 endif
 @cleanUp
 
 selectObject: result_id
-if play_result
+if playResult
     Play
 endif
 selectObject: result_id
@@ -375,6 +379,10 @@ procedure registry
     @par: "refMode", 1, 3, 1, "Pitch reference"
     @par: "refStrength", 0, 100, 0, "Flattening strength (percent)"
     @par: "refHz", 25, 3000, 0, "Fixed pitch reference (Hz)"
+    @par: "gTranspose", -36, 36, 0, "Global transposition"
+    @par: "seedValue", 1, 2147483646, 1, "Random seed"
+    @par: "makeEvents", 0, 1, 1, "Create symbolic event table"
+    @par: "playResult", 0, 1, 1, "Play result"
     @par: "tonic", 0, 127, 0, "Tonic"
     @par: "pGrid", 10, 60000, 0, "Pitch grid"
     @par: "pSeg", 1, 2, 1, "Pitch segmentation"
@@ -479,6 +487,10 @@ procedure presetValues
     refMode = 1
     refStrength = 100
     refHz = 440
+    gTranspose = 0
+    seedValue = 1987
+    makeEvents = 0
+    playResult = 1
     tonic = 60
     pGrid = 120
     pSeg = 1
@@ -750,8 +762,8 @@ procedure formOverPreset
     if fFlat <> -1
         refStrength = fFlat
     endif
-    if fRefHz <> 0
-        refHz = fRefHz
+    if fGlobal <> 0
+        gTranspose = fGlobal
     endif
 endproc
 
@@ -834,6 +846,7 @@ procedure editWindow
                 sentence: "Custom intervals", custom$
                 real: "Minimum transposition (st)", string$ (tMin)
                 real: "Maximum transposition (st)", string$ (tMax)
+                real: "Global transposition (st)", string$ (gTranspose)
                 integer: "Levels (0 = all degrees)", string$ (pLev)
                 positive: "Curve (1 = linear)", string$ (pCurve)
                 real: "Mapping strength", string$ (pStr)
@@ -911,6 +924,9 @@ procedure editWindow
                 integer: "Position levels (0 = continuous)", string$ (sLev)
                 positive: "Gain and position curve", string$ (gsCurve)
                 boolean: "Keep voices", keepVoices
+                natural: "Random seed", string$ (seedValue)
+                boolean: "Create symbolic event table", makeEvents
+                boolean: "Play result", playResult
                 natural: "Number of voices", string$ (nV)
                 comment: "Next: one window for every voice."
         else
@@ -1003,6 +1019,7 @@ procedure takeOver: .page
         custom$ = custom_intervals$
         tMin = minimum_transposition
         tMax = maximum_transposition
+        gTranspose = global_transposition
         pLev = levels
         pCurve = curve
         pStr = mapping_strength
@@ -1051,6 +1068,9 @@ procedure takeOver: .page
         sLev = position_levels
         gsCurve = gain_and_position_curve
         keepVoices = keep_voices
+        seedValue = random_seed
+        makeEvents = create_symbolic_event_table
+        playResult = play_result
         nV = min (8, number_of_voices)
     else
         .v = .page - 5
@@ -1300,6 +1320,9 @@ procedure loadSettings
                 n$ = parName$ [iPar]
                 @settingLine: .id, .n, n$
                 .rest$ = settingLine.r$
+                if .rest$ = "" and (n$ = "gTranspose" or n$ = "seedValue" or n$ = "makeEvents" or n$ = "playResult")
+                    # New in v0.1.3: old files retain the defaults for these keys.
+                else
                 .count = if iPar <= nPlain then 1 else 8 fi
                 for iVoice to .count
                     .k = index (.rest$, tab$)
@@ -1318,6 +1341,7 @@ procedure loadSettings
                         endif
                     endif
                 endfor
+                endif
             endfor
             @settingLine: .id, .n, "custom"
             if settingLine.r$ <> ""
@@ -2394,7 +2418,7 @@ procedure score
     bDur# = zero# (.cap)
     bRaw# = zero# (.cap)
     bVal# = zero# (.cap)
-    lcg = random_seed mod 2147483646 + 1
+    lcg = seedValue mod 2147483646 + 1
     for .i to 10
         @chance
     endfor
@@ -2706,6 +2730,9 @@ procedure scoreVoice: .v
         rSym# [.r] = pSym# [.ip]
         rRest# [.r] = pRest# [.ip]
         .st = pSt# [.ip] + vOf# [.v]
+        if vT# [.v] = 1
+            .st += gTranspose
+        endif
         .correction = 0
         if refActive and vT# [.v] = 1
             @referenceAt: .mid
@@ -3667,7 +3694,7 @@ procedure periodic: .in
     selectObject: .man
     # where there is no fundamental, Praat places the pulses by chance: always the
     # same chance, so that the same settings give the same sound
-    random_initializeWithSeedUnsafelyButPredictably (random_seed)
+    random_initializeWithSeedUnsafelyButPredictably (seedValue)
     .y = Get resynthesis (overlap-add)
     random_initializeSafelyAndUnpredictably ()
     .n = Get number of samples
@@ -3854,7 +3881,7 @@ procedure sourceOf: .choice, .main
 endproc
 
 procedure report
-    writeInfoLine: "MORPHOLOGICAL TRANSFORMATION LAB v0.1.2"
+    writeInfoLine: "MORPHOLOGICAL TRANSFORMATION LAB v0.1.3"
     appendInfoLine: "Preset: ", presetName$
     if savedNote$ <> ""
         appendInfoLine: savedNote$
@@ -3867,6 +3894,9 @@ procedure report
         else
             appendInfoLine: "Pitch reference requested but inactive (no valid F0)"
         endif
+    endif
+    if gTranspose <> 0
+        appendInfoLine: "Global transposition: ", fixed$ (gTranspose, 2), " st (transformed voices only, after quantization)"
     endif
     appendInfoLine: "DESCRIPTORS (", nF, " frames of 10 ms, ", round (100 * nLoud / nF), "% of them sounding)"
     for .d to 7
@@ -3942,7 +3972,7 @@ procedure report
         appendInfoLine: "  Synchronized: all factors of a voice multiplied by ", .t$
     endif
     if pX > 1 or dX > 1
-        appendInfoLine: "  Extra operations", if xWho = 2 then " (not in voice 1)" else "" fi, ": pitch ", extraName$# [pX], if pX > 1 then " " + string$ (pXn) else "" fi, "; time ", extraName$# [dX], if dX > 1 then " " + string$ (dXn) else "" fi, if pX = 4 or dX = 4 then "; seed " + string$ (random_seed) else "" fi
+        appendInfoLine: "  Extra operations", if xWho = 2 then " (not in voice 1)" else "" fi, ": pitch ", extraName$# [pX], if pX > 1 then " " + string$ (pXn) else "" fi, "; time ", extraName$# [dX], if dX > 1 then " " + string$ (dXn) else "" fi, if pX = 4 or dX = 4 then "; seed " + string$ (seedValue) else "" fi
     endif
     appendInfoLine: ""
     elapsed = stopwatch
@@ -4428,7 +4458,7 @@ procedure drawResult
     Paint rectangle: "{0.94, 0.94, 0.94}", 0, 1, 0, .high
     Colour: "{0.25, 0.25, 0.35}"
     Text: 0.015, "left", .high - 0.13, "half", "##" + string$ (nEvents) + " symbolic events, " + string$ (nV) + if nV = 1 then " voice" else " voices" fi + "##  |  Transposition " + fixed$ (lowSt, 1) + " to " + fixed$ (highSt, 1) + " st  |  Source " + fixed$ (source_dur, 2) + " s, result " + fixed$ (.all, 2) + " s  |  " + if tMode = 2 then "Synchronized" else "Free" fi + "  |  Realization: " + realName$# [engine]
-    Text: 0.015, "left", .high - 0.32, "half", "Grids: pitch " + (if pSeg = 1 then string$ (pGrid) + " ms" else "adaptive" fi) + ", duration " + (if dSeg = 1 then string$ (dGrid) + " ms" else "adaptive" fi) + "  |  Inversion: " + axisName$# [axis] + "  |  " + (if policy = 1 then "Retrograde with durations" else "Retrograde on the same grid" fi) + "  |  Seed " + string$ (random_seed) + "  |  " + string$ (warnCount) + " note(s)"
+    Text: 0.015, "left", .high - 0.32, "half", "Grids: pitch " + (if pSeg = 1 then string$ (pGrid) + " ms" else "adaptive" fi) + ", duration " + (if dSeg = 1 then string$ (dGrid) + " ms" else "adaptive" fi) + "  |  Inversion: " + axisName$# [axis] + "  |  " + (if policy = 1 then "Retrograde with durations" else "Retrograde on the same grid" fi) + "  |  Seed " + string$ (seedValue) + "  |  " + string$ (warnCount) + " note(s)"
     for .v to nV
         .x = 0.015 + 0.25 * ((.v - 1) mod 4)
         .z = .high - 0.51 - 0.17 * floor ((.v - 1) / 4)
